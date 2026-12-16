@@ -5,6 +5,9 @@ public class UnrealRed : ModuleRules
     public UnrealRed(ReadOnlyTargetRules Target) : base(Target)
     {
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
+        // Source files reuse anonymous-namespace helper names and do not compile as
+        // unity blobs. UBT only hid this while the project was not a git repository.
+        bUseUnity = false;
 
         PublicDependencyModuleNames.AddRange(
             new[]
