@@ -3897,6 +3897,15 @@ namespace
         return FQuat(-SafeQuaternion.X, SafeQuaternion.Y, SafeQuaternion.Z, SafeQuaternion.W).GetNormalized();
     }
 
+    FQuat ConvertRedFactionV3dPropQuaternionToUnreal(const FQuat& InQuaternion)
+    {
+        // Prop points share the bone and RFA rotation convention, including
+        // the Y-up to Z-up axis swap. Held weapons take primary_weapon_1's
+        // rotation as-is, so an error here misaims every world-held weapon.
+        const FQuat SafeQuaternion = InQuaternion.GetNormalized();
+        return FQuat(-SafeQuaternion.X, SafeQuaternion.Z, -SafeQuaternion.Y, SafeQuaternion.W).GetNormalized();
+    }
+
     FQuat ConvertRedFactionV3dInverseBindQuaternionToUnreal(const FQuat& InQuaternion)
     {
         const FQuat SafeQuaternion = InQuaternion.GetNormalized();
@@ -20008,7 +20017,7 @@ namespace
                     RawProp.Position[0],
                     RawProp.Position[1],
                     RawProp.Position[2]);
-                PropPoint.Rotation = ConvertRedFactionQuaternionToUnreal(FQuat(
+                PropPoint.Rotation = ConvertRedFactionV3dPropQuaternionToUnreal(FQuat(
                     RawProp.Orientation[0],
                     RawProp.Orientation[1],
                     RawProp.Orientation[2],

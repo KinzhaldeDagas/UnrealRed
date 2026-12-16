@@ -1913,18 +1913,6 @@ namespace
         return Rotation;
     }
 
-    const FQuat& GetImportedWorldWeaponModelToAnchorBasisRotation()
-    {
-        // Default for ordinary stock firearms. Some RF world models (notably
-        // the shoulder cannon and the non-firearm held items) use a different
-        // dominant model axis, so the runtime derives their bridge from the
-        // decoded mesh data below.
-        static const FQuat Rotation = FRotationMatrix::MakeFromXY(
-            -FVector::UpVector,
-            -FVector::ForwardVector).ToQuat().GetNormalized();
-        return Rotation;
-    }
-
     void ToggleRetailWeaponZoomState(bool& bZoomingIn, bool& bZoomingOut)
     {
         if (bZoomingIn)
@@ -8074,251 +8062,22 @@ namespace
         return OutAnchorRotation.IsNormalized();
     }
 
-    FVector GetSignedCardinalAxis(const int32 AxisIndex, const float Sign)
-    {
-        FVector Axis = FVector::ZeroVector;
-        Axis[FMath::Clamp(AxisIndex, 0, 2)] = Sign < 0.0f ? -1.0f : 1.0f;
-        return Axis;
-    }
-
-    int32 GetLargestVectorAxis(const FVector& Vector)
-    {
-        const FVector Absolute = Vector.GetAbs();
-        if (Absolute.X >= Absolute.Y && Absolute.X >= Absolute.Z)
-        {
-            return 0;
-        }
-        return Absolute.Y >= Absolute.Z ? 1 : 2;
-    }
-
-    int32 GetSmallestVectorAxis(const FVector& Vector)
-    {
-        const FVector Absolute = Vector.GetAbs();
-        if (Absolute.X <= Absolute.Y && Absolute.X <= Absolute.Z)
-        {
-            return 0;
-        }
-        return Absolute.Y <= Absolute.Z ? 1 : 2;
-    }
-
-    bool TryBuildWorldHeldWeaponModelBasis(
-        const FTransform* WeaponGripTransform,
-        const FTransform* WeaponMuzzleTransform,
-        const FBox* ModelBounds,
-        FVector& OutModelForward,
-        FVector& OutModelUp)
-    {
-        OutModelForward = FVector::ZeroVector;
-        OutModelUp = FVector::ZeroVector;
-
-        bool bPlanarModel = false;
-        int32 PlanarUpAxis = INDEX_NONE;
-        if (WeaponGripTransform && WeaponMuzzleTransform)
-        {
-            const FVector GripToMuzzle =
-                WeaponMuzzleTransform->GetLocation() - WeaponGripTransform->GetLocation();
-            if (!GripToMuzzle.IsNearlyZero())
-            {
-                const int32 ForwardAxis = GetLargestVectorAxis(GripToMuzzle);
-                OutModelForward = GetSignedCardinalAxis(ForwardAxis, GripToMuzzle[ForwardAxis]);
-            }
-        }
-
-        if (OutModelForward.IsNearlyZero() && ModelBounds && ModelBounds->IsValid)
-        {
-            const FVector Extent = ModelBounds->GetExtent().GetAbs();
-            const int32 LargestAxis = GetLargestVectorAxis(Extent);
-            const int32 SmallestAxis = GetSmallestVectorAxis(Extent);
-            const int32 MiddleAxis = 3 - LargestAxis - SmallestAxis;
-            const float LargestExtent = Extent[LargestAxis];
-            const float MiddleExtent = Extent[MiddleAxis];
-            const float SmallestExtent = Extent[SmallestAxis];
-            bPlanarModel =
-                LargestExtent > KINDA_SMALL_NUMBER &&
-                MiddleExtent / LargestExtent >= 0.35f &&
-                MiddleExtent > KINDA_SMALL_NUMBER &&
-                SmallestExtent / MiddleExtent <= 0.25f;
-
-            const int32 ForwardAxis = bPlanarModel ? SmallestAxis : LargestAxis;
-            float ForwardSign = ForwardAxis == 1 ? -1.0f : 1.0f;
-            if (WeaponGripTransform)
-            {
-                const float GripToCenter =
-                    ModelBounds->GetCenter()[ForwardAxis] -
-                    WeaponGripTransform->GetLocation()[ForwardAxis];
-                if (!FMath::IsNearlyZero(GripToCenter, 1.0f))
-                {
-                    ForwardSign = GripToCenter;
-                }
-            }
-            OutModelForward = GetSignedCardinalAxis(ForwardAxis, ForwardSign);
-            PlanarUpAxis = bPlanarModel ? LargestAxis : INDEX_NONE;
-        }
-
-        if (OutModelForward.IsNearlyZero())
-        {
-            return false;
-        }
-
-        if (bPlanarModel && PlanarUpAxis != INDEX_NONE)
-        {
-            OutModelUp = GetSignedCardinalAxis(PlanarUpAxis, 1.0f);
-        }
-        else if (FMath::Abs(FVector::DotProduct(OutModelForward, FVector::UpVector)) < 0.8f)
-        {
-            OutModelUp = FVector::UpVector;
-        }
-        else if (WeaponGripTransform)
-        {
-            OutModelUp = WeaponGripTransform->GetRotation().GetUpVector();
-        }
-
-        OutModelUp = FVector::VectorPlaneProject(OutModelUp, OutModelForward).GetSafeNormal();
-        if (OutModelUp.IsNearlyZero())
-        {
-            const FVector FallbackUp =
-                FMath::Abs(FVector::DotProduct(OutModelForward, FVector::RightVector)) < 0.8f
-                    ? FVector::RightVector
-                    : FVector::ForwardVector;
-            OutModelUp = FVector::VectorPlaneProject(FallbackUp, OutModelForward).GetSafeNormal();
-        }
-
-        return !OutModelUp.IsNearlyZero();
-    }
-
-    FBox BuildWorldHeldWeaponModelBounds(const FRedFactionMeshAsset& MeshAsset)
-    {
-        FBox Bounds(EForceInit::ForceInit);
-        for (const FRedFactionMeshSubmesh& Submesh : MeshAsset.Submeshes)
-        {
-            if (!Submesh.BoundsMin.ContainsNaN() &&
-                !Submesh.BoundsMax.ContainsNaN() &&
-                Submesh.BoundsMin.X <= Submesh.BoundsMax.X &&
-                Submesh.BoundsMin.Y <= Submesh.BoundsMax.Y &&
-                Submesh.BoundsMin.Z <= Submesh.BoundsMax.Z)
-            {
-                Bounds += Submesh.BoundsMin;
-                Bounds += Submesh.BoundsMax;
-            }
-        }
-        return Bounds;
-    }
-
-    FQuat ResolveWorldHeldWeaponModelToAnchorBasisRotation(
-        const FRedFactionMeshAsset& MeshAsset,
-        const TArray<FTransform>* PoseTransforms)
-    {
-        FTransform WeaponGripTransform = FTransform::Identity;
-        const bool bHasGrip = TryResolveMeshPropTransform(
-            MeshAsset,
-            PoseTransforms,
-            GetWorldWeaponGripAnchorNamePriority,
-            WeaponGripTransform);
-        FTransform WeaponMuzzleTransform = FTransform::Identity;
-        const bool bHasMuzzle = TryResolveMeshPropTransform(
-            MeshAsset,
-            PoseTransforms,
-            GetExactPrimaryWeaponMuzzleAnchorNamePriority,
-            WeaponMuzzleTransform);
-        const FBox ModelBounds = BuildWorldHeldWeaponModelBounds(MeshAsset);
-
-        FVector ModelForward = FVector::ZeroVector;
-        FVector ModelUp = FVector::ZeroVector;
-        if (!TryBuildWorldHeldWeaponModelBasis(
-                bHasGrip ? &WeaponGripTransform : nullptr,
-                bHasMuzzle ? &WeaponMuzzleTransform : nullptr,
-                ModelBounds.IsValid ? &ModelBounds : nullptr,
-                ModelForward,
-                ModelUp))
-        {
-            return GetImportedWorldWeaponModelToAnchorBasisRotation();
-        }
-
-        // This is an import-space bridge only. RF's held-weapon composition
-        // still ignores grip_1 rotation and subtracts only its translated
-        // position; the decoded prop/bounds merely identify which model axes
-        // represent the weapon's forward and up directions after conversion.
-        return FRotationMatrix::MakeFromXY(ModelForward, ModelUp)
-            .ToQuat()
-            .Inverse()
-            .GetNormalized();
-    }
-
-    static constexpr float WorldHeldCharacterAnchorPlausibilityDot = 0.35f;
-
-    bool IsWorldHeldCharacterAnchorRotationPlausible(const FQuat& Rotation)
-    {
-        const FQuat NormalizedRotation = Rotation.GetNormalized();
-        const FVector SemanticForward = NormalizedRotation.GetForwardVector();
-        const FVector SemanticUp = NormalizedRotation.GetRightVector();
-        return
-            FVector::DotProduct(SemanticForward, -FVector::RightVector) >=
-                WorldHeldCharacterAnchorPlausibilityDot &&
-            FVector::DotProduct(SemanticUp, FVector::UpVector) >=
-                WorldHeldCharacterAnchorPlausibilityDot;
-    }
-
-    FTransform StabilizeWorldHeldCharacterAnchorTransform(
-        const FTransform& LiveAnchorTransform,
-        const FTransform* BindAnchorTransform)
-    {
-        if (IsWorldHeldCharacterAnchorRotationPlausible(LiveAnchorTransform.GetRotation()))
-        {
-            return LiveAnchorTransform;
-        }
-
-        FTransform Result = LiveAnchorTransform;
-        const FQuat LiveRotation = LiveAnchorTransform.GetRotation().GetNormalized();
-        const FVector LiveForward = LiveRotation.GetForwardVector();
-        if (FVector::DotProduct(LiveForward, -FVector::RightVector) >=
-            WorldHeldCharacterAnchorPlausibilityDot)
-        {
-            // Preserve valid animation-driven aim while removing a clearly
-            // invalid roll around the weapon axis.
-            Result.SetRotation(FRotationMatrix::MakeFromXY(
-                LiveForward,
-                FVector::UpVector).ToQuat().GetNormalized());
-            return Result;
-        }
-
-        if (BindAnchorTransform &&
-            IsWorldHeldCharacterAnchorRotationPlausible(BindAnchorTransform->GetRotation()))
-        {
-            Result.SetRotation(BindAnchorTransform->GetRotation().GetNormalized());
-            return Result;
-        }
-
-        // A few decoded stock rigs have malformed bind anchors as well. Keep
-        // the animated hand position, but rebuild the conventional RF
-        // character-local semantic frame (+X forward, +Y up).
-        Result.SetRotation(FRotationMatrix::MakeFromXY(
-            -FVector::RightVector,
-            FVector::UpVector).ToQuat().GetNormalized());
-        return Result;
-    }
-
     FTransform BuildRetailWorldHeldWeaponRootTransform(
         const FTransform& CharacterAnchorTransform,
-        const FTransform* WeaponGripTransform,
-        const FQuat& ModelToAnchorBasisRotation)
+        const FTransform* WeaponGripTransform)
     {
+        // RF.exe 0x00420020: the weapon takes primary_weapon_n's orientation
+        // unchanged and is offset so that grip_1 lands on the anchor. The hand
+        // animations already account for how each weapon model is authored.
         FTransform Result = CharacterAnchorTransform;
-        const FQuat WeaponRootRotation = (
-            CharacterAnchorTransform.GetRotation().GetNormalized() *
-            ModelToAnchorBasisRotation.GetNormalized()).GetNormalized();
+        const FQuat WeaponRootRotation = CharacterAnchorTransform.GetRotation().GetNormalized();
         Result.SetRotation(WeaponRootRotation);
-        if (!WeaponGripTransform)
+        if (WeaponGripTransform)
         {
-            return Result;
+            Result.SetLocation(
+                CharacterAnchorTransform.GetLocation() -
+                WeaponRootRotation.RotateVector(WeaponGripTransform->GetLocation()));
         }
-
-        // RF.exe 0x00420020 leaves the source-semantic primary_weapon_n basis
-        // unchanged and subtracts only grip_1 translation. The supplied basis
-        // only reconciles the decoded model axes with the Unreal anchor frame;
-        // the authored grip rotation is intentionally not inverted or consumed.
-        const FVector RotatedGripOffset =
-            WeaponRootRotation.RotateVector(WeaponGripTransform->GetLocation());
-        Result.SetLocation(CharacterAnchorTransform.GetLocation() - RotatedGripOffset);
         return Result;
     }
 
@@ -12027,13 +11786,8 @@ namespace
         const FTransform WeaponGrip(
             FRotator(-21.0f, 64.0f, 31.0f).Quaternion(),
             FVector(11.0f, -4.0f, 2.5f));
-        const FTransform WeaponRoot = BuildRetailWorldHeldWeaponRootTransform(
-            CharacterAnchor,
-            &WeaponGrip,
-            GetImportedWorldWeaponModelToAnchorBasisRotation());
-        const FQuat ExpectedWeaponRootRotation = (
-            CharacterAnchor.GetRotation() *
-            GetImportedWorldWeaponModelToAnchorBasisRotation()).GetNormalized();
+        const FTransform WeaponRoot =
+            BuildRetailWorldHeldWeaponRootTransform(CharacterAnchor, &WeaponGrip);
 
         TestTrue(
             TEXT("The retail held-weapon root places grip_1 exactly on primary_weapon_1"),
@@ -12041,30 +11795,29 @@ namespace
                 CharacterAnchor.GetLocation(),
                 KINDA_SMALL_NUMBER));
         TestTrue(
-            TEXT("RF held-weapon composition retains the character anchor semantics through the import bridge"),
-            WeaponRoot.GetRotation().AngularDistance(ExpectedWeaponRootRotation) <= KINDA_SMALL_NUMBER);
-        TestTrue(
-            TEXT("Imported weapon forward follows primary_weapon_1 semantic forward"),
-            WeaponRoot.GetRotation().RotateVector(-FVector::RightVector).Equals(
-                CharacterAnchor.GetRotation().GetForwardVector(),
-                KINDA_SMALL_NUMBER));
-        TestTrue(
-            TEXT("Imported weapon up follows primary_weapon_1 semantic up"),
-            WeaponRoot.GetRotation().RotateVector(FVector::UpVector).Equals(
-                CharacterAnchor.GetRotation().GetRightVector(),
-                KINDA_SMALL_NUMBER));
+            TEXT("The held weapon takes the primary_weapon_1 orientation unchanged"),
+            WeaponRoot.GetRotation().AngularDistance(CharacterAnchor.GetRotation()) <= KINDA_SMALL_NUMBER);
+
+        // Orientations that the removed stabilizer used to override.
+        for (const FRotator& HandRotation : {
+                 FRotator(-85.0f, 0.0f, 0.0f),
+                 FRotator(0.0f, 135.0f, 0.0f),
+                 FRotator(0.0f, 0.0f, 120.0f) })
+        {
+            const FTransform Hand(HandRotation.Quaternion(), CharacterAnchor.GetLocation());
+            TestTrue(
+                *FString::Printf(TEXT("A held weapon follows hand rotation %s"), *HandRotation.ToString()),
+                BuildRetailWorldHeldWeaponRootTransform(Hand, &WeaponGrip)
+                    .GetRotation().AngularDistance(Hand.GetRotation()) <= KINDA_SMALL_NUMBER);
+        }
 
         const FTransform DifferentlyRotatedGrip(
             FRotator(72.0f, -18.0f, 109.0f).Quaternion(),
             WeaponGrip.GetLocation());
-        const FTransform RootWithDifferentGripRotation =
-            BuildRetailWorldHeldWeaponRootTransform(
-                CharacterAnchor,
-                &DifferentlyRotatedGrip,
-                GetImportedWorldWeaponModelToAnchorBasisRotation());
         TestTrue(
             TEXT("The decoded world-held path does not consume the authored grip rotation"),
-            RootWithDifferentGripRotation.Equals(WeaponRoot, KINDA_SMALL_NUMBER));
+            BuildRetailWorldHeldWeaponRootTransform(CharacterAnchor, &DifferentlyRotatedGrip)
+                .Equals(WeaponRoot, KINDA_SMALL_NUMBER));
 
         const FTransform AxisAnchor(FQuat::Identity, FVector(100.0f, 200.0f, 300.0f));
         const FTransform GripX(FQuat::Identity, FVector(7.0f, 0.0f, 0.0f));
@@ -12072,99 +11825,118 @@ namespace
         const FTransform GripZ(FQuat::Identity, FVector(0.0f, 0.0f, 13.0f));
         TestTrue(
             TEXT("A weapon-specific grip X offsets only the held root X in an identity frame"),
-            BuildRetailWorldHeldWeaponRootTransform(AxisAnchor, &GripX, FQuat::Identity)
+            BuildRetailWorldHeldWeaponRootTransform(AxisAnchor, &GripX)
                 .GetLocation()
                 .Equals(FVector(93.0f, 200.0f, 300.0f), KINDA_SMALL_NUMBER));
         TestTrue(
             TEXT("A weapon-specific grip Y offsets only the held root Y in an identity frame"),
-            BuildRetailWorldHeldWeaponRootTransform(AxisAnchor, &GripY, FQuat::Identity)
+            BuildRetailWorldHeldWeaponRootTransform(AxisAnchor, &GripY)
                 .GetLocation()
                 .Equals(FVector(100.0f, 211.0f, 300.0f), KINDA_SMALL_NUMBER));
         TestTrue(
             TEXT("A weapon-specific grip Z offsets only the held root Z in an identity frame"),
-            BuildRetailWorldHeldWeaponRootTransform(AxisAnchor, &GripZ, FQuat::Identity)
+            BuildRetailWorldHeldWeaponRootTransform(AxisAnchor, &GripZ)
                 .GetLocation()
                 .Equals(FVector(100.0f, 200.0f, 287.0f), KINDA_SMALL_NUMBER));
+        return true;
+    }
 
-        FVector ModelForward = FVector::ZeroVector;
-        FVector ModelUp = FVector::ZeroVector;
-        const FTransform OrdinaryMuzzle(FQuat::Identity, FVector(0.0f, -80.0f, 9.0f));
-        TestTrue(
-            TEXT("Ordinary firearms derive imported -Y as their dominant barrel axis"),
-            TryBuildWorldHeldWeaponModelBasis(
-                &WeaponGrip,
-                &OrdinaryMuzzle,
-                nullptr,
-                ModelForward,
-                ModelUp));
-        TestTrue(
-            TEXT("Ordinary firearm forward remains model -Y"),
-            ModelForward.Equals(-FVector::RightVector, KINDA_SMALL_NUMBER));
-        TestTrue(
-            TEXT("Ordinary firearm up remains model +Z"),
-            ModelUp.Equals(FVector::UpVector, KINDA_SMALL_NUMBER));
+    IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+        FRedFactionWorldHeldWeaponAimTest,
+        "UnrealRed.Integration.Weapon.WorldHeldAim",
+        EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-        const FTransform ShoulderGrip(
-            FQuat(FVector::ForwardVector, HALF_PI),
-            FVector(6.0f, -18.0f, 13.0f));
-        const FTransform ShoulderMuzzle(FQuat::Identity, FVector(0.0f, -8.0f, -88.0f));
-        TestTrue(
-            TEXT("The shoulder cannon derives a valid basis from its vertical model-space barrel"),
-            TryBuildWorldHeldWeaponModelBasis(
-                &ShoulderGrip,
-                &ShoulderMuzzle,
-                nullptr,
-                ModelForward,
-                ModelUp));
-        TestTrue(
-            TEXT("The shoulder cannon uses model -Z as forward instead of pointing that axis upward"),
-            ModelForward.Equals(-FVector::UpVector, KINDA_SMALL_NUMBER));
-        const FQuat ShoulderBridge = FRotationMatrix::MakeFromXY(ModelForward, ModelUp)
-            .ToQuat()
-            .Inverse()
-            .GetNormalized();
-        TestTrue(
-            TEXT("The shoulder cannon bridge maps its barrel to character-anchor forward"),
-            ShoulderBridge.RotateVector(-FVector::UpVector).Equals(
-                FVector::ForwardVector,
-                KINDA_SMALL_NUMBER));
+    bool FRedFactionWorldHeldWeaponAimTest::RunTest(const FString& Parameters)
+    {
+        FString InstallRoot;
+        if (!FParse::Value(FCommandLine::Get(), TEXT("RFInstallDir="), InstallRoot))
+        {
+            AddError(TEXT("WorldHeldAim requires -RFInstallDir=<selected Red Faction installation>."));
+            return false;
+        }
 
-        const FBox BatonBounds(
-            FVector(-3.6f, -3.4f, -26.1f),
-            FVector(3.6f, 3.4f, 26.1f));
-        const FTransform BatonGrip(
-            FQuat(FVector::ForwardVector, HALF_PI),
-            FVector(0.0f, 0.0f, -18.7f));
-        TestTrue(
-            TEXT("A held rod without a muzzle derives a basis from bounds and grip position"),
-            TryBuildWorldHeldWeaponModelBasis(
-                &BatonGrip,
-                nullptr,
-                &BatonBounds,
-                ModelForward,
-                ModelUp));
-        TestTrue(
-            TEXT("The riot-stick style rod extends forward from the grip along model +Z"),
-            ModelForward.Equals(FVector::UpVector, KINDA_SMALL_NUMBER));
+        UGameInstance* GameInstance = NewObject<UGameInstance>(GEngine);
+        GameInstance->InitializeStandalone();
+        ON_SCOPE_EXIT { GameInstance->Shutdown(); };
+        URedFactionInstallSubsystem* InstallSubsystem =
+            GameInstance->GetSubsystem<URedFactionInstallSubsystem>();
+        FString Error;
+        if (!TestNotNull(TEXT("A standalone install subsystem is available"), InstallSubsystem) ||
+            !TestTrue(
+                TEXT("The selected Red Faction install is accepted"),
+                InstallSubsystem->SetRuntimeInstallRootOverride(InstallRoot, Error)))
+        {
+            return false;
+        }
 
-        const FBox ShieldBounds(
-            FVector(-3.0f, -35.8f, -60.4f),
-            FVector(3.0f, 35.8f, 60.4f));
-        const FTransform ShieldGrip(FQuat::Identity, FVector(-5.9f, 0.0f, 1.5f));
-        TestTrue(
-            TEXT("A planar held model derives its face normal and vertical axis from bounds"),
-            TryBuildWorldHeldWeaponModelBasis(
-                &ShieldGrip,
-                nullptr,
-                &ShieldBounds,
-                ModelForward,
-                ModelUp));
-        TestTrue(
-            TEXT("The riot-shield style plane faces model +X"),
-            ModelForward.Equals(FVector::ForwardVector, KINDA_SMALL_NUMBER));
-        TestTrue(
-            TEXT("The riot-shield style plane retains model +Z as up"),
-            ModelUp.Equals(FVector::UpVector, KINDA_SMALL_NUMBER));
+        // Stock rigs in their own aiming animations. The heavy machine gun and
+        // shoulder cannon are authored with their barrels on +Z and -Z rather
+        // than -Y, so they also guard against per-model axis guessing.
+        struct FCase
+        {
+            const TCHAR* Body;
+            const TCHAR* Animation;
+            const TCHAR* Weapon;
+        };
+        const FCase Cases[] = {
+            { TEXT("parker_suit.v3c"), TEXT("park_rrif_attack_stand.rfa"), TEXT("weapon_railrifle.v3m") },
+            { TEXT("parker_suit.v3c"), TEXT("park_shotgun_attack_stand.rfa"), TEXT("weapon_shotgun.v3m") },
+            { TEXT("parker_suit.v3c"), TEXT("park_sniper_attack_stand.rfa"), TEXT("Weapon_SniperRifle.v3m") },
+            { TEXT("parker_suit.v3c"), TEXT("park_ft_attack_stand.rfa"), TEXT("weapon_fthrower.v3m") },
+            { TEXT("parker_suit.v3c"), TEXT("park_hmac_attack_stand.rfa"), TEXT("weapon_heavymgun.v3m") },
+            { TEXT("Envirosuit_Guard.v3c"), TEXT("engd_arifle_attack_stand.rfa"), TEXT("Weapon_Aslt_Rifle.v3m") },
+            { TEXT("Envirosuit_Guard.v3c"), TEXT("engd_rl_attack_stand.rfa"), TEXT("Weapon_RocketLauncher.v3m") },
+            { TEXT("merc_heavy.v3c"), TEXT("mrch_attack_stand_smw.rfa"), TEXT("Weapon_shoulder.v3m") },
+        };
+
+        for (const FCase& Case : Cases)
+        {
+            const FString Label = FString::Printf(TEXT("%s / %s"), Case.Animation, Case.Weapon);
+            FRedFactionMeshAsset Body;
+            FRedFactionMeshAsset Weapon;
+            FRedFactionAnimationAsset Animation;
+            FRedFactionFaithfulBoneSystem Bones;
+            FRedFactionFaithfulAnimationPose Pose;
+            if (!URedFactionImportLibrary::LoadVirtualMesh(GameInstance, Case.Body, Body, Error) ||
+                !URedFactionImportLibrary::LoadVirtualMesh(GameInstance, Case.Weapon, Weapon, Error) ||
+                !URedFactionImportLibrary::LoadVirtualAnimation(GameInstance, Case.Animation, Animation, Error) ||
+                !URedFactionImportLibrary::BuildFaithfulBoneSystem(Body, Bones, Error) ||
+                !URedFactionImportLibrary::SampleFaithfulRfaPose(
+                    Bones,
+                    Animation,
+                    Animation.StartTimeSeconds,
+                    FRedFactionFaithfulAnimationPlaybackSettings(),
+                    Pose,
+                    Error))
+            {
+                AddError(FString::Printf(TEXT("%s: %s"), *Label, *Error));
+                continue;
+            }
+
+            FTransform Anchor;
+            FTransform Grip;
+            FTransform Muzzle;
+            if (!TestTrue(Label + TEXT(" has primary_weapon_1"), TryResolveMeshPropTransform(
+                    Body, &Pose.ModelBoneTransforms, GetCharacterWeaponAnchorNamePriority, Anchor)) ||
+                !TestTrue(Label + TEXT(" has grip_1"), TryResolveMeshPropTransform(
+                    Weapon, nullptr, GetWorldWeaponGripAnchorNamePriority, Grip)) ||
+                !TestTrue(Label + TEXT(" has muzzle_1"), TryResolveMeshPropTransform(
+                    Weapon, nullptr, GetExactPrimaryWeaponMuzzleAnchorNamePriority, Muzzle)))
+            {
+                continue;
+            }
+
+            const FTransform Root = BuildRetailWorldHeldWeaponRootTransform(Anchor, &Grip);
+            const FVector Barrel = (Root.TransformPosition(Muzzle.GetLocation()) -
+                Root.TransformPosition(Grip.GetLocation())).GetSafeNormal();
+            // Imported character models face -Y.
+            const double Degrees = FMath::RadiansToDegrees(FMath::Acos(
+                FMath::Clamp(FVector::DotProduct(Barrel, -FVector::RightVector), -1.0, 1.0)));
+            AddInfo(FString::Printf(TEXT("%s: barrel %.1f degrees from forward"), *Label, Degrees));
+            TestTrue(
+                FString::Printf(TEXT("%s aims forward (%.1f degrees off)"), *Label, Degrees),
+                Degrees < 20.0);
+        }
         return true;
     }
 
@@ -12175,64 +11947,6 @@ namespace
 
     bool FRedFactionWorldHeldWeaponPresentationTest::RunTest(const FString& Parameters)
     {
-        const FQuat SidewaysRotation = FRotationMatrix::MakeFromXY(
-            FVector::ForwardVector,
-            FVector::UpVector).ToQuat();
-        const FTransform SidewaysAnchor(
-            SidewaysRotation,
-            FVector(19.0f, -7.0f, 41.0f));
-        const FQuat HealthyBindRotation = FRotationMatrix::MakeFromXY(
-            -FVector::RightVector,
-            FVector::UpVector).ToQuat();
-        const FTransform HealthyBindAnchor(
-            HealthyBindRotation,
-            FVector(-200.0f, 300.0f, 500.0f));
-        const FTransform StabilizedAnchor = StabilizeWorldHeldCharacterAnchorTransform(
-            SidewaysAnchor,
-            &HealthyBindAnchor);
-        const FTransform WeaponGrip(
-            FRotator(28.0f, -11.0f, 74.0f).Quaternion(),
-            FVector(3.0f, 5.0f, -2.0f));
-        const FTransform SidewaysWeaponRoot =
-            BuildRetailWorldHeldWeaponRootTransform(
-                StabilizedAnchor,
-                &WeaponGrip,
-                GetImportedWorldWeaponModelToAnchorBasisRotation());
-        const FQuat ExpectedStabilizedRootRotation = (
-            HealthyBindRotation *
-            GetImportedWorldWeaponModelToAnchorBasisRotation()).GetNormalized();
-        TestTrue(
-            TEXT("A clearly sideways live primary_weapon_1 uses a plausible bind orientation"),
-            SidewaysWeaponRoot.GetRotation().AngularDistance(ExpectedStabilizedRootRotation) <= KINDA_SMALL_NUMBER);
-        TestTrue(
-            TEXT("Anchor stabilization retains the live animated hand position"),
-            SidewaysWeaponRoot.TransformPosition(WeaponGrip.GetLocation()).Equals(
-                SidewaysAnchor.GetLocation(),
-                KINDA_SMALL_NUMBER));
-
-        const FQuat RolledRotation = FRotationMatrix::MakeFromXY(
-            -FVector::RightVector,
-            FVector::ForwardVector).ToQuat();
-        const FTransform RolledAnchor(RolledRotation, SidewaysAnchor.GetLocation());
-        const FTransform StabilizedRolledAnchor = StabilizeWorldHeldCharacterAnchorTransform(
-            RolledAnchor,
-            nullptr);
-        TestTrue(
-            TEXT("A valid live aim direction survives correction of a clearly rolled anchor"),
-            StabilizedRolledAnchor.GetRotation().GetForwardVector().Equals(
-                RolledRotation.GetForwardVector(),
-                KINDA_SMALL_NUMBER));
-        TestTrue(
-            TEXT("A clearly rolled anchor is rebuilt with character-local up"),
-            StabilizedRolledAnchor.GetRotation().GetRightVector().Equals(
-                FVector::UpVector,
-                KINDA_SMALL_NUMBER));
-        TestTrue(
-            TEXT("A plausible live held-weapon anchor remains animation-driven"),
-            StabilizeWorldHeldCharacterAnchorTransform(HealthyBindAnchor, nullptr).Equals(
-                HealthyBindAnchor,
-                KINDA_SMALL_NUMBER));
-
         TestTrue(
             TEXT("A built equipped mesh stays visible even while its attachment anchor is unavailable"),
             ShouldShowEquippedWeaponVisual(2, true, false));
@@ -31171,7 +30885,6 @@ bool ARedFactionBrowserCharacter::TryComputeEquippedWeaponRelativeTransform(
         PoseTransforms,
         GetCharacterWeaponAnchorNamePriority,
         CharacterAnchorTransform);
-    bool bUsedBindCharacterAnchorFallback = false;
     if (!bResolvedCharacterAnchor &&
         PoseTransforms != &BindBoneTransforms &&
         BindBoneTransforms.Num() == LoadedVisualMeshAsset->Bones.Num())
@@ -31181,40 +30894,11 @@ bool ARedFactionBrowserCharacter::TryComputeEquippedWeaponRelativeTransform(
             &BindBoneTransforms,
             GetCharacterWeaponAnchorNamePriority,
             CharacterAnchorTransform);
-        bUsedBindCharacterAnchorFallback = bResolvedCharacterAnchor;
     }
     if (!bResolvedCharacterAnchor)
     {
         return false;
     }
-
-    FTransform BindCharacterAnchorTransform = FTransform::Identity;
-    const bool bHasDistinctBindCharacterAnchor =
-        !bUsedBindCharacterAnchorFallback &&
-        PoseTransforms != &BindBoneTransforms &&
-        BindBoneTransforms.Num() == LoadedVisualMeshAsset->Bones.Num() &&
-        TryResolveMeshPropTransform(
-            *LoadedVisualMeshAsset,
-            &BindBoneTransforms,
-            GetCharacterWeaponAnchorNamePriority,
-            BindCharacterAnchorTransform);
-    CharacterAnchorTransform = StabilizeWorldHeldCharacterAnchorTransform(
-        CharacterAnchorTransform,
-        bHasDistinctBindCharacterAnchor ? &BindCharacterAnchorTransform : nullptr);
-
-    // RF.exe 0x00420020 copies primary_weapon_n and subtracts grip_1
-    // translation. The model-axis bridge is an Unreal import adaptation: use
-    // the decoded bind props and bounds so weapons whose barrel is not model
-    // -Y (shoulder cannon, baton, grenade, shield) share the same anchor
-    // forward/up contract as conventional firearms.
-    const TArray<FTransform>* WeaponBasisTransforms =
-        EquippedWeaponBindTransforms.Num() == EquippedWeaponMeshAsset.Bones.Num()
-            ? &EquippedWeaponBindTransforms
-            : WeaponPoseTransforms;
-    const FQuat ModelToAnchorBasisRotation =
-        ResolveWorldHeldWeaponModelToAnchorBasisRotation(
-            EquippedWeaponMeshAsset,
-            WeaponBasisTransforms);
 
     FTransform WeaponGripTransform = FTransform::Identity;
     if (TryResolveMeshPropTransform(
@@ -31225,15 +30909,13 @@ bool ARedFactionBrowserCharacter::TryComputeEquippedWeaponRelativeTransform(
     {
         OutRelativeTransform = BuildRetailWorldHeldWeaponRootTransform(
             CharacterAnchorTransform,
-            &WeaponGripTransform,
-            ModelToAnchorBasisRotation);
+            &WeaponGripTransform);
         return true;
     }
 
     OutRelativeTransform = BuildRetailWorldHeldWeaponRootTransform(
         CharacterAnchorTransform,
-        nullptr,
-        ModelToAnchorBasisRotation);
+        nullptr);
     return true;
 }
 
