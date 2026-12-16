@@ -1,0 +1,47 @@
+# Unreal / IDE output
+Binaries/
+DerivedDataCache/
+Intermediate/
+Intermediate.*/
+Saved/
+Plugins/*/Binaries/
+Plugins/*/Intermediate/
+.vs/
+*.sln
+*.VC.db
+*.VC.opendb
+*.opensdf
+*.sdf
+*.xcworkspace/
+*.xcodeproj/
+
+# Original game files and data derived from them (copyrighted)
+/Red Faction/
+/extractedvpp/
+/Content/RedFaction/PBR/
+/reversed/*
+!/reversed/reports/
+*.vpp
+*.i64
+*.idb
+
+# Local work, snapshots, packaged builds, third-party downloads
+/tmp/
+/backups/
+/builds/
+/.external/
+/Content/Developers/
+*.log
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# macOS
+.DS_Store
+._*
+
+# Mesh data extracted from RF.exe; regenerate with tools/GenerateUnrealGeoRfCutters.py
+/Source/UnrealRed/Private/Generated/RedFactionGeomodCutterFixtures.h

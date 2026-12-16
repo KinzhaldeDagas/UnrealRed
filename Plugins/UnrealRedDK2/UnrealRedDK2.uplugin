@@ -1,0 +1,12 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "1.0",
+  "FriendlyName": "UnrealRed DK2VR",
+  "Description": "Opt-in DK2VR stereo output and USB orientation bridge.",
+  "Category": "Virtual Reality",
+  "CanContainContent": false,
+  "SupportedTargetPlatforms": ["Mac"],
+  "Modules": [{"Name": "UnrealRedDK2", "Type": "Runtime", "LoadingPhase": "PreDefault", "PlatformAllowList": ["Mac"]}],
+  "Plugins": [{"Name": "XRBase", "Enabled": true}]
+}

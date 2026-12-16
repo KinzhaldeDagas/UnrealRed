@@ -1,0 +1,13 @@
+# StableMaterials' published configs identify this Diffusers/Transformers era.
+# Use Python 3.11. These PyTorch wheels support Apple Silicon MPS.
+torch==2.4.0
+torchvision==0.19.0
+diffusers==0.27.2
+transformers==4.40.2
+accelerate==0.29.3
+huggingface-hub==0.25.2
+safetensors==0.4.3
+numpy==1.26.4
+Pillow==10.3.0
+certifi==2024.7.4
+pytest==8.3.2
