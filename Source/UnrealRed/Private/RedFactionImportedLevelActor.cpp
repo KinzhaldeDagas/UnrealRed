@@ -20474,6 +20474,8 @@ bool FRedFactionOriginalAIWeaponEventsTest::RunTest(
     FRedFactionLevelEntity SourceEntity;
     SourceEntity.EntityUid = 5301;
     LevelActor->ImportedLevel.Entities.Add(SourceEntity);
+    // Event references below must stay valid across the following appends.
+    LevelActor->ImportedLevel.Events.Reserve(8);
 
     FRedFactionLevelEvent& HolsterEvent =
         LevelActor->ImportedLevel.Events.AddDefaulted_GetRef();
@@ -20672,46 +20674,74 @@ bool FRedFactionOriginalAIWeaponEventsTest::RunTest(
         RemoteChargeDrop.ItemClassName,
         FString(TEXT("Remote Charge")));
 
-    PopulateSelectedWeapon();
+    // Mission dispatch needs a live world, import lease and COMMON lifetime,
+    // so the event half runs against a real l1s1 character and its loadout.
+    FRedFactionRealLevelFixture Fixture;
+    FString FixtureError;
+    if (!TestTrue(TEXT("The weapon-event retail level fixture initializes"), Fixture.Initialize(TEXT("l1s1.rfl"), FixtureError)) ||
+        !TestTrue(TEXT("The weapon-event fixture has a bound retail character"), Fixture.Bound.Num() >= 1))
+    {
+        AddError(FixtureError);
+        return false;
+    }
+    ARedFactionBrowserCharacter* RealCharacter = Fixture.Bound[0].Character;
+    const int64 RealUid = Fixture.Bound[0].EntityUid;
+    for (const FRedFactionLevelEvent* Source : {&HolsterEvent, &DropEvent, &ZeroTargetDrop, &UnresolvedDrop})
+    {
+        TestFalse(TEXT("Fixture event UIDs do not collide with retail events"),
+            Fixture.Level->ImportedLightingEventIndexByUid.Contains(Source->EventUid));
+    }
+    Fixture.Level->ImportedLevel.Events.Reserve(Fixture.Level->ImportedLevel.Events.Num() + 4);
+    for (const FRedFactionLevelEvent Source : {HolsterEvent, DropEvent, ZeroTargetDrop, UnresolvedDrop})
+    {
+        FRedFactionLevelEvent& Copy = Fixture.AddEvent(Source.EventUid, Source.Kind, *Source.TypeName);
+        const int32 CopyIndex = Fixture.Level->ImportedLightingEventIndexByUid.FindChecked(Source.EventUid);
+        Fixture.Level->ImportedLevel.Events[CopyIndex] = Source;
+        for (int64& Target : Fixture.Level->ImportedLevel.Events[CopyIndex].TargetUids)
+            if (Target == SourceEntity.EntityUid) Target = RealUid;
+    }
+    const int32 RealOwnedBefore = RealCharacter->OwnedWeapons.Num();
+    TestTrue(TEXT("The retail character starts with an owned loadout"),
+        RealCharacter->OwnedWeapons.ContainsByPredicate([](const FRedFactionOwnedWeapon& Weapon) { return Weapon.bInventoryOwned; }));
     TestTrue(
         TEXT("Holster_Weapon dispatch succeeds for a bound imported entity"),
-        LevelActor->ActivateImportedMissionEvent(HolsterEvent.EventUid));
+        Fixture.Level->ActivateImportedMissionEvent(HolsterEvent.EventUid));
     TestTrue(
         TEXT("Holster_Weapon stores RF's persistent entity holster state"),
-        Character->bRetailMissionWeaponHolstered);
+        RealCharacter->bRetailMissionWeaponHolstered);
     TestTrue(
         TEXT("Holster_Weapon stores RF's separate AI-block holster state"),
-        Character->bRetailMissionAIHolsterState);
+        RealCharacter->bRetailMissionAIHolsterState);
     TestEqual(
         TEXT("Holster_Weapon does not remove owned weapons"),
-        Character->OwnedWeapons.Num(),
-        1);
-    Character->SetAIPipeline(ERedFactionAIPipeline::Unreal);
+        RealCharacter->OwnedWeapons.Num(),
+        RealOwnedBefore);
+    RealCharacter->SetAIPipeline(ERedFactionAIPipeline::Unreal);
     TestTrue(
         TEXT("The entity holster bit persists across an Original-to-Unreal AI transition"),
-        Character->bRetailMissionWeaponHolstered);
+        RealCharacter->bRetailMissionWeaponHolstered);
     TestTrue(
         TEXT("The AI-block holster bit persists across an Original-to-Unreal AI transition"),
-        Character->bRetailMissionAIHolsterState);
+        RealCharacter->bRetailMissionAIHolsterState);
 
-    Character->bRetailMissionWeaponHolstered = false;
-    Character->bRetailMissionAIHolsterState = false;
+    RealCharacter->bRetailMissionWeaponHolstered = false;
+    RealCharacter->bRetailMissionAIHolsterState = false;
     TestTrue(
         TEXT("Drop_Weapon remains executable while Unreal AI is selected"),
-        LevelActor->ActivateImportedMissionEvent(DropEvent.EventUid));
+        Fixture.Level->ActivateImportedMissionEvent(DropEvent.EventUid));
     TestFalse(
         TEXT("Mission Drop_Weapon clears the complete owned inventory"),
-        Character->OwnedWeapons.ContainsByPredicate([](const FRedFactionOwnedWeapon& Weapon) { return Weapon.bInventoryOwned; }));
+        RealCharacter->OwnedWeapons.ContainsByPredicate([](const FRedFactionOwnedWeapon& Weapon) { return Weapon.bInventoryOwned; }));
     TestTrue(
         TEXT("Drop_Weapon generic completion forwards its nested Holster_Weapon target"),
-        Character->bRetailMissionWeaponHolstered &&
-            Character->bRetailMissionAIHolsterState);
+        RealCharacter->bRetailMissionWeaponHolstered &&
+            RealCharacter->bRetailMissionAIHolsterState);
     TestTrue(
         TEXT("A targetless Drop_Weapon record dispatches as RF's valid no-op"),
-        LevelActor->ActivateImportedMissionEvent(ZeroTargetDrop.EventUid));
+        Fixture.Level->ActivateImportedMissionEvent(ZeroTargetDrop.EventUid));
     TestTrue(
         TEXT("An unresolved Drop_Weapon target dispatches as RF's resolver no-op"),
-        LevelActor->ActivateImportedMissionEvent(UnresolvedDrop.EventUid));
+        Fixture.Level->ActivateImportedMissionEvent(UnresolvedDrop.EventUid));
     return !HasAnyErrors();
 }
 
