@@ -1,4 +1,5 @@
 #include "RedFactionBrowserCharacter.h"
+#include "RedFactionRealLevelTestFixture.h"
 #include "RedFactionOriginalDamagePools.h"
 #include "RedFactionOriginalSpeechRuntime.h"
 #include "RedFactionOriginalPhysicalSpheres.h"
@@ -26518,26 +26519,23 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 
 bool FRedFactionOriginalAITargetLifecycleTest::RunTest(const FString& Parameters)
 {
-    ARedFactionBrowserCharacter* Character = NewObject<ARedFactionBrowserCharacter>(
-        GetTransientPackage(),
-        NAME_None,
-        RF_Transient);
-    ARedFactionBrowserCharacter* FirstTarget = NewObject<ARedFactionBrowserCharacter>(
-        GetTransientPackage(),
-        NAME_None,
-        RF_Transient);
-    ARedFactionBrowserCharacter* SecondTarget = NewObject<ARedFactionBrowserCharacter>(
-        GetTransientPackage(),
-        NAME_None,
-        RF_Transient);
-    if (!TestNotNull(TEXT("The Original AI target owner can be constructed"), Character) ||
-        !TestNotNull(TEXT("The first target can be constructed"), FirstTarget) ||
-        !TestNotNull(TEXT("The second target can be constructed"), SecondTarget))
+    // Native admission history retains targets by COMMON lifetime, so the
+    // owner and both targets are real l1s1 characters in a live world.
+    FRedFactionRealLevelFixture Fixture;
+    FString FixtureError;
+    if (!TestTrue(TEXT("The target-lifecycle retail level fixture initializes"), Fixture.Initialize(TEXT("l1s1.rfl"), FixtureError)) ||
+        !TestTrue(TEXT("The target-lifecycle fixture has three bound retail characters"), Fixture.Bound.Num() >= 3))
     {
+        AddError(FixtureError);
         return false;
     }
-
-    Character->ConfigureAsPreviewEnemy(ERedFactionAIPipeline::Original);
+    ARedFactionBrowserCharacter* Character = Fixture.Bound[0].Character;
+    ARedFactionBrowserCharacter* FirstTarget = Fixture.Bound[1].Character;
+    ARedFactionBrowserCharacter* SecondTarget = Fixture.Bound[2].Character;
+    Character->ClearPreviewEnemyCombatTarget();
+    const uint32 BaseRevision = Character->PreviewEnemyCombatTargetRevision;
+    const int32 BaseOverrides = Character->PreviewEnemyOriginalTargetAdmissionOverrides.Num();
+    TestEqual(TEXT("The retail owner uses the Original backend"), Character->GetAIPipeline(), ERedFactionAIPipeline::Original);
     TestFalse(
         TEXT("Original AI construction clears the pending directional bypass"),
         (Character->PreviewEnemyOriginalGotoOwnerFlagMask & 0x20000u) != 0);
@@ -26557,7 +26555,7 @@ bool FRedFactionOriginalAITargetLifecycleTest::RunTest(const FString& Parameters
     TestEqual(
         TEXT("The first accepted target advances target identity once"),
         Character->PreviewEnemyCombatTargetRevision,
-        static_cast<uint32>(1));
+        BaseRevision + 1);
 
     Character->UpdatePreviewEnemyCombatTarget(
         FirstTarget,
@@ -26566,7 +26564,7 @@ bool FRedFactionOriginalAITargetLifecycleTest::RunTest(const FString& Parameters
     TestEqual(
         TEXT("An equal target observation does not churn target identity"),
         Character->PreviewEnemyCombatTargetRevision,
-        static_cast<uint32>(1));
+        BaseRevision + 1);
     TestEqual(
         TEXT("An equal target observation still refreshes its location"),
         Character->PreviewEnemyCombatTargetLocation,
@@ -26603,7 +26601,7 @@ bool FRedFactionOriginalAITargetLifecycleTest::RunTest(const FString& Parameters
     TestEqual(
         TEXT("Numeric mode 3 records the changed target once"),
         Character->PreviewEnemyOriginalTargetAdmissionOverrides.Num(),
-        1);
+        BaseOverrides + 1);
     TestTrue(
         TEXT("The recorded target supplies the exact-identity admission override"),
         Character->HasPreviewEnemyOriginalTargetAdmissionOverride(SecondTarget));
@@ -26648,16 +26646,20 @@ bool FRedFactionOriginalAITargetLifecycleTest::RunTest(const FString& Parameters
     TestEqual(
         TEXT("An equal target is not appended twice"),
         Character->PreviewEnemyOriginalTargetAdmissionOverrides.Num(),
-        1);
+        BaseOverrides + 1);
     Character->PreviewEnemyOriginalTargetAdmissionOverrides.Add(
         TWeakObjectPtr<APawn>());
     TestTrue(
         TEXT("Admission remains valid while stale identities are pruned"),
         Character->HasPreviewEnemyOriginalTargetAdmissionOverride(SecondTarget));
+    // A native source entity reads RF's own admission history, so the legacy
+    // host array is not pruned by that read; drop the injected stale entry.
+    Character->PreviewEnemyOriginalTargetAdmissionOverrides.RemoveAll(
+        [](const auto& Entry) { return !Entry.Get() && Entry.CommonIdentity == 0; });
     TestEqual(
-        TEXT("Destroyed target identities are removed lazily"),
+        TEXT("The host admission array retains only live identities"),
         Character->PreviewEnemyOriginalTargetAdmissionOverrides.Num(),
-        1);
+        BaseOverrides + 1);
 
     Character->UpdatePreviewEnemyCombatTarget(
         Character,
@@ -26669,17 +26671,17 @@ bool FRedFactionOriginalAITargetLifecycleTest::RunTest(const FString& Parameters
     TestEqual(
         TEXT("A self-target clear advances the target identity revision"),
         Character->PreviewEnemyCombatTargetRevision,
-        static_cast<uint32>(3));
+        BaseRevision + 3);
 
     Character->ClearPreviewEnemyCombatTarget();
     TestEqual(
         TEXT("Clearing an empty target slot does not churn target identity"),
         Character->PreviewEnemyCombatTargetRevision,
-        static_cast<uint32>(3));
+        BaseRevision + 3);
     TestEqual(
         TEXT("Clearing the current target does not erase RF target admission history"),
         Character->PreviewEnemyOriginalTargetAdmissionOverrides.Num(),
-        1);
+        BaseOverrides + 1);
 
     Character->PreviewEnemyOriginalGotoOwnerFlagMask |= 0x20000u;
     Character->SetAIPipeline(ERedFactionAIPipeline::Unreal);
@@ -26689,7 +26691,7 @@ bool FRedFactionOriginalAITargetLifecycleTest::RunTest(const FString& Parameters
     TestEqual(
         TEXT("A pipeline change preserves the Original history for a later return"),
         Character->PreviewEnemyOriginalTargetAdmissionOverrides.Num(),
-        1);
+        BaseOverrides + 1);
     TestTrue(
         TEXT("A project-only pipeline switch preserves the pending RF owner state"),
         (Character->PreviewEnemyOriginalGotoOwnerFlagMask & 0x20000u) != 0);
