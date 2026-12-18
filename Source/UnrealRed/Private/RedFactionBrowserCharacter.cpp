@@ -26842,17 +26842,20 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 
 bool FRedFactionOriginalAISourceStateTest::RunTest(const FString& Parameters)
 {
-    ARedFactionBrowserCharacter* Character = NewObject<ARedFactionBrowserCharacter>(
-        GetTransientPackage(),
-        NAME_None,
-        RF_Transient);
-    if (!TestNotNull(TEXT("An Original AI source-state fixture can be constructed"), Character))
+    // Native target ownership and Goto need a live world, import lease and
+    // COMMON lifetimes, so the owner and script target are retail l1s1 bodies.
+    FRedFactionRealLevelFixture Fixture;
+    FString FixtureError;
+    if (!TestTrue(TEXT("The source-state retail level fixture initializes"), Fixture.Initialize(TEXT("l1s1.rfl"), FixtureError)) ||
+        !TestTrue(TEXT("The source-state fixture has two bound retail characters"), Fixture.Bound.Num() >= 2))
     {
+        AddError(FixtureError);
         return false;
     }
-
-    FRedFactionLevelEntity SourceEntity;
-    SourceEntity.EntityUid = 0x12345678;
+    ARedFactionBrowserCharacter* Character = Fixture.Bound[0].Character;
+    // Keep the retail row identity; override only the fields under test.
+    FRedFactionLevelEntity SourceEntity = Fixture.Level->ImportedLevel.Entities[Fixture.Bound[0].Ordinal];
+    SourceEntity.WaypointListName.Reset();
     SourceEntity.FriendlinessCode = 3;
     SourceEntity.FieldOfViewDegrees = 140;
     SourceEntity.RawAIModeOption = 4;
@@ -26861,7 +26864,6 @@ bool FRedFactionOriginalAISourceStateTest::RunTest(const FString& Parameters)
     SourceEntity.bInitialRuntimeAIEnabled = false;
     SourceEntity.bInitialPlayerOnlyTargets = true;
 
-    Character->ConfigureAsPreviewEnemy(ERedFactionAIPipeline::Original);
     Character->ConfigureOriginalAIFromSourceEntity(SourceEntity);
 
     TestTrue(
@@ -26992,8 +26994,7 @@ bool FRedFactionOriginalAISourceStateTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("Restoring mode 2 cannot reactivate completed movement"),
         Character->bPreviewEnemyOriginalGotoActive);
 
-    auto* ScriptTarget = NewObject<ARedFactionBrowserCharacter>(GetTransientPackage(), NAME_None, RF_Transient);
-    if (!TestNotNull(TEXT("Script target fixture"), ScriptTarget)) { return false; }
+    ARedFactionBrowserCharacter* ScriptTarget = Fixture.Bound[1].Character;
     TestFalse(TEXT("A disabled nonsentient owner cannot accept a changed target"),
         Character->CanAcceptOriginalAIChangedTarget(ScriptTarget));
     const uint64 BeforeRejectedObservation = Character->PreviewEnemyCombatObservationRevision;
