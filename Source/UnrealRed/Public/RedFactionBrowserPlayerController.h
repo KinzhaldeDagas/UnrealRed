@@ -136,6 +136,7 @@ class UNREALRED_API ARedFactionBrowserPlayerController : public APlayerControlle
     GENERATED_BODY()
 
     friend class FRedFactionAuthoredEntityZeroRespawnsTest;
+    friend struct FRedFactionRealLevelTestAccess;
     friend class FRedFactionLevelCombatProbeAccess;
     friend class FRedFactionLocalMultiplayerProbeAccess;
 

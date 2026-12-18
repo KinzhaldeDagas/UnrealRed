@@ -1677,6 +1677,7 @@ private:
     friend class FRedFactionAuthoredEntityReentryOwnershipTest;
     friend class FRedFactionOriginalAISetModeEventTest;
     friend class FRedFactionOriginalAIGotoEventTest;
+    friend struct FRedFactionRealLevelFixture;
     friend class FRedFactionOriginalAIWeaponEventsTest;
     friend class FRedFactionMissionPlayAnimationTest;
     friend class FRedFactionMissionScriptAnimationCleanupTest;

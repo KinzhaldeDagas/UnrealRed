@@ -1,4 +1,5 @@
 #include "RedFactionImportedLevelActor.h"
+#include "RedFactionRealLevelTestFixture.h"
 #include "RedFactionNativeMissionImportLease.h"
 #include "RedFactionMovingGeometryActor.h"
 #include "RedFactionProjectedShadowAdmission.h"
@@ -19906,41 +19907,37 @@ bool FRedFactionOriginalAISetFriendlinessEventTest::RunTest(
         TEXT("Rejected duplicate runtime character binding"),
         EAutomationExpectedErrorFlags::Contains,
         1);
-    ARedFactionImportedLevelActor* LevelActor =
-        NewObject<ARedFactionImportedLevelActor>(
-            GetTransientPackage(),
-            NAME_None,
-            RF_Transient);
-    ARedFactionBrowserCharacter* Character =
-        NewObject<ARedFactionBrowserCharacter>(
-            GetTransientPackage(),
-            NAME_None,
-            RF_Transient);
-    ARedFactionBrowserCharacter* DuplicateCharacter =
-        NewObject<ARedFactionBrowserCharacter>(
-            GetTransientPackage(),
-            NAME_None,
-            RF_Transient);
-    ARedFactionBrowserCharacter* CombatTarget =
-        NewObject<ARedFactionBrowserCharacter>(
-            GetTransientPackage(),
-            NAME_None,
-            RF_Transient);
-    if (!TestNotNull(TEXT("A Set_Friendliness level fixture can be constructed"), LevelActor) ||
-        !TestNotNull(TEXT("A Set_Friendliness character fixture can be constructed"), Character) ||
-        !TestNotNull(TEXT("A duplicate character fixture can be constructed"), DuplicateCharacter) ||
-        !TestNotNull(TEXT("A combat-target fixture can be constructed"), CombatTarget))
+    // Native mission events need a real import lease, COMMON lifetimes and
+    // bound constructor ownership, so the fixture uses retail l1s1 characters.
+    FRedFactionRealLevelFixture Fixture;
+    FString FixtureError;
+    if (!TestTrue(TEXT("The Set_Friendliness retail level fixture initializes"), Fixture.Initialize(TEXT("l1s1.rfl"), FixtureError)) ||
+        !TestTrue(TEXT("The Set_Friendliness fixture has enough bound retail characters"), Fixture.Bound.Num() >= 3))
     {
+        AddError(FixtureError);
         return false;
     }
-
-    FRedFactionLevelEntity SourceEntity;
-    SourceEntity.EntityUid = 5001;
-    SourceEntity.FriendlinessCode = 0;
-    LevelActor->ImportedLevel.Entities.Add(SourceEntity);
-    FRedFactionLevelEntity& UnspawnedEntity =
-        LevelActor->ImportedLevel.Entities.AddDefaulted_GetRef();
-    UnspawnedEntity.EntityUid = 5002;
+    ARedFactionImportedLevelActor* LevelActor = Fixture.Level;
+    ARedFactionBrowserCharacter* Character = Fixture.Bound[0].Character;
+    ARedFactionBrowserCharacter* CombatTarget = Fixture.Bound[1].Character;
+    const FRedFactionLevelEntity SourceEntity = LevelActor->ImportedLevel.Entities[Fixture.Bound[0].Ordinal];
+    // Retail row fields replace the former hand-set source fields:
+    //SourceEntity.FriendlinessCode = 0;
+    for (const int64 FixtureEventUid : {7001, 7002, 7003, 7004})
+        TestFalse(TEXT("Fixture event UIDs do not collide with retail events"),
+            LevelActor->ImportedLightingEventIndexByUid.Contains(FixtureEventUid));
+    LevelActor->ImportedLevel.Events.Reserve(LevelActor->ImportedLevel.Events.Num() + 8);
+    // A second live character configured from the same source row must not
+    // be able to alias the first character's imported entity binding.
+    ARedFactionBrowserCharacter* DuplicateCharacter = Fixture.World->SpawnActor<ARedFactionBrowserCharacter>();
+    if (!TestNotNull(TEXT("A duplicate live character can be spawned"), DuplicateCharacter)) { return false; }
+    DuplicateCharacter->ConfigureAsPreviewEnemy(ERedFactionAIPipeline::Original);
+    DuplicateCharacter->ConfigureOriginalAIFromSourceEntity(SourceEntity);
+    int64 UnspawnedEntityUid = 0;
+    for (const FRedFactionLevelEntity& Row : LevelActor->ImportedLevel.Entities)
+        if (!LevelActor->ResolveRuntimeCharacterForImportedEntity(Row.EntityUid)) { UnspawnedEntityUid = Row.EntityUid; break; }
+    TestTrue(TEXT("The retail level has an entity with no live pawn"), UnspawnedEntityUid != 0);
+    TestTrue(TEXT("The retail source row starts with a different friendliness"), SourceEntity.FriendlinessCode != 1);
 
     FRedFactionLevelEvent& SetFriendlinessEvent =
         LevelActor->ImportedLevel.Events.AddDefaulted_GetRef();
@@ -19949,7 +19946,7 @@ bool FRedFactionOriginalAISetFriendlinessEventTest::RunTest(
     SetFriendlinessEvent.Kind = ERedFactionLevelEventKind::SetFriendliness;
     SetFriendlinessEvent.RawState = 1;
     SetFriendlinessEvent.TargetUids.Add(SourceEntity.EntityUid);
-    LevelActor->ImportedLightingEventIndexByUid.Add(7001, 0);
+    LevelActor->ImportedLightingEventIndexByUid.Add(7001, LevelActor->ImportedLevel.Events.Num() - 1);
 
     FRedFactionLevelEvent& ZeroTargetEvent =
         LevelActor->ImportedLevel.Events.AddDefaulted_GetRef();
@@ -19957,7 +19954,7 @@ bool FRedFactionOriginalAISetFriendlinessEventTest::RunTest(
     ZeroTargetEvent.TypeName = TEXT("Set_Friendliness");
     ZeroTargetEvent.Kind = ERedFactionLevelEventKind::SetFriendliness;
     ZeroTargetEvent.RawState = 2;
-    LevelActor->ImportedLightingEventIndexByUid.Add(7002, 1);
+    LevelActor->ImportedLightingEventIndexByUid.Add(7002, LevelActor->ImportedLevel.Events.Num() - 1);
 
     FRedFactionLevelEvent& UnspawnedTargetEvent =
         LevelActor->ImportedLevel.Events.AddDefaulted_GetRef();
@@ -19965,8 +19962,8 @@ bool FRedFactionOriginalAISetFriendlinessEventTest::RunTest(
     UnspawnedTargetEvent.TypeName = TEXT("Set_Friendliness");
     UnspawnedTargetEvent.Kind = ERedFactionLevelEventKind::SetFriendliness;
     UnspawnedTargetEvent.RawState = 2;
-    UnspawnedTargetEvent.TargetUids.Add(UnspawnedEntity.EntityUid);
-    LevelActor->ImportedLightingEventIndexByUid.Add(7003, 2);
+    UnspawnedTargetEvent.TargetUids.Add(UnspawnedEntityUid);
+    LevelActor->ImportedLightingEventIndexByUid.Add(7003, LevelActor->ImportedLevel.Events.Num() - 1);
 
     FRedFactionLevelEvent& EventOwnedTargetEvent =
         LevelActor->ImportedLevel.Events.AddDefaulted_GetRef();
@@ -19975,22 +19972,18 @@ bool FRedFactionOriginalAISetFriendlinessEventTest::RunTest(
     EventOwnedTargetEvent.Kind = ERedFactionLevelEventKind::SetFriendliness;
     EventOwnedTargetEvent.RawState = 2;
     EventOwnedTargetEvent.TargetUids.Add(7001);
-    LevelActor->ImportedLightingEventIndexByUid.Add(7004, 3);
+    LevelActor->ImportedLightingEventIndexByUid.Add(7004, LevelActor->ImportedLevel.Events.Num() - 1);
 
-    Character->ConfigureAsPreviewEnemy(ERedFactionAIPipeline::Original);
-    Character->ConfigureOriginalAIFromSourceEntity(SourceEntity);
-    DuplicateCharacter->ConfigureAsPreviewEnemy(ERedFactionAIPipeline::Original);
-    DuplicateCharacter->ConfigureOriginalAIFromSourceEntity(SourceEntity);
     TestFalse(
         TEXT("A runtime binding rejects a UID that does not match the character source identity"),
-        LevelActor->RegisterRuntimeCharacterForImportedEntity(5002, Character));
+        LevelActor->RegisterRuntimeCharacterForImportedEntity(UnspawnedEntityUid, Character));
     TestTrue(
         TEXT("A runtime character binds to its exact imported entity UID"),
-        LevelActor->RegisterRuntimeCharacterForImportedEntity(5001, Character));
+        LevelActor->ResolveRuntimeCharacterForImportedEntity(SourceEntity.EntityUid) == Character);
     TestFalse(
         TEXT("A second live character cannot alias the same imported entity UID"),
         LevelActor->RegisterRuntimeCharacterForImportedEntity(
-            5001,
+            SourceEntity.EntityUid,
             DuplicateCharacter));
 
     Character->PreviewEnemyOriginalNumericAIMode = 3;
@@ -20044,7 +20037,7 @@ bool FRedFactionOriginalAISetFriendlinessEventTest::RunTest(
     Character->bPreviewEnemyHasCombatTarget = true;
     Character->PreviewEnemyCombatTargetPawn = CombatTarget;
     Character->PreviewEnemyCombatTargetLocation = FVector(200.0f, 0.0f, 0.0f);
-    LevelActor->ImportedLevel.Events[0].RawState = 37;
+    Fixture.Event(7001).RawState = 37;
     TestTrue(
         TEXT("Set_Friendliness remains executable while Unreal AI is selected"),
         LevelActor->ActivateImportedMissionEvent(7001));
@@ -20070,32 +20063,26 @@ bool FRedFactionOriginalAISetModeEventTest::RunTest(
         TEXT("Rejected imported mission-event activation uid=7105"),
         EAutomationExpectedErrorFlags::Contains,
         1);
-    ARedFactionImportedLevelActor* LevelActor =
-        NewObject<ARedFactionImportedLevelActor>(
-            GetTransientPackage(),
-            NAME_None,
-            RF_Transient);
-    ARedFactionBrowserCharacter* Character =
-        NewObject<ARedFactionBrowserCharacter>(
-            GetTransientPackage(),
-            NAME_None,
-            RF_Transient);
-    ARedFactionBrowserCharacter* CombatTarget =
-        NewObject<ARedFactionBrowserCharacter>(
-            GetTransientPackage(),
-            NAME_None,
-            RF_Transient);
-    if (!TestNotNull(TEXT("A Set_AI_Mode level fixture can be constructed"), LevelActor) ||
-        !TestNotNull(TEXT("A Set_AI_Mode character fixture can be constructed"), Character) ||
-        !TestNotNull(TEXT("A Set_AI_Mode combat-target fixture can be constructed"), CombatTarget))
+    // Native mission events need a real import lease, COMMON lifetimes and
+    // bound constructor ownership, so the fixture uses retail l1s1 characters.
+    FRedFactionRealLevelFixture Fixture;
+    FString FixtureError;
+    if (!TestTrue(TEXT("The Set_AI_Mode retail level fixture initializes"), Fixture.Initialize(TEXT("l1s1.rfl"), FixtureError)) ||
+        !TestTrue(TEXT("The Set_AI_Mode fixture has enough bound retail characters"), Fixture.Bound.Num() >= 2))
     {
+        AddError(FixtureError);
         return false;
     }
-
-    FRedFactionLevelEntity SourceEntity;
-    SourceEntity.EntityUid = 5101;
-    SourceEntity.RawAIModeOption = 0;
-    LevelActor->ImportedLevel.Entities.Add(SourceEntity);
+    ARedFactionImportedLevelActor* LevelActor = Fixture.Level;
+    ARedFactionBrowserCharacter* Character = Fixture.Bound[0].Character;
+    ARedFactionBrowserCharacter* CombatTarget = Fixture.Bound[1].Character;
+    const FRedFactionLevelEntity SourceEntity = LevelActor->ImportedLevel.Entities[Fixture.Bound[0].Ordinal];
+    // Retail row fields replace the former hand-set source fields:
+    //SourceEntity.RawAIModeOption = 0;
+    for (const int64 FixtureEventUid : {7101, 7102, 7103, 7104, 7105})
+        TestFalse(TEXT("Fixture event UIDs do not collide with retail events"),
+            LevelActor->ImportedLightingEventIndexByUid.Contains(FixtureEventUid));
+    LevelActor->ImportedLevel.Events.Reserve(LevelActor->ImportedLevel.Events.Num() + 8);
 
     constexpr int64 SetModeEventUid = 7101;
     FRedFactionLevelEvent& SetModeEvent =
@@ -20105,7 +20092,7 @@ bool FRedFactionOriginalAISetModeEventTest::RunTest(
     SetModeEvent.Kind = ERedFactionLevelEventKind::SetAIMode;
     SetModeEvent.RawState = 4;
     SetModeEvent.TargetUids.Add(SourceEntity.EntityUid);
-    LevelActor->ImportedLightingEventIndexByUid.Add(SetModeEventUid, 0);
+    LevelActor->ImportedLightingEventIndexByUid.Add(SetModeEventUid, LevelActor->ImportedLevel.Events.Num() - 1);
 
     FRedFactionLevelEvent& ZeroTargetEvent =
         LevelActor->ImportedLevel.Events.AddDefaulted_GetRef();
@@ -20113,7 +20100,7 @@ bool FRedFactionOriginalAISetModeEventTest::RunTest(
     ZeroTargetEvent.TypeName = TEXT("Set_AI_Mode");
     ZeroTargetEvent.Kind = ERedFactionLevelEventKind::SetAIMode;
     ZeroTargetEvent.RawState = 0;
-    LevelActor->ImportedLightingEventIndexByUid.Add(ZeroTargetEvent.EventUid, 1);
+    LevelActor->ImportedLightingEventIndexByUid.Add(ZeroTargetEvent.EventUid, LevelActor->ImportedLevel.Events.Num() - 1);
 
     FRedFactionLevelEvent& UnresolvedTargetEvent =
         LevelActor->ImportedLevel.Events.AddDefaulted_GetRef();
@@ -20122,7 +20109,7 @@ bool FRedFactionOriginalAISetModeEventTest::RunTest(
     UnresolvedTargetEvent.Kind = ERedFactionLevelEventKind::SetAIMode;
     UnresolvedTargetEvent.RawState = 3;
     UnresolvedTargetEvent.TargetUids.Add(7777);
-    LevelActor->ImportedLightingEventIndexByUid.Add(UnresolvedTargetEvent.EventUid, 2);
+    LevelActor->ImportedLightingEventIndexByUid.Add(UnresolvedTargetEvent.EventUid, LevelActor->ImportedLevel.Events.Num() - 1);
 
     FRedFactionLevelEvent& EventOwnedTargetEvent =
         LevelActor->ImportedLevel.Events.AddDefaulted_GetRef();
@@ -20131,7 +20118,7 @@ bool FRedFactionOriginalAISetModeEventTest::RunTest(
     EventOwnedTargetEvent.Kind = ERedFactionLevelEventKind::SetAIMode;
     EventOwnedTargetEvent.RawState = 2;
     EventOwnedTargetEvent.TargetUids.Add(SetModeEventUid);
-    LevelActor->ImportedLightingEventIndexByUid.Add(EventOwnedTargetEvent.EventUid, 3);
+    LevelActor->ImportedLightingEventIndexByUid.Add(EventOwnedTargetEvent.EventUid, LevelActor->ImportedLevel.Events.Num() - 1);
 
     FRedFactionLevelEvent& InvalidOptionEvent =
         LevelActor->ImportedLevel.Events.AddDefaulted_GetRef();
@@ -20140,19 +20127,18 @@ bool FRedFactionOriginalAISetModeEventTest::RunTest(
     InvalidOptionEvent.Kind = ERedFactionLevelEventKind::SetAIMode;
     InvalidOptionEvent.RawState = 5;
     InvalidOptionEvent.TargetUids.Add(SourceEntity.EntityUid);
-    LevelActor->ImportedLightingEventIndexByUid.Add(InvalidOptionEvent.EventUid, 4);
+    LevelActor->ImportedLightingEventIndexByUid.Add(InvalidOptionEvent.EventUid, LevelActor->ImportedLevel.Events.Num() - 1);
 
-    Character->ConfigureAsPreviewEnemy(ERedFactionAIPipeline::Original);
-    Character->ConfigureOriginalAIFromSourceEntity(SourceEntity);
     TestTrue(
         TEXT("A Set_AI_Mode runtime character binds to its exact imported entity UID"),
-        LevelActor->RegisterRuntimeCharacterForImportedEntity(
-            SourceEntity.EntityUid,
-            Character));
+        LevelActor->ResolveRuntimeCharacterForImportedEntity(SourceEntity.EntityUid) == Character);
+    int32 AuthoredNumericMode = INDEX_NONE;
+    TestTrue(TEXT("The retail row's authored option translates"),
+        FRedFactionOriginalAIAuthoredMode::TryTranslate(SourceEntity.RawAIModeOption, AuthoredNumericMode));
     TestEqual(
-        TEXT("The fixture starts in translated numeric mode 1"),
+        TEXT("The fixture starts in its translated authored numeric mode"),
         Character->GetOriginalAINumericMode(),
-        1);
+        AuthoredNumericMode);
 
     Character->UpdatePreviewEnemyCombatTarget(
         CombatTarget,
@@ -20169,7 +20155,7 @@ bool FRedFactionOriginalAISetModeEventTest::RunTest(
     TestEqual(
         TEXT("A runtime mode event does not replace the entity's authored source option"),
         Character->PreviewEnemyOriginalRawAIModeOption,
-        static_cast<uint8>(0));
+        SourceEntity.RawAIModeOption);
     TestTrue(
         TEXT("RF's numeric mode writer does not clear the current combat target"),
         Character->bPreviewEnemyHasCombatTarget);
@@ -20211,7 +20197,7 @@ bool FRedFactionOriginalAISetModeEventTest::RunTest(
     Character->bPreviewEnemyHasCombatTarget = true;
     Character->PreviewEnemyCombatTargetPawn = CombatTarget;
     Character->PreviewEnemyCombatTargetLocation = FVector(200.0f, 0.0f, 0.0f);
-    LevelActor->ImportedLevel.Events[0].RawState = 1;
+    Fixture.Event(SetModeEventUid).RawState = 1;
     TestTrue(
         TEXT("Set_AI_Mode remains executable while Unreal AI is selected"),
         LevelActor->ActivateImportedMissionEvent(SetModeEventUid));
@@ -20237,32 +20223,24 @@ bool FRedFactionOriginalAIGotoEventTest::RunTest(
         TEXT("Rejected imported mission-event activation uid=7205"),
         EAutomationExpectedErrorFlags::Contains,
         1);
-    ARedFactionImportedLevelActor* LevelActor =
-        NewObject<ARedFactionImportedLevelActor>(
-            GetTransientPackage(),
-            NAME_None,
-            RF_Transient);
-    ARedFactionBrowserCharacter* Character =
-        NewObject<ARedFactionBrowserCharacter>(
-            GetTransientPackage(),
-            NAME_None,
-            RF_Transient);
-    ARedFactionBrowserCharacter* CombatTarget =
-        NewObject<ARedFactionBrowserCharacter>(
-            GetTransientPackage(),
-            NAME_None,
-            RF_Transient);
-    if (!TestNotNull(TEXT("A Goto level fixture can be constructed"), LevelActor) ||
-        !TestNotNull(TEXT("A Goto character fixture can be constructed"), Character) ||
-        !TestNotNull(TEXT("A Goto combat-target fixture can be constructed"), CombatTarget))
+    // Native Goto needs a real import lease, COMMON lifetimes and bound
+    // constructor ownership, so the fixture uses retail l1s1 characters.
+    FRedFactionRealLevelFixture Fixture;
+    FString FixtureError;
+    if (!TestTrue(TEXT("The Goto retail level fixture initializes"), Fixture.Initialize(TEXT("l1s1.rfl"), FixtureError)) ||
+        !TestTrue(TEXT("The Goto fixture has two bound retail characters"), Fixture.Bound.Num() >= 2))
     {
+        AddError(FixtureError);
         return false;
     }
-
-    FRedFactionLevelEntity SourceEntity;
-    SourceEntity.EntityUid = 5201;
-    SourceEntity.RawAIModeOption = 0;
-    LevelActor->ImportedLevel.Entities.Add(SourceEntity);
+    ARedFactionImportedLevelActor* LevelActor = Fixture.Level;
+    ARedFactionBrowserCharacter* Character = Fixture.Bound[0].Character;
+    ARedFactionBrowserCharacter* CombatTarget = Fixture.Bound[1].Character;
+    const FRedFactionLevelEntity SourceEntity = LevelActor->ImportedLevel.Entities[Fixture.Bound[0].Ordinal];
+    for (const int64 FixtureEventUid : {7201, 7202, 7203, 7204, 7205})
+        TestFalse(TEXT("Fixture event UIDs do not collide with retail events"),
+            LevelActor->ImportedLightingEventIndexByUid.Contains(FixtureEventUid));
+    LevelActor->ImportedLevel.Events.Reserve(LevelActor->ImportedLevel.Events.Num() + 8);
 
     constexpr int64 GotoEventUid = 7201;
     FRedFactionLevelEvent& GotoEvent =
@@ -20276,7 +20254,7 @@ bool FRedFactionOriginalAIGotoEventTest::RunTest(
     GotoEvent.RawState = 1;
     GotoEvent.RawIntegerParameter1 = 0;
     GotoEvent.TargetUids.Add(SourceEntity.EntityUid);
-    LevelActor->ImportedLightingEventIndexByUid.Add(GotoEventUid, 0);
+    LevelActor->ImportedLightingEventIndexByUid.Add(GotoEventUid, LevelActor->ImportedLevel.Events.Num() - 1);
 
     FRedFactionLevelEvent& ZeroTargetEvent =
         LevelActor->ImportedLevel.Events.AddDefaulted_GetRef();
@@ -20284,7 +20262,7 @@ bool FRedFactionOriginalAIGotoEventTest::RunTest(
     ZeroTargetEvent.TypeName = TEXT("Goto");
     ZeroTargetEvent.Kind = ERedFactionLevelEventKind::Goto;
     ZeroTargetEvent.Position = FVector(10.0f, 20.0f, 30.0f);
-    LevelActor->ImportedLightingEventIndexByUid.Add(ZeroTargetEvent.EventUid, 1);
+    LevelActor->ImportedLightingEventIndexByUid.Add(ZeroTargetEvent.EventUid, LevelActor->ImportedLevel.Events.Num() - 1);
 
     FRedFactionLevelEvent& UnresolvedTargetEvent =
         LevelActor->ImportedLevel.Events.AddDefaulted_GetRef();
@@ -20293,9 +20271,7 @@ bool FRedFactionOriginalAIGotoEventTest::RunTest(
     UnresolvedTargetEvent.Kind = ERedFactionLevelEventKind::Goto;
     UnresolvedTargetEvent.Position = FVector(40.0f, 50.0f, 60.0f);
     UnresolvedTargetEvent.TargetUids.Add(7777);
-    LevelActor->ImportedLightingEventIndexByUid.Add(
-        UnresolvedTargetEvent.EventUid,
-        2);
+    LevelActor->ImportedLightingEventIndexByUid.Add(UnresolvedTargetEvent.EventUid, LevelActor->ImportedLevel.Events.Num() - 1);
 
     FRedFactionLevelEvent& EventOwnedTargetEvent =
         LevelActor->ImportedLevel.Events.AddDefaulted_GetRef();
@@ -20304,9 +20280,7 @@ bool FRedFactionOriginalAIGotoEventTest::RunTest(
     EventOwnedTargetEvent.Kind = ERedFactionLevelEventKind::Goto;
     EventOwnedTargetEvent.Position = FVector(70.0f, 80.0f, 90.0f);
     EventOwnedTargetEvent.TargetUids.Add(GotoEventUid);
-    LevelActor->ImportedLightingEventIndexByUid.Add(
-        EventOwnedTargetEvent.EventUid,
-        3);
+    LevelActor->ImportedLightingEventIndexByUid.Add(EventOwnedTargetEvent.EventUid, LevelActor->ImportedLevel.Events.Num() - 1);
 
     FRedFactionLevelEvent& InvalidDestinationEvent =
         LevelActor->ImportedLevel.Events.AddDefaulted_GetRef();
@@ -20318,17 +20292,12 @@ bool FRedFactionOriginalAIGotoEventTest::RunTest(
         0.0,
         0.0);
     InvalidDestinationEvent.TargetUids.Add(SourceEntity.EntityUid);
-    LevelActor->ImportedLightingEventIndexByUid.Add(
-        InvalidDestinationEvent.EventUid,
-        4);
+    LevelActor->ImportedLightingEventIndexByUid.Add(InvalidDestinationEvent.EventUid, LevelActor->ImportedLevel.Events.Num() - 1);
 
-    Character->ConfigureAsPreviewEnemy(ERedFactionAIPipeline::Original);
-    Character->ConfigureOriginalAIFromSourceEntity(SourceEntity);
     TestTrue(
         TEXT("A Goto runtime character binds to its exact imported entity UID"),
-        LevelActor->RegisterRuntimeCharacterForImportedEntity(
-            SourceEntity.EntityUid,
-            Character));
+        LevelActor->ResolveRuntimeCharacterForImportedEntity(SourceEntity.EntityUid) == Character);
+    TestEqual(TEXT("The retail Goto character uses the Original backend"), Character->GetAIPipeline(), ERedFactionAIPipeline::Original);
 
     Character->PreviewEnemyOriginalNumericAIMode = 3;
     Character->UpdatePreviewEnemyCombatTarget(
@@ -20404,12 +20373,12 @@ bool FRedFactionOriginalAIGotoEventTest::RunTest(
         Character->PreviewEnemyOriginalGotoOwnerFlagMask,
         0x10000008u);
 
-    LevelActor->ImportedLevel.Events[0].Position =
+    Fixture.Event(GotoEventUid).Position =
         FVector(-400.0f, 500.0f, 600.0f);
-    LevelActor->ImportedLevel.Events[0].RawBooleanParameter0 = 0;
-    LevelActor->ImportedLevel.Events[0].RawBooleanParameter1 = 0;
-    LevelActor->ImportedLevel.Events[0].RawState = 0;
-    LevelActor->ImportedLevel.Events[0].RawIntegerParameter1 = 1;
+    Fixture.Event(GotoEventUid).RawBooleanParameter0 = 0;
+    Fixture.Event(GotoEventUid).RawBooleanParameter1 = 0;
+    Fixture.Event(GotoEventUid).RawState = 0;
+    Fixture.Event(GotoEventUid).RawIntegerParameter1 = 1;
     TestTrue(
         TEXT("A repeated Goto dispatch replaces the prior command"),
         LevelActor->ActivateImportedMissionEvent(GotoEventUid));
@@ -20463,7 +20432,7 @@ bool FRedFactionOriginalAIGotoEventTest::RunTest(
         CombatTarget,
         FVector(200.0f, 0.0f, 0.0f),
         ARedFactionBrowserCharacter::EPreviewEnemyCombatTargetObservation::Seen);
-    LevelActor->ImportedLevel.Events[0].Position =
+    Fixture.Event(GotoEventUid).Position =
         FVector(700.0f, 800.0f, 900.0f);
     TestTrue(
         TEXT("Goto remains executable while Unreal AI is selected"),
