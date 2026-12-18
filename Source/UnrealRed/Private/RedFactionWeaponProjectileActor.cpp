@@ -1,4 +1,5 @@
 #include "RedFactionWeaponProjectileActor.h"
+#include "RedFactionRealLevelTestFixture.h"
 
 #include "Components/AudioComponent.h"
 #include "Components/PointLightComponent.h"
@@ -977,6 +978,10 @@ bool FRedFactionRadialEntryRuntimeTest::RunTest(const FString& Parameters)
     FActorSpawnParameters Spawn;
     Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
     const FVector Origin(0, 0, 96);
+    // COMMON body identities need an imported level with published geometry.
+    FString DisplacedLevelError;
+    if (!TestNotNull(TEXT("A displaced retail level publishes COMMON ownership"),
+        RedFactionRealLevelTest::SpawnDisplacedRetailLevel(World, DisplacedLevelError))) { AddError(DisplacedLevelError); return false; }
     auto* Target = World->SpawnActor<ARedFactionBrowserCharacter>(Origin, FRotator::ZeroRotator, Spawn);
     auto* Emitter = World->SpawnActor<ARedFactionWeaponProjectileActor>(Spawn);
     if (!Target || !Emitter)

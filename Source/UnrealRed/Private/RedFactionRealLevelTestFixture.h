@@ -26,6 +26,45 @@ struct FRedFactionRealLevelTestAccess
     }
 };
 
+// COMMON body identities, which damage and native combat paths require, are
+// only issued once a level has published imported geometry. For fixtures with
+// their own synthetic layout, import a retail level 10 km below the test area:
+// its geometry is published but cannot affect the fixture's traces.
+namespace RedFactionRealLevelTest
+{
+    inline const FVector DisplacedLevelLocation(0.0, 0.0, -1000000.0);
+
+    inline bool ImportDisplacedRetailLevel(ARedFactionImportedLevelActor* Level, FString& OutError,
+        const TCHAR* LevelFile = TEXT("l1s1.rfl"))
+    {
+        if (!Level) { OutError = TEXT("No level actor to import into."); return false; }
+        Level->bImportOnBeginPlay = false;
+        Level->VirtualLevelFileName = LevelFile;
+        Level->bSpawnLevelLights = false;
+        Level->bSpawnAmbientSounds = false;
+        Level->bSpawnWeaponPickups = false;
+        Level->bSpawnClutterActors = false;
+        Level->bBuildImportedSceneInteractions = false;
+        Level->bApplyImportedEnvironmentLighting = false;
+        Level->bSpawnSkyAtmosphereForImportedLevels = false;
+        Level->bBuildNavMeshOnImport = false;
+        Level->SetActorLocation(DisplacedLevelLocation);
+        return Level->ImportNow(OutError);
+    }
+
+    inline ARedFactionImportedLevelActor* SpawnDisplacedRetailLevel(UWorld* World, FString& OutError,
+        const TCHAR* LevelFile = TEXT("l1s1.rfl"))
+    {
+        auto* Level = World->SpawnActorDeferred<ARedFactionImportedLevelActor>(
+            ARedFactionImportedLevelActor::StaticClass(), FTransform(DisplacedLevelLocation), nullptr, nullptr,
+            ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+        if (!Level) { OutError = TEXT("Could not spawn the displaced retail level."); return nullptr; }
+        Level->bImportOnBeginPlay = false;
+        UGameplayStatics::FinishSpawningActor(Level, FTransform(DisplacedLevelLocation));
+        return ImportDisplacedRetailLevel(Level, OutError, LevelFile) ? Level : nullptr;
+    }
+}
+
 struct FRedFactionRealLevelFixture
 {
     struct FBound

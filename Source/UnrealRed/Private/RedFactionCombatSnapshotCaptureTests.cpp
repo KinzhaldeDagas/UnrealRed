@@ -1,4 +1,5 @@
 #include "RedFactionBrowserCharacter.h"
+#include "RedFactionRealLevelTestFixture.h"
 
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 #include "RedFactionInstallSubsystem.h"
@@ -64,6 +65,10 @@ bool FRedFactionCombatSnapshotCaptureRuntimeTest::RunTest(const FString& Paramet
     Fixture.World->TimeSeconds = 100.0;
     FActorSpawnParameters Spawn;
     Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+    // COMMON body identities need an imported level with published geometry.
+    FString DisplacedLevelError;
+    if (!TestNotNull(TEXT("A displaced retail level publishes COMMON ownership"),
+        RedFactionRealLevelTest::SpawnDisplacedRetailLevel(Fixture.World, DisplacedLevelError))) { AddError(DisplacedLevelError); return false; }
     auto* Target = Fixture.World->SpawnActor<ARedFactionBrowserCharacter>(Spawn);
     if (!TestNotNull(TEXT("Combat damage target spawned"), Target)) { return false; }
     if (!TestTrue(TEXT("Selected-install character has initialized combat state"),

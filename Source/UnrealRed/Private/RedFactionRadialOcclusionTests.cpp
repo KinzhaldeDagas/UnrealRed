@@ -1,4 +1,5 @@
 #include "RedFactionWeaponProjectileActor.h"
+#include "RedFactionRealLevelTestFixture.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Components/BoxComponent.h"
@@ -71,6 +72,10 @@ bool FRedFactionRadialOcclusionRuntimeTest::RunTest(const FString& Parameters)
     const FVector Origin(0, 0, 96);
     const FVector TargetLocation = Origin + FVector(200, 0, 0);
     const FVector ForegroundLocation = Origin + FVector(100, 0, 0);
+    // COMMON body identities need an imported level with published geometry.
+    FString DisplacedLevelError;
+    if (!TestNotNull(TEXT("A displaced retail level publishes COMMON ownership"),
+        RedFactionRealLevelTest::SpawnDisplacedRetailLevel(World, DisplacedLevelError))) { AddError(DisplacedLevelError); return false; }
     auto* Target = World->SpawnActor<ARedFactionBrowserCharacter>(TargetLocation, FRotator::ZeroRotator, Spawn);
     auto* BodyBlocker = World->SpawnActor<ARedFactionBrowserCharacter>(ForegroundLocation, FRotator::ZeroRotator, Spawn);
     auto* Emitter = World->SpawnActor<ARedFactionWeaponProjectileActor>(Spawn);

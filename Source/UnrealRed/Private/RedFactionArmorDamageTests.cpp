@@ -1,4 +1,5 @@
 #include "RedFactionBrowserCharacter.h"
+#include "RedFactionRealLevelTestFixture.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "RedFactionInstallSubsystem.h"
@@ -60,6 +61,10 @@ bool FRedFactionArmorDamageRuntimeTest::RunTest(const FString& Parameters)
     Fixture.World->BeginPlay();
     Fixture.World->GetWorldSettings()->NotifyBeginPlay();
     Fixture.World->TimeSeconds = 100.0;
+    // Damage admission requires a COMMON body identity, which is only issued
+    // once an imported level has published geometry.
+    if (!TestNotNull(TEXT("A displaced retail level publishes COMMON ownership"),
+        RedFactionRealLevelTest::SpawnDisplacedRetailLevel(Fixture.World, Error))) { AddError(Error); return false; }
     FActorSpawnParameters Spawn;
     Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
     auto* Target = Fixture.World->SpawnActor<ARedFactionBrowserCharacter>(Spawn);
