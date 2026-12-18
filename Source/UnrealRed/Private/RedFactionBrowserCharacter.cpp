@@ -24159,6 +24159,12 @@ bool FRedFactionUnrealRagdollRuntimeTest::RunTest(
 
     Fixture.World->InitializeActorsForPlay(FURL());
     Fixture.World->BeginPlay();
+    // Dispatches BeginPlay to actors, which performs COMMON registration.
+    Fixture.World->GetWorldSettings()->NotifyBeginPlay();
+    // COMMON body identities need an imported level with published geometry.
+    FString DisplacedLevelError;
+    if (!TestNotNull(TEXT("A displaced retail level publishes COMMON ownership"),
+        RedFactionRealLevelTest::SpawnDisplacedRetailLevel(Fixture.World, DisplacedLevelError))) { AddError(DisplacedLevelError); return false; }
     Fixture.SourceCharacter =
         Fixture.World->SpawnActor<ARedFactionBrowserCharacter>();
     if (!TestNotNull(
