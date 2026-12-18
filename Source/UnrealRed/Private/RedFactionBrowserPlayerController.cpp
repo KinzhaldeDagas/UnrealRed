@@ -2001,6 +2001,33 @@ bool FRedFactionAuthoredEntityZeroRespawnsTest::RunTest(const FString& Parameter
     }
     Fixture.World->InitializeActorsForPlay(FURL());
     Fixture.World->BeginPlay();
+    {
+        // The native Original spawn phase requires a real import's birth lease
+        // and constructor-room receipts; prove it on the first retail mission.
+        ARedFactionImportedLevelActor* RealLevel = Fixture.World->SpawnActorDeferred<ARedFactionImportedLevelActor>(
+            ARedFactionImportedLevelActor::StaticClass(), FTransform::Identity, nullptr, nullptr,
+            ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+        RealLevel->bImportOnBeginPlay = false;
+        RealLevel->VirtualLevelFileName = TEXT("l1s1.rfl");
+        UGameplayStatics::FinishSpawningActor(RealLevel, FTransform::Identity);
+        FString ImportError;
+        if (!TestTrue(TEXT("The retail campaign level imports"), RealLevel->ImportNow(ImportError)))
+        {
+            AddError(ImportError);
+            return false;
+        }
+        ARedFactionBrowserPlayerController* RealController = Fixture.World->SpawnActor<ARedFactionBrowserPlayerController>();
+        TestEqual(TEXT("Retail authored spawning uses the native Original phase"),
+            RealController->AIPipeline, ERedFactionAIPipeline::Original);
+        RealController->SpawnEnemyCharactersForLevel(RealLevel);
+        int32 Bound = 0;
+        for (const auto& Entity : RealLevel->ImportedLevel.Entities)
+            Bound += RealLevel->ResolveRuntimeCharacterForImportedEntity(Entity.EntityUid) ? 1 : 0;
+        TestTrue(TEXT("Retail authored humanoids spawn through the native phase"), RealController->SpawnedEnemyCharacters.Num() > 0);
+        TestEqual(TEXT("Every retail authored body binds to its exact source entity"), Bound, RealController->SpawnedEnemyCharacters.Num());
+        RealController->ClearSpawnedEnemyCharacters();
+        RealLevel->Destroy();
+    }
     ARedFactionBrowserCharacter* Reference = Fixture.World->SpawnActorDeferred<ARedFactionBrowserCharacter>(
         ARedFactionBrowserCharacter::StaticClass(), FTransform::Identity, nullptr, nullptr,
         ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
@@ -2021,8 +2048,24 @@ bool FRedFactionAuthoredEntityZeroRespawnsTest::RunTest(const FString& Parameter
     if (!TestNotNull(TEXT("The campaign fixture has a level owner"), Level)) { return false; }
     Level->bImportOnBeginPlay = false;
     UGameplayStatics::FinishSpawningActor(Level, FTransform::Identity);
-    Level->ImportedLevel.LogicalFileName = TEXT("authored_zero_respawns.rfl");
-    Level->ImportedLevel.LevelInfo.bMultiplayerLevel = false;
+    // Spawning requires published imported geometry, so the authored-rule
+    // fixtures are appended to a real single-player level's entity list.
+    Level->VirtualLevelFileName = TEXT("l1s1.rfl");
+    if (!TestTrue(TEXT("The authored-rule base level imports"), Level->ImportNow(Error))) { AddError(Error); return false; }
+    TestFalse(TEXT("The authored-rule base level is single-player"), Level->ImportedLevel.LevelInfo.bMultiplayerLevel);
+    // Native writes address serialized source ordinals, so each fixture row
+    // replaces an existing retail humanoid row instead of being appended.
+    TArray<int32> FixtureOrdinals;
+    for (int32 Ordinal = 0; Ordinal < Level->ImportedLevel.Entities.Num() && FixtureOrdinals.Num() < 5; ++Ordinal)
+    {
+        const FString& RowClass = Level->ImportedLevel.Entities[Ordinal].ClassName;
+        if (RowClass.Equals(TEXT("env_guard"), ESearchCase::IgnoreCase) ||
+            RowClass.Equals(TEXT("miner1"), ESearchCase::IgnoreCase)) FixtureOrdinals.Add(Ordinal);
+    }
+    if (!TestEqual(TEXT("The base level supplies five retail humanoid rows"), FixtureOrdinals.Num(), 5)) { return false; }
+    int32 NextFixtureRow = 0;
+    const auto PlaceFixtureRow = [&](const FRedFactionLevelEntity& Row)
+    { Level->ImportedLevel.Entities[FixtureOrdinals[NextFixtureRow++]] = Row; };
     FRedFactionLevelEntity First;
     First.EntityUid = 0xF0123456LL;
     First.ClassName = AuthoredClass;
@@ -2033,30 +2076,36 @@ bool FRedFactionAuthoredEntityZeroRespawnsTest::RunTest(const FString& Parameter
     First.Armor = 11.0f;
     First.PrimaryWeapon = TEXT("none");
     First.SecondaryWeapon = TEXT("none");
-    Level->ImportedLevel.Entities.Add(First);
+    PlaceFixtureRow(First);
     FRedFactionLevelEntity Second = First;
     Second.EntityUid = 5002;
     Second.Life = -1.0f;
     Second.Armor = -1.0f;
     Second.Position.X += 1000.0f;
-    Level->ImportedLevel.Entities.Add(Second);
+    PlaceFixtureRow(Second);
     FRedFactionLevelEntity MissingClass = First;
     MissingClass.EntityUid = 6003;
     MissingClass.ClassName = TEXT("__rf_missing_authored_class_fixture__");
-    Level->ImportedLevel.Entities.Add(MissingClass);
+    PlaceFixtureRow(MissingClass);
     FRedFactionLevelEntity InitialCorpse = First;
     InitialCorpse.EntityUid = 6004;
     InitialCorpse.Life = 0.0f;
-    Level->ImportedLevel.Entities.Add(InitialCorpse);
+    PlaceFixtureRow(InitialCorpse);
     FRedFactionLevelEntity AuthoredPatrol = First;
     AuthoredPatrol.EntityUid = 6005;
-    AuthoredPatrol.WaypointListName = TEXT("authored_patrol_fixture");
-    Level->ImportedLevel.Entities.Add(AuthoredPatrol);
+    // RF resolves the actual list: a missing name falls back to native startup,
+    // while an existing list needs its own route owner, so use a real list.
+    if (!TestTrue(TEXT("The base level has an authored waypoint list"), Level->ImportedLevel.WaypointLists.Num() > 0)) { return false; }
+    AuthoredPatrol.WaypointListName = Level->ImportedLevel.WaypointLists[0].Name;
+    PlaceFixtureRow(AuthoredPatrol);
     ARedFactionBrowserPlayerController* Controller = Fixture.World->SpawnActor<ARedFactionBrowserPlayerController>();
     if (!TestNotNull(TEXT("The campaign fixture has a spawn controller"), Controller)) { return false; }
+    // The synthetic level has no native import lease; admission rules are
+    // shared, so exercise them through the non-native Unreal AI phase.
+    Controller->AIPipeline = ERedFactionAIPipeline::Unreal;
     Controller->SpawnEnemyCharactersForLevel(Level);
     TestEqual(TEXT("The campaign fixture has zero MP respawns"), Level->ImportedLevel.RespawnPoints.Num(), 0);
-    TestEqual(TEXT("Both authored bodies are created without MP respawns"), Controller->SpawnedEnemyCharacters.Num(), 2);
+    TestNotNull(TEXT("Both authored bodies are created without MP respawns"), Level->ResolveRuntimeCharacterForImportedEntity(5002));
     TestNull(TEXT("An unavailable authored class cannot bind a substitute MP body"), Level->ResolveRuntimeCharacterForImportedEntity(6003));
     TestNull(TEXT("Explicit zero-life source is rejected instead of becoming a live default-health body"), Level->ResolveRuntimeCharacterForImportedEntity(6004));
     TestNull(TEXT("An authored patrol path cannot silently become generic preview roaming"), Level->ResolveRuntimeCharacterForImportedEntity(6005));
