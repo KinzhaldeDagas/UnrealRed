@@ -86,6 +86,9 @@ namespace
     }
 }
 
+// Synthetic mover fixtures carry no native type9 birth receipt, which the
+// Original pipeline requires; mover mechanics are shared, so they use Unreal.
+// MovingGeometryRetailImport covers the Original birth path on a real level.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRedFactionOriginalMovingShadowReceiverWorldTest,
     "UnrealRed.Graphics.OriginalProjectedShadowMovingReceiverWorld", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FRedFactionOriginalMovingShadowReceiverWorldTest::RunTest(const FString& Parameters)
@@ -255,7 +258,7 @@ bool FRedFactionMovingGeometryWorldLifecycleTest::RunTest(const FString& Paramet
     auto Level = MakeWorldGeometry();
     Level.MovingGroups[0].Keys[0].RawIntegerParameters[1] = 701;
     Level.MovingGroups[0].Keys[1].RawIntegerParameters[0] = 801;
-    if (!TestTrue(TEXT("Source solid builds in world"), Actor->Initialize(Level, true, ERedFactionGraphicsPipeline::Original, Error)))
+    if (!TestTrue(TEXT("Source solid builds in world"), Actor->Initialize(Level, true, ERedFactionGraphicsPipeline::Unreal, Error)))
     { AddError(Error); return false; }
     auto* Mesh = Actor->FindSolid(301);
     if (!TestNotNull(TEXT("UID resolves live mesh"), Mesh)) return false;
@@ -293,11 +296,11 @@ bool FRedFactionMovingGeometryWorldLifecycleTest::RunTest(const FString& Paramet
     Actor->TakePendingEffects(7, Effects);
     TestEqual(TEXT("Endpoint event survives collision update"), Effects.FilterByPredicate([](const auto& E) { return E.Effect.Kind == ERedFactionMoverEffect::ActivateKeyEvent && E.Effect.Uid == 801; }).Num(), 1);
     auto Invalid = Level; Invalid.MovingSolids[0].RawBasis[0] = 2;
-    TestFalse(TEXT("Malformed replacement rejected"), Actor->Initialize(Invalid, true, ERedFactionGraphicsPipeline::Original, Error));
+    TestFalse(TEXT("Malformed replacement rejected"), Actor->Initialize(Invalid, true, ERedFactionGraphicsPipeline::Unreal, Error));
     TestTrue(TEXT("Failed preparation preserves existing component"), Actor->FindSolid(301) == Mesh && Mesh->IsRegistered());
     TestEqual(TEXT("Failed preparation preserves generation"), Actor->GetLevelGeneration(), int64(7));
     TestTrue(TEXT("Failed preparation preserves collision"), TraceSolid(Fixture.World, FVector(1000,0,0), Mesh));
-    TestTrue(TEXT("Valid replacement succeeds"), Actor->Initialize(Level, true, ERedFactionGraphicsPipeline::Original, Error));
+    TestTrue(TEXT("Valid replacement succeeds"), Actor->Initialize(Level, true, ERedFactionGraphicsPipeline::Unreal, Error));
     TestFalse(TEXT("Replacement unregisters old mesh"), Mesh->IsRegistered());
     TestEqual(TEXT("Replacement frees old mesh storage immediately"), Mesh->GetNumSections(), 0);
     TestEqual(TEXT("Replacement awaits new generation"), Actor->GetLevelGeneration(), int64(0));
@@ -320,7 +323,7 @@ bool FRedFactionMovingGeometryCompositionWorldTest::RunTest(const FString& Param
     Level.MovingGroups[0].InitialKeyIndex = 1;
     Level.MovingGroups.Add(MakeWorldMover(201,true));
     Level.MovingGroups[0].LinkedObjectUids1.Add(999999); // retail drops missing links
-    if (!TestTrue(TEXT("Two controllers bind one solid"), Actor->Initialize(Level,true,ERedFactionGraphicsPipeline::Original,Error)))
+    if (!TestTrue(TEXT("Two controllers bind one solid"), Actor->Initialize(Level,true,ERedFactionGraphicsPipeline::Unreal,Error)))
     { AddError(Error); return false; }
     auto* Mesh = Actor->FindSolid(301);
     TestTrue(TEXT("Selected initial key contributes offset once"), Mesh->GetRelativeLocation().Equals(FVector(1300,0,0),0.001));
@@ -331,7 +334,7 @@ bool FRedFactionMovingGeometryCompositionWorldTest::RunTest(const FString& Param
     TestFalse(TEXT("Original offset no longer collides"), TraceSolid(Fixture.World,FVector(1300,0,0),Mesh));
     // Common-list type-9 edges and repeated references are contributors too.
     Level.MovingGroups.SetNum(1); Level.MovingGroups[0].LinkedObjectUids0 = {301};
-    TestTrue(TEXT("Common list can resolve a solid"), Actor->Initialize(Level,true,ERedFactionGraphicsPipeline::Original,Error));
+    TestTrue(TEXT("Common list can resolve a solid"), Actor->Initialize(Level,true,ERedFactionGraphicsPipeline::Unreal,Error));
     TestTrue(TEXT("Repeated cross-list edges are not deduplicated"), Actor->FindSolid(301)->GetRelativeLocation().Equals(FVector(2300,0,0),0.01));
     return !HasAnyErrors();
 }
@@ -349,7 +352,7 @@ bool FRedFactionMovingGeometryWorldTickTest::RunTest(const FString& Parameters)
     FActorSpawnParameters Params; Params.Owner = LevelOwner;
     auto* Actor = Fixture.World->SpawnActor<ARedFactionMovingGeometryActor>(Params);
     Actor->AttachToComponent(LevelOwner->GetRootComponent(), FAttachmentTransformRules::SnapToTargetNotIncludingScale);
-    if (!TestTrue(TEXT("Tick scene builds"), Actor->Initialize(MakeWorldGeometry(),true,ERedFactionGraphicsPipeline::Original,Error)))
+    if (!TestTrue(TEXT("Tick scene builds"), Actor->Initialize(MakeWorldGeometry(),true,ERedFactionGraphicsPipeline::Unreal,Error)))
     { AddError(Error); return false; }
     auto* Mesh = Actor->FindSolid(301); Actor->BindLevelGeneration(1);
     Fixture.World->InitializeActorsForPlay(FURL());
@@ -535,7 +538,7 @@ bool FRedFactionMoverEffectReentrancyTest::RunTest(const FString& Parameters)
     if (!TestTrue(TEXT("World initialized"),Fixture.Initialize(Error))) return false;
     auto* Host=Fixture.World->SpawnActor<ARedFactionMovingGeometryActor>(); auto Source=MakeWorldGeometry();
     Source.MovingGroups[0].Keys[0].RawIntegerParameters[1]=701; Source.MovingGroups[0].Keys[1].RawIntegerParameters[0]=801;
-    if (!TestTrue(TEXT("Source initializes"),Host->Initialize(Source,false,ERedFactionGraphicsPipeline::Original,Error))) return false;
+    if (!TestTrue(TEXT("Source initializes"),Host->Initialize(Source,false,ERedFactionGraphicsPipeline::Unreal,Error))) return false;
     TArray<ERedFactionMoverEffect> Order;
     Host->OnEffect.BindLambda([&](int64 Generation,int64 Uid,const FRedFactionMoverEffect& Effect)
     {
@@ -564,7 +567,7 @@ bool FRedFactionMoverAudioDeliveryTest::RunTest(const FString& Parameters)
     auto& Group=Source.MovingGroups[0]; Group.RawBehaviorBooleans[0]=1; Group.Sounds.SetNum(4);
     for(auto& Sound:Group.Sounds) { Sound.Name=TEXT("player_respawn.wav"); Sound.Volume=0.4f; }
     auto* Host=Fixture.World->SpawnActor<ARedFactionMovingGeometryActor>();
-    if (!TestTrue(TEXT("Audio source initializes"),Host->Initialize(Source,false,ERedFactionGraphicsPipeline::Original,Error))) return false;
+    if (!TestTrue(TEXT("Audio source initializes"),Host->Initialize(Source,false,ERedFactionGraphicsPipeline::Unreal,Error))) return false;
     Host->BindLevelGeneration(1);
     TestFalse(TEXT("Stale audio callback rejected"),Host->PresentAudioEffect(101,{ERedFactionMoverEffect::DepartAudio,-1,true,1},2,Error));
     if (!TestTrue(TEXT("Departure decodes actual retail WAV"),Host->PresentAudioEffect(101,{ERedFactionMoverEffect::DepartAudio,-1,true,1},1,Error))) { AddError(Error); return false; }
@@ -582,11 +585,11 @@ bool FRedFactionMoverAudioDeliveryTest::RunTest(const FString& Parameters)
     Host->PresentAudioEffect(101,{ERedFactionMoverEffect::StopLoopAudio},1,Error);
     TestTrue(TEXT("Movement-only stop preserves stop sound"),Host->AudioVoices.ContainsByPredicate([](const auto& V){return V.Slot==2;}));
     Group.Sounds[1].Name=TEXT("DoorLoop_01.wav");
-    Host->Initialize(Source,false,ERedFactionGraphicsPipeline::Original,Error); Host->BindLevelGeneration(2);
+    Host->Initialize(Source,false,ERedFactionGraphicsPipeline::Unreal,Error); Host->BindLevelGeneration(2);
     TestTrue(TEXT("Metadata-looped movement starts"),Host->PresentAudioEffect(101,{ERedFactionMoverEffect::DepartAudio,-1,true,1},2,Error));
     auto* Looped=Host->AudioVoices.FindByPredicate([](const auto& V){return V.Slot==1;});
     TestTrue(TEXT("Bluebeard metadata owns looping"),Looped && Looped->Wave->bLooping);
-    Group.Sounds[1].Name.Reset(); Host->Initialize(Source,false,ERedFactionGraphicsPipeline::Original,Error); Host->BindLevelGeneration(2);
+    Group.Sounds[1].Name.Reset(); Host->Initialize(Source,false,ERedFactionGraphicsPipeline::Unreal,Error); Host->BindLevelGeneration(2);
     TestTrue(TEXT("Door closing sound dispatches"),Host->PresentAudioEffect(101,{ERedFactionMoverEffect::DepartAudio,-1,false,0},2,Error));
     TestTrue(TEXT("Closing direction selects slot3"),Host->AudioVoices.ContainsByPredicate([](const auto& V){return V.Slot==3;}));
     Host->ClearRuntime(); TestTrue(TEXT("Cleanup releases all wave/voice references"),Host->AudioVoices.IsEmpty());
@@ -843,7 +846,7 @@ bool FRedFactionMoverOccupancyReentrancyTest::RunTest(const FString& Parameters)
     auto Source = MakeWorldGeometry(); Source.MovingGroups[0].RawMovementMode=2;
     Source.MovingGroups[0].RawBehaviorBooleans[0]=1; Source.MovingGroups[0].Keys[1].RawFloatParameters[0]=0.5f;
     auto* Host=Fixture.World->SpawnActor<ARedFactionMovingGeometryActor>();
-    if (!TestTrue(TEXT("Host initializes"),Host->Initialize(Source,false,ERedFactionGraphicsPipeline::Original,Error))) return false;
+    if (!TestTrue(TEXT("Host initializes"),Host->Initialize(Source,false,ERedFactionGraphicsPipeline::Unreal,Error))) return false;
     Host->BindLevelGeneration(1); Host->ActivateMover(101,901,1); int32 Calls=0;
     Host->QueryOccupancy.BindLambda([&](int64 Generation,int64 MoverUid,int64 TriggerUid,bool Endpoint)
     {

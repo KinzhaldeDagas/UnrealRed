@@ -75,6 +75,9 @@ FRedFactionLevelMovingGroup Mover(int64 Uid)
 }
 }
 
+// Synthetic mover fixtures carry no native type9 birth receipt, which the
+// Original pipeline requires; mover mechanics are shared, so they use Unreal.
+// MovingGeometryRetailImport covers the Original birth path on a real level.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRedFactionAirlockRoomTest,"UnrealRed.Mission.Airlock.RoomQuery",EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
 bool FRedFactionAirlockRoomTest::RunTest(const FString& Parameters)
 {
@@ -148,7 +151,7 @@ bool FRedFactionAirlockWorldTest::RunTest(const FString& Parameters)
     Level->AppliedImportedLevelDescriptor=Level->BuildImportedLevelDescriptor(1); Level->bImportedLevelReadyForNetworkGameplay=true;
     Level->InitializeRuntimeLightStates(); Level->InitializeRuntimeMissionStates(); Level->InitializeRuntimeTriggerStates(); Level->RebuildImportedSceneInteractions();
     auto* Motion=W.World->SpawnActor<ARedFactionMovingGeometryActor>(); FString Error; if (!Motion) return false;
-    if (!TestTrue(TEXT("Real mover runtime initializes"),Motion->Initialize(Level->ImportedLevel,false,ERedFactionGraphicsPipeline::Original,Error))) { AddError(Error); return false; }
+    if (!TestTrue(TEXT("Real mover runtime initializes"),Motion->Initialize(Level->ImportedLevel,false,ERedFactionGraphicsPipeline::Unreal,Error))) { AddError(Error); return false; }
     Motion->BindLevelGeneration(1); Level->MovingGeometryActor=Motion;
     auto R=Level->ScanImportedTriggersForUse(Player);
     TestEqual(TEXT("First airlock query is handled but deferred"),R.AdmittedCount,1); TestEqual(TEXT("Deferred query has not committed effects"),R.CommittedCount,0);
