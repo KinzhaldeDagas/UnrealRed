@@ -67,8 +67,16 @@ bool RedFactionLocalMultiplayerAI::IsDeathmatchOpponent(
     // Possession can outlive roster removal during disconnect/round cleanup.
     // Only active registered participants may feed target selection, damage
     // awareness, squad separation and weapon safety's opponent exemption.
-    return State && State->IsLocalMultiplayerSession() && State->IsLocalMultiplayerGameplayActive() &&
-        State->GetRetailHUDPresentation().Mode == ERedFactionMultiplayerHUDMode::Deathmatch &&
-        State->PlayerArray.Contains(Observer->GetPlayerState()) &&
-        State->PlayerArray.Contains(Candidate->GetPlayerState());
+    if (!State || !State->IsLocalMultiplayerSession() || !State->IsLocalMultiplayerGameplayActive() ||
+        !State->PlayerArray.Contains(Observer->GetPlayerState()) ||
+        !State->PlayerArray.Contains(Candidate->GetPlayerState())) return false;
+    const auto Mode = State->GetRetailHUDPresentation().Mode;
+    if (Mode == ERedFactionMultiplayerHUDMode::Deathmatch || Mode == ERedFactionMultiplayerHUDMode::Disabled)
+        return true;
+    if (Mode != ERedFactionMultiplayerHUDMode::TeamDeathmatch) return false;
+    const auto* A = Observer->GetPlayerState<ARedFactionMultiplayerPlayerState>();
+    const auto* B = Candidate->GetPlayerState<ARedFactionMultiplayerPlayerState>();
+    return A && B && A->GetRedFactionTeam() >= 0 && A->GetRedFactionTeam() <= 1 &&
+        B->GetRedFactionTeam() >= 0 && B->GetRedFactionTeam() <= 1 &&
+        A->GetRedFactionTeam() != B->GetRedFactionTeam();
 }

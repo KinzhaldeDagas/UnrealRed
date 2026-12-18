@@ -901,6 +901,8 @@ public:
     bool QueryImportedNativePickupObstruction(const FVector& WorldStart, const FVector& WorldEnd,
         bool& OutObstructed, FString& OutError) const;
     //402160->4D0220mask3, geometry only. Points are raw level RF coordinates.
+    bool QueryImportedOriginalAIAcquisitionGeometry(const FVector& WorldStart, const FVector& WorldEnd,
+        int32& OutStartRoom, int32& OutEndRoom, bool& OutObstructed, FString& OutError) const;
     bool QueryImportedNativeAISightObstructionRF(const FVector3f& RawStart,
         const FVector3f& RawEnd, bool& OutObstructed, FString& OutError) const;
     bool CaptureNativeConstructorRoomReceipt(int32 SerializedOrdinal,

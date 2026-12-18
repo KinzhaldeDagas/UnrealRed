@@ -2,6 +2,7 @@
 
 #include "RedFactionBrowserCharacter.h"
 #include "RedFactionBrowserPlayerController.h"
+#include "RedFactionBrowserGameMode.h"
 #include "RedFactionImportedLevelActor.h"
 #include "RedFactionLocalMultiplayerSubsystem.h"
 #include "RedFactionMultiplayerState.h"
@@ -287,6 +288,8 @@ bool ARedFactionMultiplayerBotController::InitializeLocalBot(
     }
     BotLevel = LevelActor;
     BotSkill = Skill;
+    if (auto* Mode = GetWorld()->GetAuthGameMode<ARedFactionBrowserGameMode>())
+        Mode->AssignLocalMultiplayerTeam(Player);
     if (!State->TryAcknowledgePlayerLevelReady(Player, LevelActor, Snapshot.SessionRevision,
             Snapshot.LevelIdentity.Generation, Snapshot.LevelIdentity.ContentByteCount,
             Snapshot.LevelIdentity.ContentHash) || !PlayerCurrent())
@@ -467,7 +470,7 @@ bool ARedFactionMultiplayerBotController::SpawnFreshBotBody(FString& OutError)
         return Fail(TEXT("The bot's fresh RF body allocation lost its owner."));
     Body->RequestedCharacterIndex = ExpectedCharacter;
     Body->bUseRandomMultiplayerCharacter = false;
-    Body->ConfigureAsPreviewEnemy(ERedFactionAIPipeline::Unreal);
+    Body->ConfigureAsPreviewEnemy(URedFactionAIPipelineSubsystem::ResolveAIPipeline(this));
     if (!FreshBody.IsValid() || !AttemptCurrent(PreviousPawn))
         return Fail(TEXT("The bot's owner changed during AI configuration."));
     Body->AutoPossessAI = EAutoPossessAI::Disabled;

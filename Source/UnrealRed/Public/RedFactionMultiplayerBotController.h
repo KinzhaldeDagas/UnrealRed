@@ -8,8 +8,8 @@
 class ARedFactionImportedLevelActor;
 class ARedFactionBrowserCharacter;
 
-// An Unreal LAN opponent owns one persistent player identity and any number of
-// successive RF player bodies. This is an explicit Unreal AI extension.
+// A host multiplayer opponent owns one persistent identity across RF bodies.
+// It uses the selected Original/Unreal backend; host orchestration is an extension.
 UCLASS()
 class UNREALRED_API ARedFactionMultiplayerBotController : public ARedFactionAIController
 {

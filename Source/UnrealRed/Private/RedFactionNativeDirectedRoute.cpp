@@ -44,6 +44,27 @@ namespace RedFactionNativeDirectedRoutePrivate
     }
 }
 
+bool FRedFactionNativeDirectedRoute::EvaluateAvoidSegment(const FVector3f& Avoid,
+    const FVector3f& Start, const FVector3f& End, float SquaredThreshold, bool& OutAdmitted)
+{
+    using namespace RedFactionNativeDirectedRoutePrivate;
+    OutAdmitted = false;
+    if (SquaredThreshold == 0.0f) { OutAdmitted = true; return true; }
+    // The endpoint adapter supports finite source coordinates and finite
+    // intermediate lengths, rather than treating an unavailable domain as a
+    // known native rejection. The final unordered threshold comparison is kept.
+    if (!Finite(Avoid) || !Finite(Start) || !Finite(End) ||
+        !FMath::IsFinite(DistSq(End,Start))) return false;
+    float Along = 0;
+    const FVector3f Point = Closest(Avoid,Start,End,Along);
+    if (!Finite(Point)) return false;
+    if (Point.X == Start.X && Point.Y == Start.Y && Point.Z == Start.Z)
+    { OutAdmitted = true; return true; }
+    const float Squared = DistSq(Avoid,Point);
+    OutAdmitted = !(SquaredThreshold > Squared); // Native unordered admits.
+    return true;
+}
+
 FRedFactionNativeDirectedRoute::FNode* FRedFactionNativeDirectedRoute::Node(FRedFactionOriginalAIRoute& R,int32 Id)
 {
     return R.ResolveNode(Id);

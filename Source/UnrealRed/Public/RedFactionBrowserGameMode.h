@@ -11,6 +11,7 @@ class ARedFactionImportedLevelActor;
 class ARedFactionMultiplayerBotController;
 class ARedFactionMultiplayerPlayerState;
 enum class ERedFactionLocalMultiplayerMatchEndReason : uint8;
+enum class ERedFactionMultiplayerHUDMode : uint8;
 
 UCLASS()
 class UNREALRED_API ARedFactionBrowserGameMode : public AGameModeBase
@@ -33,6 +34,9 @@ public:
     virtual void HandleStartingNewPlayer_Implementation(APlayerController* NewPlayer) override;
 
     bool IsLocalMultiplayerMatch() const { return bLocalMultiplayerMatch; }
+    bool RestartDeveloperMatch(ARedFactionBrowserPlayerController* Requester,
+        ERedFactionMultiplayerHUDMode Mode, FString& OutError);
+    void AssignLocalMultiplayerTeam(ARedFactionMultiplayerPlayerState* Player);
     static ERedFactionLocalMultiplayerMatchEndReason EvaluateLocalMatchEnd(
         int32 FragLimit, float TimeLimitSeconds, double ElapsedSeconds, TConstArrayView<int32> Scores);
     void RecordLocalMultiplayerDeath(ARedFactionBrowserCharacter* Victim, AActor* Killer,
@@ -47,6 +51,7 @@ private:
     void SetLocalMatchSuppressed(bool bSuppressed);
     void BeginLocalMatchIntermission(ERedFactionLocalMultiplayerMatchEndReason Reason);
     bool ReloadLocalMatch();
+    void ResetLocalMatchPresentation();
     int32 LocalFragLimit = 30;
     int32 LocalTimeLimitMinutes = 30;
     int32 LocalRoundSequence = 1;

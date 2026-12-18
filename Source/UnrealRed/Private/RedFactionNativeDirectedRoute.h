@@ -70,6 +70,10 @@ struct FRedFactionNativeDirectedRouteBuildTicket
 class FRedFactionNativeDirectedRoute
 {
 public:
+    //518510: threshold is already squared; a closest point equal to Start
+    //admits escape even when Start lies inside the exclusion distance.
+    static bool EvaluateAvoidSegment(const FVector3f& Avoid, const FVector3f& Start,
+        const FVector3f& End, float SquaredThreshold, bool& OutAdmitted);
     static FRedFactionNativeDirectedRouteResult BeginBuild(FRedFactionOriginalAIRoute& Route,
         IRedFactionNativeDirectedRouteBackend& Backend, const FVector3f& Destination,
         FRedFactionNativeDirectedRouteBuildTicket& OutTicket);

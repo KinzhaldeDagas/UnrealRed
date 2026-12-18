@@ -5,6 +5,7 @@
 #include "Engine/EngineBaseTypes.h"
 #include "Subsystems/GameInstanceSubsystem.h"
 #include "RedFactionMultiplayerBotSkill.h"
+#include "RedFactionMultiplayerState.h"
 #include "RedFactionLocalMultiplayerSubsystem.generated.h"
 
 class UNetDriver;
@@ -13,6 +14,13 @@ USTRUCT(BlueprintType)
 struct FRedFactionLocalMultiplayerHostOptions
 {
     GENERATED_BODY()
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Red Faction|Multiplayer")
+    ERedFactionMultiplayerHUDMode MatchMode = ERedFactionMultiplayerHUDMode::Deathmatch;
+
+    // Runs the same match lifecycle in this process without opening a LAN port.
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Red Faction|Multiplayer")
+    bool bOfflinePractice = false;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Red Faction|Multiplayer")
     FString LogicalLevelFileName = TEXT("dm01.rfl");
@@ -65,6 +73,9 @@ public:
     bool ConsumeReturnToMenuRequest();
     void ReportFailure(const FString& Error);
     bool IsHostInstallSourceCurrent() const;
+    bool SetHostBotCount(int32 Count, FString& OutError);
+    bool SetHostMatchMode(ERedFactionMultiplayerHUDMode Mode, FString& OutError);
+    static bool IsSupportedMatchMode(ERedFactionMultiplayerHUDMode Mode);
 
     static bool IsSupportedPlayerCount(int32 Count);
     static TConstArrayView<int32> GetSupportedFragLimits();

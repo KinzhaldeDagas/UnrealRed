@@ -12,12 +12,14 @@ public:
         StartRedFactionCombatTransportProbe();
         StartRedFactionLevelCombatProbe();
         StartRedFactionLocalMultiplayerProbe();
+        StartRedFactionDevGameModeProbe();
     }
 
     virtual void ShutdownModule() override
     {
         StopRedFactionLevelCombatProbe();
         StopRedFactionLocalMultiplayerProbe();
+        StopRedFactionDevGameModeProbe();
         StopRedFactionCombatTransportProbe();
         FDefaultGameModuleImpl::ShutdownModule();
     }

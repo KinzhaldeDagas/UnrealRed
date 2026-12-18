@@ -29,7 +29,7 @@ namespace RedFactionLocalMultiplayerAI
     // Current possession and a live RF multiplayer identity are required; a
     // retained corpse/player state alone cannot become a combat participant.
     UNREALRED_API bool IsLivingParticipant(const APawn* Pawn);
-    // Only the implemented LAN Deathmatch mode supplies this relationship.
-    // Missing/retired identities and other modes retain their existing policy.
+    // Shared combat relationship for Deathmatch, unscored Free Play and Team
+    // Deathmatch. Unassigned teams and unsupported objectives stay protected.
     UNREALRED_API bool IsDeathmatchOpponent(const APawn* Observer, const APawn* Candidate);
 }

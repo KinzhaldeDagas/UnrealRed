@@ -5,6 +5,7 @@
 #include "RedFactionOriginalMovementRuntime.h"
 #include "RedFactionOriginalFacing.h"
 #include "RedFactionNativeConstructorRoom.h"
+#include "RedFactionNativeDirectedRoute.h"
 #include "RedFactionNativeWeaponCursor.h"
 #include "RedFactionEntitySpeechResources.h"
 #include "RedFactionNativeWeaponTable.h"
@@ -41615,6 +41616,9 @@ bool ARedFactionBrowserCharacter::IsValidPreviewEnemyCombatTarget(
         return false;
     }
 
+    if (bLocalMultiplayerBot)
+        return RedFactionLocalMultiplayerAI::IsDeathmatchOpponent(this, TargetPawn);
+
     if (AIPipeline == ERedFactionAIPipeline::Unreal)
     {
         const ARedFactionAIController* AltController = Cast<ARedFactionAIController>(Controller);
@@ -42258,7 +42262,7 @@ void ARedFactionBrowserCharacter::SetAIPipeline(
     const ERedFactionAIPipeline NewAIPipeline)
 {
     const ERedFactionAIPipeline ResolvedPipeline =
-        bLocalMultiplayerBot ? ERedFactionAIPipeline::Unreal : ResolveRedFactionAIPipeline(NewAIPipeline);
+        ResolveRedFactionAIPipeline(NewAIPipeline);
     const bool bPipelineChanged = AIPipeline != ResolvedPipeline;
     AIPipeline = ResolvedPipeline;
 
@@ -42443,7 +42447,7 @@ void ARedFactionBrowserCharacter::ConfigureLocalMultiplayerBotSkill(
 {
     bLocalMultiplayerBot = true;
     LocalMultiplayerBotSkill = Skill;
-    SetAIPipeline(ERedFactionAIPipeline::Unreal);
+    SetAIPipeline(AIPipeline);
     PreviewEnemyCombatFireThinkSeconds = 0.0f;
     PreviewEnemyCombatTargetThinkSeconds = 0.0f;
     if (HasAuthority()) { ForceNetUpdate(); }
@@ -42519,6 +42523,9 @@ bool ARedFactionBrowserCharacter::CaptureDecodedOriginalAIClassMaximumRotational
 bool ARedFactionBrowserCharacter::CanRequestPreviewEnemyHostSteering() const
 {
     if (AIPipeline != ERedFactionAIPipeline::Original) return true;
+    // Player-class multiplayer bots have no authored NPC steering owner.
+    // Keep their host locomotion adapter separate from native NPC admission.
+    if (bLocalMultiplayerBot && !bPreviewEnemyHasOriginalSourceEntity) return true;
     float MaximumRotationalVelocity = 0.0f;
     FString Error;
     //Only410920's no-new-steering prefix is represented here. Positive-rate
@@ -42953,8 +42960,7 @@ void ARedFactionBrowserCharacter::ConfigureAsPreviewEnemy(
     ResetOriginalAIPanicOwner();
     bPreviewEnemy = true;
     CharacterMetadata.bPreviewEnemy = true;
-    AIPipeline = bLocalMultiplayerBot
-        ? ERedFactionAIPipeline::Unreal : ResolveRedFactionAIPipeline(NewAIPipeline);
+    AIPipeline = ResolveRedFactionAIPipeline(NewAIPipeline);
     AIControllerClass = ARedFactionAIController::StaticClass();
     AutoPossessAI = EAutoPossessAI::PlacedInWorldOrSpawned;
     AnimationUpdateIntervalSeconds = 0.08f;
@@ -45854,6 +45860,24 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
 
         const FVector EyeLocation = CurrentLocation + FVector(0.0f, 0.0f, PreviewEnemyCombatVisionHeight);
 
+        if (AIPipeline == ERedFactionAIPipeline::Original)
+        {
+            auto* Level = GetDecodedBurnLevelActor();
+            if (!IsValid(Level)) return false;
+            int32 StartRoom = INDEX_NONE, EndRoom = INDEX_NONE;
+            bool Obstructed = false;
+            FString Error;
+            if (!Level->QueryImportedOriginalAIAcquisitionGeometry(EyeLocation, OutTargetLocation,
+                    StartRoom, EndRoom, Obstructed, Error))
+            {
+                UE_LOG(LogRedFactionBrowserCharacter, Verbose, TEXT("Original acquisition geometry unavailable: %s"), *Error);
+                return false;
+            }
+            // Native mask3 excludes character/clutter collision and includes
+            // see-through face rules and current hidden type9 solid geometry.
+            return !Obstructed;
+        }
+
         FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(RedFactionPreviewEnemyCombatVision), true, this);
         QueryParams.AddIgnoredActor(this);
 
@@ -45915,14 +45939,20 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
         {
             TArray<APawn*, TInlineAllocator<4>> CandidatePawns;
             TArray<FRedFactionOriginalAITargetCandidate, TInlineAllocator<4>> Candidates;
-            for (FConstPlayerControllerIterator Iterator = World->GetPlayerControllerIterator();
-                 Iterator;
-                 ++Iterator)
+            TArray<APawn*> Participants;
+            if (bLocalMultiplayerBot)
             {
-                const APlayerController* PlayerController = Iterator->Get();
-                APawn* CandidatePawn = PlayerController
-                    ? PlayerController->GetPawn()
-                    : nullptr;
+                if (const auto* State = World->GetGameState<ARedFactionMultiplayerGameState>())
+                    for (APlayerState* Player : State->PlayerArray)
+                        if (IsValid(Player) && Player->GetPawn()) Participants.Add(Player->GetPawn());
+            }
+            else
+            {
+                for (FConstPlayerControllerIterator Iterator = World->GetPlayerControllerIterator(); Iterator; ++Iterator)
+                    if (const APlayerController* Player = Iterator->Get()) Participants.Add(Player->GetPawn());
+            }
+            for (APawn* CandidatePawn : Participants)
+            {
                 if (!IsValidPreviewEnemyCombatTarget(CandidatePawn) ||
                     CandidatePawns.Contains(CandidatePawn))
                 {
@@ -45930,7 +45960,9 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
                 }
 
                 bool bEligible = true;
-                if (PipelineProfile.bUseDecodedFriendlinessAdmission)
+                if (bLocalMultiplayerBot)
+                    bEligible = RedFactionLocalMultiplayerAI::IsDeathmatchOpponent(this, CandidatePawn);
+                else if (PipelineProfile.bUseDecodedFriendlinessAdmission)
                 {
                     const bool bIdentifierOverride =
                         HasPreviewEnemyOriginalTargetAdmissionOverride(
@@ -45948,7 +45980,10 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
                     //path's host pose adapter, not retained native7E0 state.
                     bool bDirectionalBypass = (PreviewEnemyOriginalGotoOwnerFlagMask & 0x20000u) != 0;
                     const bool bThresholdAvailable = bDirectionalBypass ||
-                        TryGetOriginalAISourceDirectionDotThreshold(DirectionDotThreshold);
+                        (bLocalMultiplayerBot
+                            ? (DirectionDotThreshold = FRedFactionOriginalAIDirectionalAdmission::ResolveNativeClassSourceDotThreshold(
+                                PipelineProfile.PeripheralVisionHalfAngleDegrees * 2.0f), true)
+                            : TryGetOriginalAISourceDirectionDotThreshold(DirectionDotThreshold));
                     bEligible = bThresholdAvailable &&
                         FRedFactionOriginalAIPeerDirectionalAdmission::ApplyOneShot(
                             bDirectionalBypass,
@@ -46856,6 +46891,32 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
             }
             else if (!CombatMoveDirection.IsNearlyZero())
             {
+                bool bHostCombatMoveAdmitted = true;
+                if (bLocalMultiplayerBot && AIPipeline == ERedFactionAIPipeline::Original &&
+                    DistanceToTarget2D <= DesiredHoldRange + ApproachSlack)
+                {
+                    auto* Level = GetDecodedBurnLevelActor();
+                    float RadiusRF = 0, HeightRF = 0;
+                    bool Admitted = false, Clear = false;
+                    if (!IsValid(Level) || !GetDecodedOriginalAIInitializationDimensions(RadiusRF, HeightRF))
+                        bHostCombatMoveAdmitted = false;
+                    else
+                    {
+                    const FTransform Frame = Level->GetActorTransform();
+                    const auto Raw = [&](const FVector& P)
+                    { const FVector L = Frame.InverseTransformPosition(P) / 100.0; return FVector3f(L.X,L.Z,-L.Y); };
+                    // This remains host movement admission. The native evade
+                    // graph search/mode7/12 owner is not replaced by this leaf.
+                    const FVector End = CurrentLocation + CombatMoveDirection.GetSafeNormal() *
+                        FMath::Max(30.0f, CharacterMovement->MaxWalkSpeed * DeltaSeconds);
+                    if (!FRedFactionNativeDirectedRoute::EvaluateAvoidSegment(Raw(CombatTargetGroundLocation),
+                            Raw(CurrentLocation),Raw(End),4.0f,Admitted) || !Admitted ||
+                        !Level->QueryImportedAISphereClearance(CurrentLocation,End,
+                            RadiusRF * 100.0f * static_cast<float>(Frame.GetScale3D().X),Clear) || !Clear)
+                        bHostCombatMoveAdmitted = false;
+                    }
+                }
+                if (bHostCombatMoveAdmitted)
                 AddMovementInput(CombatMoveDirection.GetSafeNormal(), 1.0f);
             }
         }

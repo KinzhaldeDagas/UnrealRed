@@ -1951,6 +1951,7 @@ private:
     friend class FRedFactionLocalMultiplayerBotSkillFireTest;
     friend class FRedFactionLocalMultiplayerRelationsRuntimeTest;
     friend class FRedFactionLocalMultiplayerProbeAccess;
+    friend class FRedFactionOriginalMPProbeAccess;
     friend class FRedFactionLevelCombatProbeAccess;
     friend class FRedFactionAIExhaustionFallbackRuntimeTest;
     friend class FRedFactionAILauncherReloadRuntimeTest;

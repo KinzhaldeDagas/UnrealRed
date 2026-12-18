@@ -23,6 +23,8 @@ struct FRedFactionOrientation;
 struct FRedFactionWeaponRuntimeProfile;
 class SBorder;
 class SOverlay;
+class SWidget;
+enum class ERedFactionMultiplayerHUDMode : uint8;
 class SRedFactionAssetBrowser;
 class UMediaPlayer;
 class UMediaSoundComponent;
@@ -212,6 +214,18 @@ public:
     UFUNCTION(BlueprintCallable, Category="Red Faction|Browser")
     void ToggleDevMenu();
 
+    bool CanChangeDevGameMode() const;
+    ERedFactionMultiplayerHUDMode GetDevGameMode() const;
+    bool SetDevGameMode(ERedFactionMultiplayerHUDMode Mode, FString& OutError);
+    bool RestartDevGame(FString& OutError);
+
+    UFUNCTION(Exec)
+    void RFGameMode(int32 Mode);
+    UFUNCTION(Exec)
+    void RFRestartGame();
+    UFUNCTION(Exec)
+    void RFBotCount(int32 Count);
+
     UFUNCTION(BlueprintCallable, Category="Red Faction|Graphics")
     void SetGraphicsPipeline(ERedFactionGraphicsPipeline NewGraphicsPipeline);
 
@@ -298,6 +312,11 @@ public:
     int32 PlayerSelectedCharacterIndex = 0;
 
 private:
+    TSharedRef<SWidget> BuildDevGameModeControls();
+    FString DevGameModeStatus;
+    TOptional<int32> DevBotCountOverride;
+    int32 GetDevBotCount() const;
+    void ApplyDevBotCount();
     friend class FRedFactionMenuInputSuppressionBalanceTest;
     friend class FRedFactionHUDPersonaWorldTest;
     friend class FRedFactionHeadlessMovieRuntimeTest;

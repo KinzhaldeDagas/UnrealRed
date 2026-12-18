@@ -72,6 +72,35 @@ bool URedFactionLocalMultiplayerSubsystem::IsSupportedPlayerCount(const int32 Co
     return false;
 }
 
+bool URedFactionLocalMultiplayerSubsystem::IsSupportedMatchMode(const ERedFactionMultiplayerHUDMode Mode)
+{
+    return Mode == ERedFactionMultiplayerHUDMode::Disabled ||
+        Mode == ERedFactionMultiplayerHUDMode::Deathmatch ||
+        Mode == ERedFactionMultiplayerHUDMode::TeamDeathmatch;
+}
+
+bool URedFactionLocalMultiplayerSubsystem::SetHostBotCount(int32 Count, FString& OutError)
+{
+    if (Count < 0 || !IsHosting() || IsBusy() || !IsHostInstallSourceCurrent())
+    { OutError = TEXT("Only the ready host can set a non-negative bot count."); return false; }
+    HostOptions.BotCount = Count;
+    OutError.Reset();
+    return true;
+}
+
+bool URedFactionLocalMultiplayerSubsystem::SetHostMatchMode(
+    const ERedFactionMultiplayerHUDMode Mode, FString& OutError)
+{
+    if (!IsHosting() || IsBusy() || !IsHostInstallSourceCurrent() || !IsSupportedMatchMode(Mode))
+    {
+        OutError = TEXT("Only the ready host can select Free Play, Deathmatch or Team Deathmatch.");
+        return false;
+    }
+    HostOptions.MatchMode = Mode;
+    OutError.Reset();
+    return true;
+}
+
 TConstArrayView<int32> URedFactionLocalMultiplayerSubsystem::GetSupportedFragLimits()
 {
     static constexpr int32 Values[] = {1,5,10,15,20,25,30,35,40,45,50,75,100};
@@ -180,13 +209,13 @@ bool URedFactionLocalMultiplayerSubsystem::HostGame(
     if (!CanStartRequest(OutError)) { LastError = OutError; return false; }
     FRedFactionLocalMultiplayerHostOptions Validated = Options;
     Validated.LogicalLevelFileName.TrimStartAndEndInline();
-    if (Validated.Port <= 0 || Validated.Port > 65535 ||
+    if (!IsSupportedMatchMode(Validated.MatchMode) || Validated.Port <= 0 || Validated.Port > 65535 ||
         !IsSupportedPlayerCount(Validated.MaxPlayers) ||
         !IsSupportedMatchLimits(Validated.FragLimit,Validated.TimeLimitMinutes) ||
-        Validated.BotCount < 0 || Validated.BotCount >= Validated.MaxPlayers ||
+        Validated.BotCount < 0 ||
         static_cast<uint8>(Validated.BotSkill) > static_cast<uint8>(ERedFactionMultiplayerBotSkill::Hard))
     {
-        OutError = TEXT("Select supported player/match limits, a port from 1 to 65535, and bots leaving at least one human slot.");
+        OutError = TEXT("Select supported player/match limits, a port from 1 to 65535, and a non-negative bot count.");
         LastError = OutError;
         return false;
     }
@@ -232,12 +261,13 @@ bool URedFactionLocalMultiplayerSubsystem::HostGame(
     bReturnToMenuRequested = false;
     Phase = ESessionPhase::Hosting;
     LastError.Reset();
-    StatusText = FString::Printf(TEXT("Hosting %s on port %d…"),
-        *HostOptions.LogicalLevelFileName,HostOptions.Port);
+    StatusText = HostOptions.bOfflinePractice
+        ? FString::Printf(TEXT("Starting offline match on %s…"), *HostOptions.LogicalLevelFileName)
+        : FString::Printf(TEXT("Hosting %s on port %d…"), *HostOptions.LogicalLevelFileName,HostOptions.Port);
     ++RequestSerial;
     FURL URL(nullptr,EntryMap,TRAVEL_Absolute);
     URL.Port = HostOptions.Port;
-    URL.AddOption(TEXT("listen"));
+    if (!HostOptions.bOfflinePractice) { URL.AddOption(TEXT("listen")); }
     URL.AddOption(TEXT("RFLocalMultiplayer=1"));
     URL.AddOption(*FString::Printf(TEXT("Name=%s"),*HostOptions.PlayerName));
     URL.AddOption(*FString::Printf(TEXT("RFPlayerName=%s"),*HostOptions.PlayerName));
@@ -298,7 +328,9 @@ void URedFactionLocalMultiplayerSubsystem::MarkPlaying()
     if (Phase == ESessionPhase::Hosting || Phase == ESessionPhase::Joining)
     {
         Phase = ESessionPhase::Playing;
-        StatusText = bHosting
+        StatusText = bHosting && HostOptions.bOfflinePractice
+            ? FString::Printf(TEXT("Offline match on %s"), *HostOptions.LogicalLevelFileName)
+            : bHosting
             ? FString::Printf(TEXT("Hosting %s on port %d"),*HostOptions.LogicalLevelFileName,HostOptions.Port)
             : TEXT("Connected to LAN game");
         UE_LOG(LogRedFactionLocalMultiplayer,Log,TEXT("RF_LAN_PLAYING hosting=%d"),bHosting ? 1 : 0);

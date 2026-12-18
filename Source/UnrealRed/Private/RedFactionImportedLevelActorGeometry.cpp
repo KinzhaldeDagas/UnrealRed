@@ -217,6 +217,41 @@ bool ARedFactionImportedLevelActor::QueryImportedNativePickupObstruction(
     return true;
 }
 
+bool ARedFactionImportedLevelActor::QueryImportedOriginalAIAcquisitionGeometry(
+    const FVector& WorldStart, const FVector& WorldEnd, int32& OutStartRoom, int32& OutEndRoom,
+    bool& OutObstructed, FString& OutError) const
+{
+    OutStartRoom = OutEndRoom = INDEX_NONE;
+    OutObstructed = false;
+    if (WorldStart.ContainsNaN() || WorldEnd.ContainsNaN() || !EnsureImportedRuntimeGeometry())
+    { OutError = TEXT("Original acquisition requires current geometry and finite host pose endpoints."); return false; }
+    const int64 Generation = GetImportedLevelGeneration();
+    const uint64 Publication = GetImportedRuntimeGeometryPublicationEpoch();
+    const FTransform Frame = GetActorTransform();
+    const auto Current = [&]() { return IsImportedRuntimeGeometryPublished() &&
+        GetImportedLevelGeneration() == Generation && GetImportedRuntimeGeometryPublicationEpoch() == Publication &&
+        GetActorTransform().Equals(Frame, 0.0); };
+    const auto Raw = [&](const FVector& World)
+    {
+        const FVector Local = Frame.InverseTransformPosition(World) / 100.0;
+        return FVector3f(Local.X, Local.Z, -Local.Y);
+    };
+    const FVector3f Start = Raw(WorldStart), End = Raw(WorldEnd);
+    int32 StartRoom = INDEX_NONE, EndRoom = INDEX_NONE;
+    bool Blocked = false;
+    // Point ownership uses the native BSP/room query, without a nearest-room
+    // fallback. Known NULL is a value, not missing geometry or ROOM+352.
+    if (!RuntimeGeometry.QueryNativeRoomRF(Start, StartRoom) || !Current() ||
+        !RuntimeGeometry.QueryNativeRoomRF(End, EndRoom) || !Current() ||
+        !QueryImportedNativeAISightObstructionRF(Start, End, Blocked, OutError) || !Current())
+    {
+        if (OutError.IsEmpty()) OutError = TEXT("Native acquisition room/sight provider changed or is unavailable.");
+        return false;
+    }
+    OutStartRoom = StartRoom; OutEndRoom = EndRoom; OutObstructed = Blocked;
+    OutError.Reset(); return true;
+}
+
 bool ARedFactionImportedLevelActor::QueryImportedNativeAISightObstructionRF(
     const FVector3f& RawStart, const FVector3f& RawEnd, bool& OutObstructed, FString& OutError) const
 {

@@ -73,6 +73,7 @@
 #include "Widgets/Input/SSlider.h"
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SScrollBox.h"
 #include "Widgets/SOverlay.h"
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/Text/STextBlock.h"
@@ -905,6 +906,8 @@ namespace
         // Native45DBA0's original name table: DM0, CTF1, TeamDM2.
         switch (Mode)
         {
+        // Unscored developer Free Play still uses DM spawn selection.
+        case ERedFactionMultiplayerHUDMode::Disabled:
         case ERedFactionMultiplayerHUDMode::Deathmatch: OutMode=0; return true;
         case ERedFactionMultiplayerHUDMode::CaptureTheFlag: OutMode=1; return true;
         case ERedFactionMultiplayerHUDMode::TeamDeathmatch: OutMode=2; return true;
@@ -10250,7 +10253,15 @@ void ARedFactionBrowserPlayerController::EnsureBrowser()
     [
         SNew(SBox)
         .WidthOverride(420.0f)
+        .MaxDesiredHeight_Lambda([]()
+        {
+            const auto* Viewport = GEngine && GEngine->GameViewport ? GEngine->GameViewport->Viewport : nullptr;
+            return FOptionalSize(Viewport ? FMath::Max(120.0f, Viewport->GetSizeXY().Y - 84.0f) : 640.0f);
+        })
         [
+            SNew(SScrollBox)
+            + SScrollBox::Slot()
+            [
             SNew(SVerticalBox)
             + SVerticalBox::Slot()
             .AutoHeight()
@@ -10265,6 +10276,8 @@ void ARedFactionBrowserPlayerController::EnsureBrowser()
                 SNew(STextBlock)
                 .Text(FText::FromString(TEXT("Press M to close. These options apply to the current imported level and future level loads.")))
             ]
+            + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 12.0f)
+            [ BuildDevGameModeControls() ]
             + SVerticalBox::Slot()
             .AutoHeight()
             .Padding(0.0f, 0.0f, 0.0f, 8.0f)
@@ -11200,6 +11213,7 @@ void ARedFactionBrowserPlayerController::EnsureBrowser()
                 {
                     return GetDevMenuActiveLevelText();
                 })
+            ]
             ]
         ]
     ];
