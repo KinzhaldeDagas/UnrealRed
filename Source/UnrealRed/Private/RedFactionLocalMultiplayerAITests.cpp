@@ -177,8 +177,11 @@ bool FRedFactionLocalMultiplayerAIBehaviorTest::RunTest(const FString& Parameter
         TestEqual(TEXT("Legitimate sight becomes selectable after the selected reaction delay"),
             Controller->ResolveUnrealCombatTarget(4200),static_cast<APawn*>(Human));
     }
+    // Multiplayer bots follow the selected AI backend (docs/original_multiplayer_bots.md).
     Shooter->SetAIPipeline(ERedFactionAIPipeline::Original);
-    TestEqual(TEXT("Global preview settings cannot disable a LAN bot's advanced brain"),Shooter->GetAIPipeline(),ERedFactionAIPipeline::Unreal);
+    TestEqual(TEXT("A LAN bot follows a selected Original backend"),Shooter->GetAIPipeline(),ERedFactionAIPipeline::Original);
+    Shooter->SetAIPipeline(ERedFactionAIPipeline::Unreal);
+    TestEqual(TEXT("A LAN bot returns to the selected Unreal backend"),Shooter->GetAIPipeline(),ERedFactionAIPipeline::Unreal);
     TestEqual(TEXT("The possessed bot controller keeps its advanced perception"),Controller->GetAIPipeline(),ERedFactionAIPipeline::Unreal);
     HumanController->UnPossess();
     TestFalse(TEXT("A retained human PlayerState is not a current combat body"),Controller->IsEligibleUnrealCombatTarget(Human));

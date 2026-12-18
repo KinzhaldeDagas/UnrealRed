@@ -349,9 +349,13 @@ bool FRedFactionAltAIProjectileAdmissionRuntimeTest::RunTest(const FString& Para
         Shooter->IsAltAIWeaponActionObstructed(Target, AimPoint, Profile, false));
     Shooter->UpdatePreviewEnemyMovement(0.01f);
     Shooter->GetCharacterMovement()->SetComponentTickEnabled(false);
-    TestEqual(TEXT("Original still launches with the physical-only box present"), CountProjectiles(), 1);
-    TestEqual(TEXT("Original retains its actual one-round firing cost"),
-        Shooter->OwnedWeapons[Rocket].LoadedAmmo, OriginalLoadedBefore - 1);
+    // Original acquisition uses native RF room/sight geometry with no Unreal
+    // collision fallback (docs/native_evasion_room_continuation.md). This
+    // fixture publishes no RF geometry, so Original must fail closed rather
+    // than fire; live Original firing is covered by RFDevGameModeProbe.
+    TestEqual(TEXT("Original without published RF geometry does not launch"), CountProjectiles(), 0);
+    TestEqual(TEXT("Original without published RF geometry spends no ammo"),
+        Shooter->OwnedWeapons[Rocket].LoadedAmmo, OriginalLoadedBefore);
     TestEqual(TEXT("Original launch also preserves its reserve pool"), Shooter->OwnedWeapons[Rocket].AmmoCount, ReserveBefore);
     return !HasAnyErrors();
 }
