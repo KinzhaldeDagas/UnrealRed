@@ -232,6 +232,21 @@ public:
         bool bCreateCollision,
         FString& OutError);
 
+    // A still model of several parts, each at its place, its glowing panes
+    // marked additive.
+    static bool LoadVirtualVfxModelSections(
+        UObject* WorldContextObject,
+        const FString& LogicalFileName,
+        TArray<FRedFactionMeshSection>& OutSections,
+        FString& OutError);
+
+    // Only the parts of a cockpit that show numbers, gauges and lamps.
+    static bool LoadVirtualVfxDialSections(
+        UObject* WorldContextObject,
+        const FString& LogicalFileName,
+        TArray<FRedFactionMeshSection>& OutSections,
+        FString& OutError);
+
     static bool BuildProceduralMeshFromVirtualVfxFrame(
         UObject* WorldContextObject,
         UProceduralMeshComponent* ProceduralMeshComponent,

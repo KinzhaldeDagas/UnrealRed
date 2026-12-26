@@ -1,4 +1,13 @@
 #include "RedFactionBrowserCharacter.h"
+#include "RedFactionCampaign.h"
+#include "RedFactionVehicleActor.h"
+#include "RedFactionGameSettings.h"
+#include "RedFactionGlassPhysics.h"
+#include "RedFactionPoseUpload.h"
+#include "RedFactionCaptureTheFlag.h"
+#include "RedFactionCasingLitter.h"
+#include "RedFactionCombatLight.h"
+#include "RedFactionLocalMultiplayerSubsystem.h"
 #include "RedFactionRealLevelTestFixture.h"
 #include "RedFactionOriginalDamagePools.h"
 #include "RedFactionOriginalSpeechRuntime.h"
@@ -7,6 +16,7 @@
 #include "RedFactionOriginalFacing.h"
 #include "RedFactionNativeConstructorRoom.h"
 #include "RedFactionNativeDirectedRoute.h"
+#include "RedFactionNativeAvoidGraph.h"
 #include "RedFactionNativeWeaponCursor.h"
 #include "RedFactionEntitySpeechResources.h"
 #include "RedFactionNativeWeaponTable.h"
@@ -35,6 +45,7 @@
 #if PLATFORM_MAC
 #include "UnrealRedDK2Bridge.h"
 #endif
+#include "Components/BoxComponent.h"
 #include "Components/AudioComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/InputComponent.h"
@@ -68,6 +79,7 @@
 #include "Net/UnrealNetwork.h"
 #include "Perception/AISense_Damage.h"
 #include "Perception/AISense_Hearing.h"
+#include "PhysicalMaterials/PhysicalMaterial.h"
 #include "PhysicsEngine/PhysicsConstraintComponent.h"
 #include "ProceduralMeshComponent.h"
 #include "RedFactionAIController.h"
@@ -84,6 +96,7 @@
 #include "RedFactionMultiplayerState.h"
 #include "RedFactionGraphicsPipeline.h"
 #include "RedFactionGlobalSoundRuntime.h"
+#include "RedFactionUnrealAudio.h"
 #include "RedFactionRespawnFxActor.h"
 #include "RedFactionWeaponImpactDecalActor.h"
 #include "RedFactionWeaponImpactRouting.h"
@@ -91,6 +104,7 @@
 #include "RedFactionWeaponParticleFxActor.h"
 #include "RedFactionWeaponProjectileActor.h"
 #include "RedFactionWeaponPickupActor.h"
+#include "RedFactionRagdollRig.h"
 #include "RedFactionWeaponTrace.h"
 #include "RedFactionVirtualFileSourceIdentity.h"
 #include "RedFactionOriginalWeaponResources.h"
@@ -137,7 +151,6 @@ namespace
     constexpr double RetailPostSpawnFireLockoutSeconds = 0.25;
     constexpr int32 RetailOrdinaryCorpseLimit = 5;
     constexpr int32 UnrealRagdollCorpseLimit = 24;
-    constexpr int32 UnrealRagdollMaximumPhysicsBodies = 14;
     constexpr double RetailCorpseRetirementSeconds = 1.0;
     constexpr float RetailAnimationTicksPerSecond = 4800.0f;
     constexpr float DeveloperNoClipFlySpeedCentimetersPerSecond = 1200.0f;
@@ -551,20 +564,34 @@ namespace
     }
 
     int32 ResolveCorpseLimitForGraphicsPipeline(
-        const ERedFactionGraphicsPipeline GraphicsPipeline)
+        const ERedFactionGraphicsPipeline GraphicsPipeline,
+        const int32 BotCount = INDEX_NONE)
     {
-        return GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal
-            ? UnrealRagdollCorpseLimit
-            : RetailOrdinaryCorpseLimit;
+        if (GraphicsPipeline != ERedFactionGraphicsPipeline::Unreal) return RetailOrdinaryCorpseLimit;
+        // Multiplayer keeps two bodies for every bot. The campaign has no bots.
+        if (BotCount == INDEX_NONE) return UnrealRagdollCorpseLimit;
+        return BotCount > 0 ? BotCount * 2 : RetailOrdinaryCorpseLimit;
+    }
+
+    // The bots of the match or of the free play level; INDEX_NONE in the campaign.
+    int32 ResolveMultiplayerBotCount(const UWorld* World)
+    {
+        const auto* Session = World && World->GetGameInstance()
+            ? World->GetGameInstance()->GetSubsystem<URedFactionLocalMultiplayerSubsystem>() : nullptr;
+        if (Session && Session->IsSessionActive()) return Session->GetHostOptions().BotCount;
+        for (TActorIterator<ARedFactionImportedLevelActor> It(World); It; ++It)
+            if (!It->IsActorBeingDestroyed() && It->ImportedLevel.LevelInfo.bMultiplayerLevel) return RedFactionRetailPlayerLimits::DefaultBots;
+        return INDEX_NONE;
     }
 
     int32 ResolveExcessCorpseCount(
         const int32 OrdinaryCorpseCount,
-        const ERedFactionGraphicsPipeline GraphicsPipeline)
+        const ERedFactionGraphicsPipeline GraphicsPipeline,
+        const int32 BotCount = INDEX_NONE)
     {
         return FMath::Max(
             OrdinaryCorpseCount -
-                ResolveCorpseLimitForGraphicsPipeline(GraphicsPipeline),
+                ResolveCorpseLimitForGraphicsPipeline(GraphicsPipeline, BotCount),
             0);
     }
 
@@ -573,213 +600,6 @@ namespace
         return ResolveExcessCorpseCount(
             OrdinaryCorpseCount,
             ERedFactionGraphicsPipeline::Original);
-    }
-
-    float ResolveUnrealRagdollBoneSelectionScore(
-        const FString& BoneName,
-        const float InfluenceWeight)
-    {
-        FString NormalizedName = BoneName.ToLower();
-        NormalizedName.ReplaceInline(TEXT(" "), TEXT("_"));
-        const bool bFineDetailBone =
-            NormalizedName.Contains(TEXT("finger")) ||
-            NormalizedName.Contains(TEXT("thumb")) ||
-            NormalizedName.Contains(TEXT("toe")) ||
-            NormalizedName.Contains(TEXT("eye")) ||
-            NormalizedName.Contains(TEXT("jaw"));
-        if (bFineDetailBone)
-        {
-            return FMath::Max(InfluenceWeight, 0.0f) * 0.05f;
-        }
-
-        const bool bMajorBodyBone =
-            NormalizedName.Contains(TEXT("pelvis")) ||
-            NormalizedName.Contains(TEXT("hip")) ||
-            NormalizedName.Contains(TEXT("spine")) ||
-            NormalizedName.Contains(TEXT("chest")) ||
-            NormalizedName.Contains(TEXT("neck")) ||
-            NormalizedName.Contains(TEXT("head")) ||
-            NormalizedName.Contains(TEXT("arm")) ||
-            NormalizedName.Contains(TEXT("hand")) ||
-            NormalizedName.Contains(TEXT("thigh")) ||
-            NormalizedName.Contains(TEXT("leg")) ||
-            NormalizedName.Contains(TEXT("calf")) ||
-            NormalizedName.Contains(TEXT("shin")) ||
-            NormalizedName.Contains(TEXT("foot"));
-        return FMath::Max(InfluenceWeight, 0.0f) *
-            (bMajorBodyBone ? 2.0f : 1.0f);
-    }
-
-    TArray<int32> SelectUnrealRagdollDriverBones(
-        const TArray<FRedFactionMeshBone>& Bones,
-        const TArray<float>& InfluenceWeights,
-        const int32 RootBoneIndex)
-    {
-        TArray<int32> RankedBoneIndices;
-        RankedBoneIndices.Reserve(Bones.Num());
-        for (int32 BoneIndex = 0; BoneIndex < Bones.Num(); ++BoneIndex)
-        {
-            const float InfluenceWeight = InfluenceWeights.IsValidIndex(BoneIndex)
-                ? InfluenceWeights[BoneIndex]
-                : 0.0f;
-            if (InfluenceWeight > KINDA_SMALL_NUMBER || BoneIndex == RootBoneIndex)
-            {
-                RankedBoneIndices.Add(BoneIndex);
-            }
-        }
-
-        RankedBoneIndices.Sort(
-            [&Bones, &InfluenceWeights, RootBoneIndex](
-                const int32 LeftBoneIndex,
-                const int32 RightBoneIndex)
-            {
-                if (LeftBoneIndex == RootBoneIndex)
-                {
-                    return true;
-                }
-                if (RightBoneIndex == RootBoneIndex)
-                {
-                    return false;
-                }
-                const float LeftWeight = InfluenceWeights.IsValidIndex(LeftBoneIndex)
-                    ? InfluenceWeights[LeftBoneIndex]
-                    : 0.0f;
-                const float RightWeight = InfluenceWeights.IsValidIndex(RightBoneIndex)
-                    ? InfluenceWeights[RightBoneIndex]
-                    : 0.0f;
-                const float LeftScore = Bones.IsValidIndex(LeftBoneIndex)
-                    ? ResolveUnrealRagdollBoneSelectionScore(
-                        Bones[LeftBoneIndex].Name,
-                        LeftWeight)
-                    : 0.0f;
-                const float RightScore = Bones.IsValidIndex(RightBoneIndex)
-                    ? ResolveUnrealRagdollBoneSelectionScore(
-                        Bones[RightBoneIndex].Name,
-                        RightWeight)
-                    : 0.0f;
-                if (!FMath::IsNearlyEqual(LeftScore, RightScore))
-                {
-                    return LeftScore > RightScore;
-                }
-                return LeftBoneIndex < RightBoneIndex;
-            });
-
-        if (RankedBoneIndices.Num() > UnrealRagdollMaximumPhysicsBodies)
-        {
-            RankedBoneIndices.SetNum(
-                UnrealRagdollMaximumPhysicsBodies,
-                EAllowShrinking::No);
-        }
-        RankedBoneIndices.Sort();
-        return RankedBoneIndices;
-    }
-
-    FString NormalizeUnrealRagdollBoneName(const FString& BoneName)
-    {
-        FString NormalizedName = BoneName.ToLower();
-        NormalizedName.ReplaceInline(TEXT(" "), TEXT("_"));
-        return NormalizedName;
-    }
-
-    float ResolveUnrealRagdollBodyMassKg(
-        const FString& BoneName,
-        const bool bRootBody,
-        const float CapsuleRadius)
-    {
-        const FString Name = NormalizeUnrealRagdollBoneName(BoneName);
-        if (bRootBody || Name.Contains(TEXT("pelvis")) || Name.Contains(TEXT("hip")))
-        {
-            return 10.0f;
-        }
-        if (Name.Contains(TEXT("spine")) || Name.Contains(TEXT("chest")) ||
-            Name.Contains(TEXT("torso")))
-        {
-            return 8.0f;
-        }
-        if (Name.Contains(TEXT("head")))
-        {
-            return 5.0f;
-        }
-        if (Name.Contains(TEXT("thigh")) || Name.Contains(TEXT("upleg")))
-        {
-            return 7.5f;
-        }
-        if (Name.Contains(TEXT("calf")) || Name.Contains(TEXT("shin")) ||
-            Name.Contains(TEXT("lowerleg")))
-        {
-            return 5.0f;
-        }
-        if (Name.Contains(TEXT("foot")))
-        {
-            return 2.0f;
-        }
-        if (Name.Contains(TEXT("forearm")) || Name.Contains(TEXT("lowerarm")))
-        {
-            return 2.5f;
-        }
-        if (Name.Contains(TEXT("arm")) || Name.Contains(TEXT("shoulder")))
-        {
-            return 3.5f;
-        }
-        if (Name.Contains(TEXT("hand")))
-        {
-            return 1.5f;
-        }
-        if (Name.Contains(TEXT("neck")))
-        {
-            return 2.0f;
-        }
-        return FMath::Clamp(CapsuleRadius * 0.35f, 2.0f, 6.0f);
-    }
-
-    struct FUnrealRagdollJointProfile
-    {
-        float Swing1Degrees = 45.0f;
-        float Swing2Degrees = 45.0f;
-        float TwistDegrees = 30.0f;
-        float VelocityDamping = 2.0f;
-    };
-
-    FUnrealRagdollJointProfile ResolveUnrealRagdollJointProfile(
-        const FString& ChildBoneName)
-    {
-        // These are deliberately conservative human ranges. RF skeletons do
-        // not carry a physics asset, so the child name is the durable semantic
-        // signal available across the retail V3D corpus.
-        const FString Name = NormalizeUnrealRagdollBoneName(ChildBoneName);
-        if (Name.Contains(TEXT("calf")) || Name.Contains(TEXT("shin")) ||
-            Name.Contains(TEXT("lowerleg")) || Name.Contains(TEXT("knee")))
-        {
-            return {75.0f, 10.0f, 10.0f, 3.0f};
-        }
-        if (Name.Contains(TEXT("forearm")) || Name.Contains(TEXT("lowerarm")) ||
-            Name.Contains(TEXT("elbow")))
-        {
-            return {80.0f, 12.0f, 20.0f, 2.5f};
-        }
-        if (Name.Contains(TEXT("head")) || Name.Contains(TEXT("neck")))
-        {
-            return {40.0f, 35.0f, 30.0f, 2.5f};
-        }
-        if (Name.Contains(TEXT("spine")) || Name.Contains(TEXT("chest")) ||
-            Name.Contains(TEXT("torso")))
-        {
-            return {25.0f, 25.0f, 20.0f, 3.5f};
-        }
-        if (Name.Contains(TEXT("thigh")) || Name.Contains(TEXT("upleg")) ||
-            Name.Contains(TEXT("hip")))
-        {
-            return {55.0f, 45.0f, 35.0f, 3.0f};
-        }
-        if (Name.Contains(TEXT("arm")) || Name.Contains(TEXT("shoulder")))
-        {
-            return {70.0f, 60.0f, 45.0f, 2.5f};
-        }
-        if (Name.Contains(TEXT("hand")) || Name.Contains(TEXT("foot")))
-        {
-            return {30.0f, 25.0f, 20.0f, 3.0f};
-        }
-        return {};
     }
 
     bool IsDecodedDeathActionReadyToFinalize(
@@ -1321,10 +1141,14 @@ namespace
         FString MediumPainSoundSetName;
         FString DeathSoundSetName;
         TArray<FString> FootstepSoundSetNames;
+        TArray<FString> LandSoundSetNames;
+        FString CrawlFootstepSoundSetName;
+        FString JumpSoundSetName;
         TMap<FString, FString> States;
         TMap<FString, FString> Actions;
         TMap<FString, FString> ActionSoundSetNames;
         TMap<FString, FVector2D> StateFootstepTriggerFrames;
+        TArray<FRedFactionClutterSkinDefinition> Skins;
         TMap<FString, TMap<FString, FString>> WeaponStates;
         TMap<FString, TMap<FString, FString>> WeaponActions;
         TMap<FString, TMap<FString, FString>> WeaponActionSoundSetNames;
@@ -1386,6 +1210,7 @@ namespace
         TArray<FResolvedEntityClass> Entities;
         TArray<FResolvedMpCharacter> MultiplayerCharacters;
         TMap<FString, TArray<FRedFactionFoleySoundVariant>> FoleySoundSets;
+        TMap<FString, FString> FoleySoundSetMaterials;
         TArray<FRedFactionGlobalSoundDefinition> GlobalSoundEvents;
     };
 
@@ -1556,6 +1381,7 @@ namespace
         bool bDamageSelf = false;
         bool bFlame = false;
         bool bPiercing = false;
+        bool bNoFireThrough = false;
         bool bPiercesAll = false;
         bool bMultiMeshCollide = false;
     };
@@ -3544,10 +3370,53 @@ namespace
                     AnimationAssets.Add(NormalizedKey, PublishedAsset);
                 }
             }
+            Keep(PublishedAsset);
             return PublishedAsset;
         }
 
+        // No more is decoded ahead than can be kept.
+        bool HasRoom() const { return KeptBytes < MostKeptBytes * 3 / 4; }
+
     private:
+        static constexpr int64 MostKeptBytes = 64 * 1024 * 1024;
+
+        // A match has the same characters dying and changing guns all the time.
+        // Decoding their animations again each time costs long frames.
+        void Keep(const FRedFactionSharedAnimationAsset& Asset)
+        {
+            bool bAlready = false;
+            KeptSet.Add(Asset.Get(), &bAlready);
+            if (bAlready) return;
+            Kept.Add(Asset);
+            KeptBytes += SizeOf(*Asset);
+            int32 Dropped = 0;
+            while (KeptBytes > MostKeptBytes && Dropped < Kept.Num() - 1)
+            {
+                KeptBytes -= SizeOf(*Kept[Dropped]);
+                KeptSet.Remove(Kept[Dropped].Get());
+                ++Dropped;
+            }
+            Kept.RemoveAt(0, Dropped);
+        }
+
+        static int64 SizeOf(const FRedFactionAnimationAsset& Asset)
+        {
+            int64 Size = sizeof(Asset) + Asset.BoneTracks.GetAllocatedSize();
+            for (const auto& Track : Asset.BoneTracks)
+            {
+                Size += Track.RotationTimeTicks.GetAllocatedSize() + Track.RotationTimes.GetAllocatedSize() +
+                    Track.Rotations.GetAllocatedSize() + Track.PackedRotations.GetAllocatedSize() +
+                    Track.RotationIncomingEaseControlValues.GetAllocatedSize() + Track.RotationOutgoingEaseControlValues.GetAllocatedSize() +
+                    Track.RotationTrailingWordValues.GetAllocatedSize() + Track.PositionTimeTicks.GetAllocatedSize() +
+                    Track.PositionTimes.GetAllocatedSize() + Track.Positions.GetAllocatedSize() +
+                    Track.PositionInTangents.GetAllocatedSize() + Track.PositionOutTangents.GetAllocatedSize() +
+                    Track.AlternativePositions.GetAllocatedSize() + Track.AlternativePositionInTangents.GetAllocatedSize() +
+                    Track.AlternativePositionOutTangents.GetAllocatedSize();
+            }
+            for (const auto& Frame : Asset.MorphKeyframes) Size += sizeof(Frame) + Frame.Positions.GetAllocatedSize();
+            return Size;
+        }
+
         void SelectSourceLocked(
             const FString& NormalizedInstallRoot,
             const uint64 SourceGeneration,
@@ -3562,6 +3431,9 @@ namespace
                 ActiveSubsystemIdentity = SubsystemIdentity;
                 MeshAssets.Empty();
                 AnimationAssets.Empty();
+                Kept.Empty();
+                KeptSet.Empty();
+                KeptBytes = 0;
             }
         }
 
@@ -3571,6 +3443,9 @@ namespace
         UPTRINT ActiveSubsystemIdentity = 0;
         TMap<FString, TWeakPtr<const FRedFactionMeshAsset, ESPMode::ThreadSafe>> MeshAssets;
         TMap<FString, TWeakPtr<const FRedFactionAnimationAsset, ESPMode::ThreadSafe>> AnimationAssets;
+        TArray<FRedFactionSharedAnimationAsset> Kept;
+        TSet<const FRedFactionAnimationAsset*> KeptSet;
+        int64 KeptBytes = 0;
     };
 
     FRedFactionSharedDecodedCharacterAssetCache GRedFactionSharedDecodedCharacterAssetCache;
@@ -3647,6 +3522,38 @@ namespace
             MoveTemp(CandidateAnimation));
         OutError.Reset();
         return OutAnimation.IsValid();
+    }
+
+    // The animations of guns a character may pick up later, decoded one a frame.
+    TArray<FString> GRedFactionAnimationsAhead;
+    TSet<FString> GRedFactionAnimationsAsked;
+
+    void AskAnimationsAhead(const TArray<FString>& Files)
+    {
+        for (const FString& File : Files)
+        {
+            bool bAlready = false;
+            GRedFactionAnimationsAsked.Add(File.ToLower(), &bAlready);
+            if (!bAlready) GRedFactionAnimationsAhead.Add(File);
+        }
+    }
+
+    void DecodeAnimationAhead(UObject* WorldContextObject)
+    {
+        static uint64 LastFrame = 0;
+        if (GRedFactionAnimationsAhead.IsEmpty() || LastFrame == GFrameCounter) return;
+        LastFrame = GFrameCounter;
+        if (!GRedFactionSharedDecodedCharacterAssetCache.HasRoom())
+        {
+            GRedFactionAnimationsAhead.Empty();
+            return;
+        }
+        const FString File = GRedFactionAnimationsAhead.Pop(EAllowShrinking::No);
+        FRedFactionSharedAnimationAsset Animation;
+        FString Error;
+        LoadSharedCharacterAnimationAsset(WorldContextObject, File, Animation, Error);
+        if (GRedFactionAnimationsAhead.IsEmpty())
+            UE_LOG(LogRedFactionBrowserCharacter, Log, TEXT("RF_ANIMATIONS_AHEAD done, %d asked for"), GRedFactionAnimationsAsked.Num());
     }
 
     struct FRedFactionBindPoseInterpretation
@@ -4833,13 +4740,15 @@ namespace
     {
         const float ClampedStateMix = FMath::Max(StateMix, 0.0f);
         const float ClampedStateOwnership = FMath::Clamp(StateOwnership, 0.0f, 1.0f);
-        if (BaseStateTransform != nullptr)
+        // Track weights only rank records that play together, and the final mix
+        // is normalized. Nearly every stock weapon clip gives its arms 2 of 10,
+        // so filling the rest from the base state left the arms hanging in the
+        // unarmed pose. The base only supplies bones the state does not animate.
+        if (BaseStateTransform != nullptr && ClampedStateOwnership <= KINDA_SMALL_NUMBER)
         {
             Contributions.Add({
                 *BaseStateTransform,
-                ClampedStateMix *
-                    FMath::Clamp(BaseStateOwnership, 0.0f, 1.0f) *
-                    (1.0f - ClampedStateOwnership) });
+                ClampedStateMix * FMath::Clamp(BaseStateOwnership, 0.0f, 1.0f) });
         }
 
         Contributions.Add({
@@ -5544,9 +5453,11 @@ namespace
     bool ParseFoleySoundSets(
         const FRedFactionTableDocument& Document,
         TMap<FString, TArray<FRedFactionFoleySoundVariant>>& OutSoundSets,
-        FString& OutError)
+        FString& OutError,
+        TMap<FString, FString>* OutMaterials = nullptr)
     {
         OutSoundSets.Reset();
+        if (OutMaterials) OutMaterials->Reset();
         FString CurrentSoundSetKey;
         for (const FRedFactionTableSection& Section : Document.Sections)
         {
@@ -5561,6 +5472,13 @@ namespace
                     }
                     CurrentSoundSetKey = NormalizeLookupKey(SoundSetName);
                     OutSoundSets.FindOrAdd(CurrentSoundSetKey);
+                }
+                else if (OutMaterials && !CurrentSoundSetKey.IsEmpty() &&
+                    Entry.Name.Equals(TEXT("$Material"), ESearchCase::IgnoreCase))
+                {
+                    FString Material;
+                    if (!ParseSingleStringValue(Entry.Value, Material, OutError)) return false;
+                    OutMaterials->Add(CurrentSoundSetKey, Material.ToLower());
                 }
                 else if (Entry.Name.Equals(TEXT("$Sound"), ESearchCase::IgnoreCase) &&
                     !CurrentSoundSetKey.IsEmpty())
@@ -8413,6 +8331,7 @@ namespace
                 }
                 else if (Entry.Name.Equals(TEXT("$Flags2"), ESearchCase::IgnoreCase))
                 {
+                    Definition.bNoFireThrough = ContainsQuotedTableFlag(Entry.Value, TEXT("no_fire_through"));
                     Definition.bPiercesAll =
                         ContainsQuotedTableFlag(Entry.Value, TEXT("pierces_all"));
                     Definition.bNoWorldCollide =
@@ -11928,6 +11847,31 @@ namespace
                 continue;
             }
 
+            // The hand has to be on the visible model, not beside it.
+            FBox WeaponBounds(ForceInit);
+            double WorstPlaneDistance = 0.0;
+            for (const FRedFactionMeshSection& Section : Weapon.Submeshes[0].Lods[0].Sections)
+            {
+                WeaponBounds += FBox(Section.Positions);
+                for (int32 Triangle = 0; Triangle < Section.TrianglePlanes.Num() &&
+                    Section.Indices.IsValidIndex(Triangle * 3); ++Triangle)
+                {
+                    const FVector4& Plane = Section.TrianglePlanes[Triangle];
+                    // Planes are kept in raw RF meters with Y up.
+                    const FVector& Vertex = Section.Positions[Section.Indices[Triangle * 3]];
+                    const FVector VertexRF = FVector(Vertex.X, Vertex.Z, -Vertex.Y) / 100.0;
+                    WorstPlaneDistance = FMath::Max(WorstPlaneDistance, 100.0 * FMath::Abs(
+                        FVector::DotProduct(FVector(Plane), VertexRF) + Plane.W));
+                }
+            }
+            const double GripDistance = FMath::Sqrt(WeaponBounds.ComputeSquaredDistanceToPoint(Grip.GetLocation()));
+            TestTrue(
+                FString::Printf(TEXT("%s is held on the model (%.1f cm away)"), *Label, GripDistance),
+                GripDistance < 6.0);
+            TestTrue(
+                FString::Printf(TEXT("%s face planes move with the vertices (%.2f cm off)"), *Label, WorstPlaneDistance),
+                WorstPlaneDistance < 1.0);
+
             const FTransform Root = BuildRetailWorldHeldWeaponRootTransform(Anchor, &Grip);
             const FVector Barrel = (Root.TransformPosition(Muzzle.GetLocation()) -
                 Root.TransformPosition(Grip.GetLocation())).GetSafeNormal();
@@ -13813,6 +13757,13 @@ namespace
                 ERedFactionGraphicsPipeline::Unreal),
             24);
         TestEqual(
+            TEXT("Seven bots keep fourteen Unreal bodies"),
+            ResolveExcessCorpseCount(15, ERedFactionGraphicsPipeline::Unreal, 7), 1);
+        TestEqual(TEXT("A match without bots keeps the original five"),
+            ResolveExcessCorpseCount(6, ERedFactionGraphicsPipeline::Unreal, 0), 1);
+        TestEqual(TEXT("Original keeps five bodies with any number of bots"),
+            ResolveExcessCorpseCount(6, ERedFactionGraphicsPipeline::Original, 31), 1);
+        TestEqual(
             TEXT("The twenty-fifth Unreal ragdoll resets only the oldest body"),
             ResolveExcessCorpseCount(
                 25,
@@ -13825,30 +13776,16 @@ namespace
                 ERedFactionGraphicsPipeline::Original),
             19);
 
-        TestTrue(
-            TEXT("Major articulated bones outrank equal-weight finger detail"),
-            ResolveUnrealRagdollBoneSelectionScore(TEXT("left_thigh"), 1.0f) >
-                ResolveUnrealRagdollBoneSelectionScore(
-                    TEXT("left_finger_1"),
-                    1.0f));
-        TestTrue(
-            TEXT("Torso segments carry more mass than extremities"),
-            ResolveUnrealRagdollBodyMassKg(TEXT("pelvis"), false, 12.0f) >
-                ResolveUnrealRagdollBodyMassKg(
-                    TEXT("left_hand"),
-                    false,
-                    8.0f));
-        const FUnrealRagdollJointProfile KneeProfile =
-            ResolveUnrealRagdollJointProfile(TEXT("right_calf"));
-        const FUnrealRagdollJointProfile SpineProfile =
-            ResolveUnrealRagdollJointProfile(TEXT("spine_2"));
-        TestTrue(
-            TEXT("Knees retain a dominant flexion axis instead of a generic cone"),
-            KneeProfile.Swing1Degrees > KneeProfile.Swing2Degrees * 4.0f);
-        TestTrue(
-            TEXT("Spine joints use a tighter cone than limb joints"),
-            SpineProfile.Swing1Degrees < KneeProfile.Swing1Degrees &&
-                SpineProfile.TwistDegrees < 35.0f);
+        const auto PartOf = [](const TCHAR* Bone) { return FRedFactionRagdollRig::ClassifyBone(Bone); };
+        TestTrue(TEXT("Both ways Red Faction names its bones are understood"),
+            PartOf(TEXT("ult2-bdbn-lowerleg-l")) == ERedFactionRagdollPart::LowerLeg &&
+            PartOf(TEXT("tech- leg-r-lower")) == ERedFactionRagdollPart::LowerLeg &&
+            PartOf(TEXT("tech- arm-l-upper")) == ERedFactionRagdollPart::UpperArm &&
+            PartOf(TEXT("tech- 1spine01")) == ERedFactionRagdollPart::Spine &&
+            PartOf(TEXT("ult2-bdbn-upperleg-r")) == ERedFactionRagdollPart::UpperLeg &&
+            PartOf(TEXT("tech- arm-l-hand")) == ERedFactionRagdollPart::Hand &&
+            PartOf(TEXT("tech- arm-l-fingers01")) == ERedFactionRagdollPart::Detail &&
+            PartOf(TEXT("tech- foot-l-toes")) == ERedFactionRagdollPart::Detail);
 
         TestEqual(
             TEXT("An active corpse remains fully opaque before retirement"),
@@ -14545,43 +14482,20 @@ namespace
     bool FRedFactionRetailStateBaseRecordTest::RunTest(const FString& Parameters)
     {
         const FTransform BaseState(FQuat::Identity, FVector::ZeroVector);
-        const FTransform PartialState(FQuat::Identity, FVector(8.0f, 0.0f, 0.0f));
-        const FTransform NextState(FQuat::Identity, FVector(20.0f, 0.0f, 0.0f));
-        TArray<FRetailAnimationTransformContribution, TInlineAllocator<4>> Contributions;
-        AppendRetailStateTransformContributions(
-            Contributions,
-            PartialState,
-            0.25f,
-            0.4f,
-            &BaseState,
-            1.0f);
-        AppendRetailStateTransformContributions(
-            Contributions,
-            NextState,
-            1.0f,
-            0.6f);
-
-        if (!TestEqual(TEXT("A partial state and its base remain separate active records"), Contributions.Num(), 3))
-        {
-            return false;
-        }
-
+        const FTransform WeaponState(FQuat::Identity, FVector(8.0f, 0.0f, 0.0f));
+        TArray<FRetailAnimationTransformContribution, TInlineAllocator<4>> Owned;
+        AppendRetailStateTransformContributions(Owned, WeaponState, 0.2f, 1.0f, &BaseState, 1.0f);
         TestTrue(
-            TEXT("The base record receives the unowned part of the state transition mix"),
-            FMath::IsNearlyEqual(Contributions[0].Weight, 0.3f, UE_SMALL_NUMBER));
-        TestTrue(
-            TEXT("The partial state receives ownership exactly once"),
-            FMath::IsNearlyEqual(Contributions[1].Weight, 0.1f, UE_SMALL_NUMBER));
-        TestTrue(
-            TEXT("The next full-body state retains its transition mix"),
-            FMath::IsNearlyEqual(Contributions[2].Weight, 0.6f, UE_SMALL_NUMBER));
+            TEXT("A weapon clip with a low track weight still poses its bone completely"),
+            BlendRetailAnimationTransformContributions(Owned, FTransform::Identity)
+                .GetLocation().Equals(FVector(8.0f, 0.0f, 0.0f), KINDA_SMALL_NUMBER));
 
-        const FTransform Blended = BlendRetailAnimationTransformContributions(
-            Contributions,
-            FTransform::Identity);
+        TArray<FRetailAnimationTransformContribution, TInlineAllocator<4>> Unowned;
+        AppendRetailStateTransformContributions(Unowned, WeaponState, 0.0f, 1.0f, &BaseState, 1.0f);
         return TestTrue(
-            TEXT("Explicit base records preserve transition and limb ownership in one normalized mix"),
-            Blended.GetLocation().Equals(FVector(12.8f, 0.0f, 0.0f), KINDA_SMALL_NUMBER));
+            TEXT("A bone the weapon clip does not animate follows the base state"),
+            BlendRetailAnimationTransformContributions(Unowned, WeaponState)
+                .GetLocation().Equals(FVector::ZeroVector, KINDA_SMALL_NUMBER));
     }
 
     IMPLEMENT_SIMPLE_AUTOMATION_TEST(
@@ -15705,13 +15619,14 @@ namespace
             MovementModesError=TEXT("Original movement-mode definitions are unavailable.");
 
         TMap<FString, TArray<FRedFactionFoleySoundVariant>> FoleySoundSets;
+        TMap<FString, FString> FoleySoundSetMaterials;
         FRedFactionTableDocument FoleyDocument;
         FString FoleyError;
         const bool bFoleyDocumentReady = URedFactionImportLibrary::LoadVirtualTable(
             WorldContextObject, TEXT("foley.tbl"), FoleyDocument, FoleyError);
         if (bFoleyDocumentReady)
         {
-            if (!ParseFoleySoundSets(FoleyDocument, FoleySoundSets, FoleyError))
+            if (!ParseFoleySoundSets(FoleyDocument, FoleySoundSets, FoleyError, &FoleySoundSetMaterials))
             {
                 UE_LOG(LogRedFactionBrowserCharacter, Warning, TEXT("Unable to parse streamed foley.tbl: %s"), *FoleyError);
                 FoleySoundSets.Reset();
@@ -15821,6 +15736,7 @@ namespace
         CandidateCache.MultiplayerCharacters = MoveTemp(MultiplayerCharacters);
         CandidateCache.Entities = MoveTemp(Entities);
         CandidateCache.FoleySoundSets = MoveTemp(FoleySoundSets);
+        CandidateCache.FoleySoundSetMaterials = MoveTemp(FoleySoundSetMaterials);
         CandidateCache.GlobalSoundEvents = MoveTemp(GlobalSoundEvents);
         GRedFactionCharacterDefinitionCache = MoveTemp(CandidateCache);
 
@@ -15960,6 +15876,16 @@ namespace
                 Entity.NativeModelKind = Extension.Equals(TEXT("vcm"), ESearchCase::IgnoreCase)
                     ? 2 : (Extension.Equals(TEXT("vfx"), ESearchCase::IgnoreCase) ? 3 : 1);
             }
+            else if (Entry.Name.Equals(TEXT("$Skin"), ESearchCase::IgnoreCase))
+            {
+                // "name" ("texture of slot 0" "texture of slot 1" ...)
+                TArray<FString> Parts;
+                Entry.Value.ParseIntoArray(Parts, TEXT("\""), false);
+                if (Parts.Num() < 4) continue;
+                FRedFactionClutterSkinDefinition& Skin = Entity.Skins.AddDefaulted_GetRef();
+                Skin.SkinName = Parts[1];
+                for (int32 Part = 3; Part < Parts.Num(); Part += 2) Skin.TextureFilenames.Add(Parts[Part]);
+            }
             else if (Entry.Name.Equals(TEXT("$Corpse V3D Filename"), ESearchCase::IgnoreCase))
             {
                 if (!ParseSingleStringValue(Entry.Value, Entity.CorpseMeshFileName, OutError))
@@ -15984,6 +15910,8 @@ namespace
                 Entity.bWaterOnly |= ContainsQuotedTableFlag(Entry.Value, TEXT("water_only"));
                 Entity.bCustomCorpse |= ContainsQuotedTableFlag(Entry.Value, TEXT("custom_corpse"));
                 Entity.bHumanoid |= ContainsQuotedTableFlag(Entry.Value, TEXT("humanoid"));
+                // Capek hovers and is no "humanoid", but he has a person's body, gun and moves.
+                Entity.bHumanoid |= ContainsQuotedTableFlag(Entry.Value, TEXT("nano_shield"));
                 if (ContainsQuotedTableFlag(Entry.Value, TEXT("humanoid"))) Entity.NativePhysicalProjectionMask |= 0x20000;
                 if (ContainsQuotedTableFlag(Entry.Value, TEXT("mouselook"))) Entity.NativePhysicalProjectionMask |= 0x4000;
                 Entity.bNativeWalk |= ContainsQuotedTableFlag(Entry.Value, TEXT("walk"));
@@ -16381,6 +16309,20 @@ namespace
                     return false;
                 }
                 Entity.FootstepSoundSetNames.Add(MoveTemp(FootstepSoundSetName));
+            }
+            else if (Entry.Name.Equals(TEXT("$LandSnd"), ESearchCase::IgnoreCase))
+            {
+                FString LandSoundSetName;
+                if (!ParseSingleStringValue(Entry.Value, LandSoundSetName, OutError)) return false;
+                Entity.LandSoundSetNames.Add(MoveTemp(LandSoundSetName));
+            }
+            else if (Entry.Name.Equals(TEXT("$Crawl Footstep Sound"), ESearchCase::IgnoreCase))
+            {
+                if (!ParseSingleStringValue(Entry.Value, Entity.CrawlFootstepSoundSetName, OutError)) return false;
+            }
+            else if (Entry.Name.Equals(TEXT("$JumpSnd"), ESearchCase::IgnoreCase))
+            {
+                if (!ParseSingleStringValue(Entry.Value, Entity.JumpSoundSetName, OutError)) return false;
             }
             else if (Entry.Name.Equals(TEXT("+Weapon Specific"), ESearchCase::IgnoreCase))
             {
@@ -20411,16 +20353,14 @@ namespace
     ERedFactionLocomotionProfile ResolveRedFactionLocomotionProfile(
         const FRedFactionSharedAnimationMap& StateAnimations)
     {
-        const bool bHasSwimFamily =
-            StateMapContainsAnyToken(
-                StateAnimations,
-                {
-                    TEXT("swim_fast"),
-                    TEXT("swim_slow"),
-                    TEXT("swimfast"),
-                    TEXT("swimslow"),
-                    TEXT("swim")
-                });
+        // Humans own swim_stand and swim_walk for deep water, that does not make them swimmers.
+        bool bHasSwimFamily = false;
+        for (const TPair<FString, FRedFactionSharedAnimationAsset>& Pair : StateAnimations)
+        {
+            const FString Key = NormalizeLookupKey(Pair.Key);
+            bHasSwimFamily |= Key.Contains(TEXT("swim")) && Key != TEXT("swim_stand") && Key != TEXT("swim_walk") &&
+                HasUsableAnimation(Pair.Value.Get());
+        }
         const bool bHasFlyFamily =
             StateMapContainsAnyToken(
                 StateAnimations,
@@ -24156,6 +24096,10 @@ bool FRedFactionUnrealRagdollRuntimeTest::RunTest(
     }
     GraphicsSubsystem->SetGraphicsPipeline(
         ERedFactionGraphicsPipeline::Unreal);
+    // This test measures whole bodies; UnrealRed.Graphics.Dismemberment cuts them.
+    const bool bDismembermentBefore = URedFactionGraphicsPipelineSubsystem::IsDismembermentEnabled();
+    GraphicsSubsystem->SetDismembermentEnabled(false);
+    ON_SCOPE_EXIT { GraphicsSubsystem->SetDismembermentEnabled(bDismembermentBefore); };
 
     Fixture.World->InitializeActorsForPlay(FURL());
     Fixture.World->BeginPlay();
@@ -24229,6 +24173,9 @@ bool FRedFactionUnrealRagdollRuntimeTest::RunTest(
         TEXT("Only the live source presentation is hidden while its respawn clock continues"),
         Fixture.SourceCharacter->bDeathPresentationHidden &&
             Fixture.SourceCharacter->IsCombatDead());
+    TestFalse(
+        TEXT("The hidden source leaves no invisible post where it died"),
+        Fixture.SourceCharacter->GetActorEnableCollision());
     TestTrue(
         TEXT("Unreal Experience activates the retained articulated ragdoll"),
         Fixture.Corpse->bUnrealRagdollActive);
@@ -24307,6 +24254,133 @@ bool FRedFactionUnrealRagdollRuntimeTest::RunTest(
         TEXT("Ragdoll skinning retains one driver mapping per decoded bone"),
         Fixture.Corpse->UnrealRagdollBoneToBodyIndices.Num(),
         Fixture.Corpse->LoadedVisualMeshAsset->Bones.Num());
+
+    // Several builds of people fall onto a floor in different ways.
+    AActor* Floor = Fixture.World->SpawnActor<AActor>();
+    UBoxComponent* FloorBox = NewObject<UBoxComponent>(Floor);
+    FloorBox->SetBoxExtent(FVector(5000.0, 5000.0, 50.0));
+    FloorBox->SetCollisionProfileName(TEXT("BlockAll"));
+    FloorBox->SetWorldLocation(Fixture.Corpse->GetActorLocation() - FVector(0.0, 0.0, 250.0));
+    FloorBox->RegisterComponent();
+    TArray<ARedFactionBrowserCharacter*> Fallen{Fixture.Corpse};
+    for (int32 Extra = 1; Extra <= 5; ++Extra)
+    {
+        ARedFactionBrowserCharacter* Person = Fixture.World->SpawnActorDeferred<ARedFactionBrowserCharacter>(
+            ARedFactionBrowserCharacter::StaticClass(),
+            FTransform(FRotator(0.0, Extra * 70.0, 0.0),
+                Fixture.Corpse->GetActorLocation() + FVector(0.0, Extra * 500.0, 0.0)),
+            nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+        Person->RequestedCharacterIndex = Extra * 3;
+        UGameplayStatics::FinishSpawningActor(Person, Person->GetActorTransform());
+        if (!TestTrue(TEXT("Another person loads"), Person->RefreshRedFactionVisual(true))) return false;
+        Person->CurrentArmor = 0.0f;
+        const FVector Away = FRotator(0.0, Extra * 110.0, 0.0).Vector();
+        const bool bDied = Person->ApplyDecodedWeaponDamage(Person->CurrentLife * 6.0f, TEXT("bullet"), Fixture.SourceCharacter,
+            FRedFactionDecodedDamageContext::DirectImpact(
+                Person->GetActorLocation() + FVector(0.0, 0.0, 15.0 * Extra - 40.0), TEXT("12mm handgun"), Away), Error);
+        if (!TestTrue(FString::Printf(TEXT("Another person dies: %s"), *Error), bDied)) return false;
+        ARedFactionBrowserCharacter* Body = Person->RetainedDeathCorpseActor.Get();
+        if (!TestNotNull(FString::Printf(TEXT("Another person leaves a body (%s, dead %d, life %.1f of %.1f)"),
+                *Person->CharacterMetadata.MeshFileName, Person->IsCombatDead(), Person->CurrentLife, Person->MaximumLife), Body) ||
+            !TestTrue(TEXT("Another body falls as a ragdoll"), Body->bUnrealRagdollActive)) return false;
+        Fallen.Add(Body);
+    }
+    TArray<double> WorstOverlap, WorstGap, WorstBend;
+    TArray<FString> OverlapNames, BendNames;
+    TArray<int32> RestFrame;
+    WorstOverlap.Init(-100.0, Fallen.Num()); WorstGap.Init(0.0, Fallen.Num()); WorstBend.Init(0.0, Fallen.Num());
+    OverlapNames.SetNum(Fallen.Num()); BendNames.SetNum(Fallen.Num()); RestFrame.Init(INDEX_NONE, Fallen.Num());
+    const auto NameOf = [](const ARedFactionBrowserCharacter& Body, const int32 Part)
+    {
+        return Body.LoadedVisualMeshAsset->Bones[Body.UnrealRagdollRig->Bodies[Part].BoneIndex].Name;
+    };
+    constexpr int32 FallFrames = 540;
+    for (int32 FrameIndex = 0; FrameIndex < FallFrames; ++FrameIndex)
+    {
+        // Physics and actors tick once per engine frame.
+        ++GFrameCounter;
+        Fixture.World->Tick(ELevelTick::LEVELTICK_All, 1.0f / 60.0f);
+        for (int32 Index = 0; Index < Fallen.Num(); ++Index)
+        {
+            const ARedFactionBrowserCharacter& Body = *Fallen[Index];
+            if (!Body.UnrealRagdollRig.IsValid()) continue;
+            const TArray<FRedFactionRagdollBody>& Parts = Body.UnrealRagdollRig->Bodies;
+            const bool bAwake = Body.UnrealRagdollBodies.ContainsByPredicate(
+                [](UCapsuleComponent* Part) { return Part && Part->IsAnyRigidBodyAwake(); });
+            if (bAwake) RestFrame[Index] = INDEX_NONE;
+            else if (RestFrame[Index] == INDEX_NONE) RestFrame[Index] = FrameIndex;
+            // A pose may start with an arm in the belly; it eases out first.
+            if (FrameIndex < 60) continue;
+            for (int32 First = 0, JointIndex = 0; First < Parts.Num(); ++First)
+            {
+                const FTransform FirstBody = Body.UnrealRagdollBodies[First]->GetComponentTransform();
+                for (int32 Second = First + 1; Second < Parts.Num(); ++Second)
+                {
+                    if (Parts[Second].ParentBody == First || Parts[First].ParentBody == Second ||
+                        Body.UnrealRagdollRig->IgnoredPairs.Contains(FIntPoint(First, Second))) continue;
+                    const double Overlap = FRedFactionRagdollRig::CapsuleOverlap(FirstBody, Parts[First].Radius,
+                        Parts[First].HalfHeight, Body.UnrealRagdollBodies[Second]->GetComponentTransform(),
+                        Parts[Second].Radius, Parts[Second].HalfHeight);
+                    if (Overlap > WorstOverlap[Index])
+                    {
+                        WorstOverlap[Index] = Overlap;
+                        OverlapNames[Index] = NameOf(Body, First) + TEXT(" in ") + NameOf(Body, Second);
+                    }
+                }
+                if (Parts[First].ParentBody == INDEX_NONE) continue;
+                const FRedFactionRagdollBody& Parent = Parts[Parts[First].ParentBody];
+                const FTransform Joint = Parts[First].JointInBone.GetRelativeTransform(Parts[First].Capsule) * FirstBody;
+                // Animations may shift a bone, so ask the joint itself where it sits.
+                FTransform InParent = Parts[First].JointInParentBone.GetRelativeTransform(Parent.Capsule);
+                InParent.SetLocation(Body.UnrealRagdollConstraints[JointIndex++]->ConstraintInstance
+                    .GetRefFrame(EConstraintFrame::Frame2).GetLocation());
+                InParent *=
+                    Body.UnrealRagdollBodies[Parts[First].ParentBody]->GetComponentTransform();
+                WorstGap[Index] = FMath::Max(WorstGap[Index], FVector::Dist(Joint.GetLocation(), InParent.GetLocation()));
+                const double Bend = FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(
+                    Joint.GetUnitAxis(EAxis::X) | InParent.GetUnitAxis(EAxis::X), -1.0, 1.0))) -
+                    // Both swings together reach further than either alone.
+                    FMath::Sqrt(FMath::Square(Parts[First].Swing1Degrees) + FMath::Square(Parts[First].Swing2Degrees)) -
+                    // A wrist or foot may give a little more when it hits the floor.
+                    (Parts[First].Part == ERedFactionRagdollPart::LowerLeg ||
+                        Parts[First].Part == ERedFactionRagdollPart::LowerArm ? 0.0 : 8.0);
+                if (Bend > WorstBend[Index])
+                {
+                    WorstBend[Index] = Bend;
+                    BendNames[Index] = NameOf(Body, First);
+                }
+            }
+        }
+    }
+    for (int32 Index = 0; Index < Fallen.Num(); ++Index)
+    {
+        const ARedFactionBrowserCharacter& Body = *Fallen[Index];
+        AddInfo(FString::Printf(TEXT("%s: %d parts, %d ignored pairs, deepest overlap %.1f cm (%s), joint gap %.1f cm, over-bend %.0f deg (%s), at rest after %.1f s, hips %.0f cm above the floor"),
+            *Body.CharacterMetadata.MeshFileName, Body.UnrealRagdollBodies.Num(), Body.UnrealRagdollRig->IgnoredPairs.Num(),
+            WorstOverlap[Index], *OverlapNames[Index], WorstGap[Index], WorstBend[Index], *BendNames[Index],
+            RestFrame[Index] / 60.0, Body.UnrealRagdollBodies[0]->GetComponentLocation().Z - FloorBox->GetComponentLocation().Z - 50.0));
+        TestTrue(TEXT("Limbs stay out of the rest of the body"), WorstOverlap[Index] < 2.0);
+        TestTrue(TEXT("Joints hold together"), WorstGap[Index] < 4.0);
+        TestTrue(TEXT("Knees and elbows never bend the wrong way"), WorstBend[Index] < 12.0);
+        TestTrue(TEXT("A body comes to rest by itself"), RestFrame[Index] != INDEX_NONE);
+        TestTrue(TEXT("A body lies on the floor"), FMath::Abs(Body.UnrealRagdollBodies[0]->GetComponentLocation().Z -
+            FloorBox->GetComponentLocation().Z - 50.0) < 60.0);
+        for (const FRedFactionRagdollBody& Part : Body.UnrealRagdollRig->Bodies)
+        {
+            AddInfo(FString::Printf(TEXT("  %s radius %.1f half %.1f"),
+                *Body.LoadedVisualMeshAsset->Bones[Part.BoneIndex].Name, Part.Radius, Part.HalfHeight));
+        }
+        int32 Feet = 0, FeetForward = 0;
+        for (int32 Bone = 0; Bone < Body.LoadedVisualMeshAsset->Bones.Num(); ++Bone)
+        {
+            const int32 Foot = Body.LoadedVisualMeshAsset->Bones[Bone].ParentIndex;
+            if (!Body.LoadedVisualMeshAsset->Bones[Bone].Name.Contains(TEXT("toe")) || !Body.BindBoneTransforms.IsValidIndex(Foot)) continue;
+            ++Feet;
+            FeetForward += Body.BindBoneTransforms[Bone].GetLocation().Y < Body.BindBoneTransforms[Foot].GetLocation().Y;
+        }
+        TestEqual(TEXT("Models face the way the joints assume"), FeetForward, Feet);
+    }
+    for (int32 Index = 1; Index < Fallen.Num(); ++Index) Fallen[Index]->Destroy();
 
     for (UCapsuleComponent* Body : Fixture.Corpse->UnrealRagdollBodies)
     {
@@ -25163,7 +25237,18 @@ bool FRedFactionMissionPlayAnimationTest::RunTest(const FString& Parameters)
         !TestTrue(TEXT("Retail table decoded"), EnsureWeaponDefinitionCache(Fixture.World, Error))) return false;
 
 
-    ARedFactionImportedLevelActor* Level = Fixture.World->SpawnActor<ARedFactionImportedLevelActor>();
+    // Scripted animation needs a source entity in a published level.
+    ARedFactionImportedLevelActor* Level = RedFactionRealLevelTest::SpawnDisplacedRetailLevel(Fixture.World, Error);
+    if (!Level) AddError(Error);
+    else
+    {
+        Level->ImportedLevel.Events.Reset();
+        Level->ImportedLevel.Triggers.Reset();
+        Level->ImportedLevel.Lights.Reset();
+        Level->ImportedLevel.MovingGroups.Reset();
+        Level->ImportedLevel.MovingSolids.Reset();
+        Level->ImportedLightingEventIndexByUid.Reset();
+    }
     ARedFactionBrowserCharacter* Character = Fixture.World->SpawnActor<ARedFactionBrowserCharacter>();
     if (!TestNotNull(TEXT("Mission level exists"), Level) || !TestNotNull(TEXT("Mission character exists"), Character)) return false;
     FRedFactionLevelEntity Entity;
@@ -25385,7 +25470,18 @@ bool FRedFactionMissionWhenDeadTest::RunTest(const FString& Parameters)
         !TestTrue(TEXT("Retail table decoded"), EnsureWeaponDefinitionCache(Fixture.World, Error))) return false;
 
 
-    ARedFactionImportedLevelActor* Level = Fixture.World->SpawnActor<ARedFactionImportedLevelActor>();
+    // Scripted animation needs a source entity in a published level.
+    ARedFactionImportedLevelActor* Level = RedFactionRealLevelTest::SpawnDisplacedRetailLevel(Fixture.World, Error);
+    if (!Level) AddError(Error);
+    else
+    {
+        Level->ImportedLevel.Events.Reset();
+        Level->ImportedLevel.Triggers.Reset();
+        Level->ImportedLevel.Lights.Reset();
+        Level->ImportedLevel.MovingGroups.Reset();
+        Level->ImportedLevel.MovingSolids.Reset();
+        Level->ImportedLightingEventIndexByUid.Reset();
+    }
     ARedFactionBrowserCharacter* Character = Fixture.World->SpawnActor<ARedFactionBrowserCharacter>();
     if (!TestNotNull(TEXT("Mission level exists"), Level) || !TestNotNull(TEXT("Mission character exists"), Character)) return false;
     FRedFactionLevelEntity Entity;
@@ -25524,6 +25620,9 @@ bool FRedFactionMissionWhenDeadTest::RunTest(const FString& Parameters)
     Monitor();
     TestFalse(TEXT("Old readiness receipt cannot start a new-generation monitor"), Fired(610));
     TestFalse(TEXT("Old-generation source cannot unregister newer level state"), Level->UnregisterRuntimeCharacterForImportedEntity(501, Character, true));
+    // A real import rebuilds these with the new generation.
+    Level->ClearMovingGeometry();
+    Level->InitializeRuntimeTriggerStates();
     TestTrue(TEXT("New-generation admission receipt accepted"), Level->CompleteImportedEntityInitialization(Generation + 1));
     // Isolate the empty monitor to avoid intentionally unsupported fixture warnings.
     Level->ImportedLevel.Events = {Level->ImportedLevel.Events[FreshEmpty]};
@@ -25575,7 +25674,18 @@ bool FRedFactionMissionScriptAnimationCleanupTest::RunTest(const FString& Parame
         !TestTrue(TEXT("Retail table decoded"), EnsureWeaponDefinitionCache(Fixture.World, Error))) return false;
 
 
-    ARedFactionImportedLevelActor* Level = Fixture.World->SpawnActor<ARedFactionImportedLevelActor>();
+    // Scripted animation needs a source entity in a published level.
+    ARedFactionImportedLevelActor* Level = RedFactionRealLevelTest::SpawnDisplacedRetailLevel(Fixture.World, Error);
+    if (!Level) AddError(Error);
+    else
+    {
+        Level->ImportedLevel.Events.Reset();
+        Level->ImportedLevel.Triggers.Reset();
+        Level->ImportedLevel.Lights.Reset();
+        Level->ImportedLevel.MovingGroups.Reset();
+        Level->ImportedLevel.MovingSolids.Reset();
+        Level->ImportedLightingEventIndexByUid.Reset();
+    }
     ARedFactionBrowserCharacter* Character = Fixture.World->SpawnActor<ARedFactionBrowserCharacter>();
     if (!TestNotNull(TEXT("Mission level exists"), Level) || !TestNotNull(TEXT("Mission character exists"), Character)) return false;
     FRedFactionLevelEntity Entity;
@@ -29205,6 +29315,71 @@ void ARedFactionBrowserCharacter::CommitAuthoritativeCombatSnapshot(
     ForceNetUpdate();
 }
 
+void ARedFactionBrowserCharacter::RestoreVitals(const float Life, const float Armor)
+{
+    if (!HasAuthority() || bCombatDead || !bLifeInitialized || Life <= 0.0f) return;
+    CurrentLife = FMath::Min(Life, FMath::Max(MaximumLife, Life));
+    if (bArmorInitialized) CurrentArmor = FMath::Max(Armor, 0.0f);
+    CommitAuthoritativeCombatSnapshot();
+}
+
+void ARedFactionBrowserCharacter::CapturePlayerMemory(FRedFactionPlayerMemory& Out) const
+{
+    Out.Location = GetActorLocation();
+    Out.View = GetControlRotation();
+    Out.bCrouched = bIsCrouched;
+    Out.Life = CurrentLife;
+    Out.Armor = CurrentArmor;
+    Out.bNativeInventory = bNativeInventoryMode && NativeInventoryOwner.IsValid();
+    Out.NativeReserve.Reset();
+    if (Out.bNativeInventory) for (const int32 Rounds : NativeInventoryOwner->Reserve) Out.NativeReserve.Add(Rounds);
+    Out.Weapons.Reset();
+    for (const FRedFactionOwnedWeapon& Weapon : OwnedWeapons)
+        Out.Weapons.Add(MakeReplicatedWeaponInventoryEntry(Weapon, WeaponAmmoPoolsByKey));
+    // Rounds on their way into the gun belong to neither place yet; the reload
+    // is taken back, as in the original.
+    Out.Silenced = ActiveSilencedWeaponKeys.Array();
+    Out.Equipped = EquippedWeaponName;
+    if (const ARedFactionVehicleActor* Vehicle = GetVehicle())
+    {
+        Out.Vehicle = Vehicle->GetVehicleClass().ClassName;
+        Out.VehicleLife = Vehicle->GetCurrentClutterLife();
+    }
+    CaptureUndercover(Out);
+}
+
+bool ARedFactionBrowserCharacter::RestorePlayerMemory(const FRedFactionPlayerMemory& Memory, FString& OutError)
+{
+    if (!HasAuthority() || Memory.Life <= 0.0f) { OutError = TEXT("The saved player is not alive."); return false; }
+    if (!EnsureWeaponDefinitionCache(this, OutError)) return false;
+    StripMissionWeapons();
+    if (Memory.bNativeInventory && NativeInventoryOwner.IsValid())
+    {
+        for (int32 Index = 0; Index < FMath::Min<int32>(Memory.NativeReserve.Num(), 32); ++Index)
+            NativeInventoryOwner->Reserve[static_cast<size_t>(Index)] = Memory.NativeReserve[Index];
+    }
+    for (const FRedFactionReplicatedWeaponInventoryEntry& Entry : Memory.Weapons)
+    {
+        FRedFactionOwnedWeapon Weapon = MakeOwnedWeaponFromReplicatedEntry(Entry);
+        if (NativeInventoryOwner.IsValid() && NativeInventoryOwner->Definitions.IsValidIndex(Entry.NativeWeaponIndex))
+        {
+            auto Definition = MakeShared<FRedFactionNativeWeaponRuntimeDefinition>();
+            Definition->Definition = NativeInventoryOwner->Definitions[Entry.NativeWeaponIndex];
+            Weapon.NativeDefinition = MoveTemp(Definition);
+        }
+        OwnedWeapons.Add(MoveTemp(Weapon));
+        if (!Entry.AmmoPoolKey.IsEmpty()) WeaponAmmoPoolsByKey.FindOrAdd(Entry.AmmoPoolKey) = FMath::Max(Entry.ReserveAmmo, 0);
+    }
+    ActiveSilencedWeaponKeys.Append(Memory.Silenced);
+    AdvanceDecodedNativeInventoryRevision();
+    RestoreVitals(Memory.Life, Memory.Armor);
+    const int32 Equipped = FindOwnedWeaponIndexByName(Memory.Equipped);
+    if (Equipped != INDEX_NONE && !EquipOwnedWeaponByIndex(Equipped, false, OutError)) return false;
+    CommitAuthoritativeCombatSnapshot(true);
+    OutError.Reset();
+    return true;
+}
+
 void ARedFactionBrowserCharacter::ApplyAuthoritativeCombatSnapshot()
 {
     if (!ShouldApplyAuthoritativeCombatSnapshot(GetNetMode(), HasAuthority(), bPreviewEnemy, bLocalMultiplayerBot) ||
@@ -30445,6 +30620,8 @@ bool ARedFactionBrowserCharacter::ApplySelectedVisualMeshLods(const TArray<int32
     }
 
     EnableOriginalNonWorldVertexLighting(DesiredSections);
+    // A body keeps its cuts whichever level of detail it is drawn in.
+    ApplyUnrealRagdollCuts(DesiredSections);
 
     const FString RequestedCharacterName = LoadedCharacterName;
     const FString RequestedMeshFileName = LoadedCharacterMeshFileName;
@@ -31361,6 +31538,8 @@ void ARedFactionBrowserCharacter::UpdateEquippedWeaponAnimation(const float Delt
         EquippedWeaponFpgunHandTextureFileName,
         EquippedWeaponFpgunForearmTextureFileName,
         EquippedWeaponFpgunBicepTextureFileName);
+    if (!UndercoverClass.IsEmpty())
+        for (FRedFactionMeshSection& Section : SkinnedSections) Section.TextureName = ResolveUndercoverHand(Section.TextureName);
     EnableOriginalNonWorldVertexLighting(SkinnedSections);
 
     bool bCanUpdateExistingSections =
@@ -31397,14 +31576,13 @@ void ARedFactionBrowserCharacter::UpdateEquippedWeaponAnimation(const float Delt
                 EquippedWeaponMeshComponent->GetProcMeshSection(SectionIndex), GraphicsPipeline,
                 WeaponOriginalShadingBases[SectionIndex], ShadingNormals,
                 CharacterSkinningScratch.UpdatedTangents);
-            EquippedWeaponMeshComponent->UpdateMeshSection_LinearColor(
+            URedFactionPoseUploadSubsystem::Present(
+                *EquippedWeaponMeshComponent,
                 SectionIndex,
                 Section.Positions,
                 ShadingNormals,
                 Section.UV0,
                 Section.UV1,
-                EmptyUVs,
-                EmptyUVs,
                 Section.VertexColors,
                 CharacterSkinningScratch.UpdatedTangents);
         }
@@ -31647,12 +31825,13 @@ void ARedFactionBrowserCharacter::RefreshEquippedWeaponAttachment()
         bHasWeaponVisualPresentationRole &&
         bWeaponVisualPresentationRequestedFirstPerson != bFirstPersonView;
     const bool bHideForPlayerHolster =
-        bPlayerWeaponHolstered &&
+        (bPlayerWeaponHolstered || !PendingSwitchWeaponName.IsEmpty()) &&
         !IsEquippedWeaponActionActive(TEXT("holster"));
     const bool bHideForPresentationMode =
         bPresentationRoleMismatch ||
         bRetailMissionWeaponHolstered ||
         bHideForPlayerHolster ||
+        (bFirstPersonView && !FRedFactionGameSettings::IsOn(ERedFactionSetting::ShowWeapon)) ||
         (bFirstPersonView &&
          (EquippedWeaponZoomFactor > 0.0f || bEquippedWeaponScannerActive));
     const bool bHasEquippedWeaponRecord =
@@ -31712,6 +31891,29 @@ void ARedFactionBrowserCharacter::RefreshEquippedWeaponAttachment()
             bHideForPresentationMode);
         EquippedWeaponSilencerMeshComponent->SetCastShadow(false);
     }
+}
+
+bool ARedFactionBrowserCharacter::ResolveEquippedWeaponAmmoDigit(const int32 Digit, FTransform& OutModelTransform) const
+{
+    const TArray<FTransform>& Pose = EquippedWeaponCurrentTransforms.Num() == EquippedWeaponMeshAsset.Bones.Num()
+        ? EquippedWeaponCurrentTransforms : EquippedWeaponBindTransforms;
+    return Pose.Num() == EquippedWeaponMeshAsset.Bones.Num() &&
+        TryResolveMeshPropTransform(EquippedWeaponMeshAsset, &Pose, Digit == 0
+            ? [](const FString& Name) { return Name == TEXT("ammo_digit_1") ? 0 : TNumericLimits<int32>::Max(); }
+            : [](const FString& Name) { return Name == TEXT("ammo_digit_2") ? 0 : TNumericLimits<int32>::Max(); }, OutModelTransform);
+}
+
+bool ARedFactionBrowserCharacter::GetFlagAttachTransform(FTransform& OutWorldTransform) const
+{
+    if (!LoadedVisualMeshAsset.IsValid() || !CharacterVisualMeshComponent) return false;
+    const TArray<FTransform>& Pose = CurrentBoneTransforms.Num() == LoadedVisualMeshAsset->Bones.Num()
+        ? CurrentBoneTransforms : BindBoneTransforms;
+    FTransform Model;
+    if (!TryResolveMeshPropTransform(*LoadedVisualMeshAsset, &Pose, [](const FString& Name)
+            { return Name.Contains(TEXT("propflag")) || Name.Contains(TEXT("prop_flag")) ? 0 : TNumericLimits<int32>::Max(); }, Model))
+        return false;
+    OutWorldTransform = Model * CharacterVisualMeshComponent->GetComponentTransform();
+    return true;
 }
 
 bool ARedFactionBrowserCharacter::GetEquippedWeaponFireTransform(
@@ -31954,6 +32156,25 @@ bool ARedFactionBrowserCharacter::TryGetCameraAnchorFromBone(
     }
 
     return bFoundMatch;
+}
+
+namespace
+{
+    // What the player chose on the original's Game page; everyone else keeps
+    // what the character was made with.
+    bool ChosenSwitch(const ARedFactionBrowserCharacter& Body, const ERedFactionSetting Setting, const bool bOwn)
+    {
+        const float Chosen = FRedFactionGameSettings::Get(Setting);
+        return !Body.IsLocallyControlled() || Chosen == FRedFactionGameSettings::DefaultOf(Setting) ? bOwn : Chosen > 0.5f;
+    }
+
+    int32 ChosenPreference(const ARedFactionBrowserCharacter& Body, const FString& WeaponName, const int32 Own)
+    {
+        if (!Body.IsLocallyControlled()) return Own;
+        const TArray<FString>& Order = FRedFactionGameSettings::GetWeaponOrder();
+        const int32 Place = Order.IndexOfByKey(WeaponName);
+        return Order.IsEmpty() ? Own : Place != INDEX_NONE ? Place : 31;
+    }
 }
 
 bool ARedFactionBrowserCharacter::AcquireWeaponInternal(
@@ -32361,15 +32582,15 @@ bool ARedFactionBrowserCharacter::AcquireWeaponInternal(
                 CurrentWeapon.FirstPersonMeshFileName);
         const int32 CandidatePreferencePosition =
             WeaponTableDefinition && WeaponTableDefinition->bHasPreferencePosition
-            ? WeaponTableDefinition->PreferencePosition
+            ? ChosenPreference(*this, WeaponTableDefinition->WeaponName, WeaponTableDefinition->PreferencePosition)
             : INDEX_NONE;
         const int32 CurrentPreferencePosition =
             CurrentDefinition && CurrentDefinition->bHasPreferencePosition
-            ? CurrentDefinition->PreferencePosition
+            ? ChosenPreference(*this, CurrentDefinition->WeaponName, CurrentDefinition->PreferencePosition)
             : INDEX_NONE;
         bShouldAutoEquip = ShouldRetailPickupAutoswitchWeapon(
-            bRetailAutoswitchWeapons,
-            bRetailAutoswitchExplosives,
+            ChosenSwitch(*this, ERedFactionSetting::AutoswitchWeapons, bRetailAutoswitchWeapons),
+            ChosenSwitch(*this, ERedFactionSetting::AutoswitchExplosives, bRetailAutoswitchExplosives),
             WeaponTableDefinition && WeaponTableDefinition->bDamageSelf,
             CandidatePreferencePosition,
             CurrentPreferencePosition);
@@ -32377,7 +32598,8 @@ bool ARedFactionBrowserCharacter::AcquireWeaponInternal(
     if (bShouldAutoEquip && OwnedWeaponIndex != INDEX_NONE)
     {
         FString EquipError;
-        if (!EquipOwnedWeaponByIndex(OwnedWeaponIndex, bPlayUnholster, EquipError))
+        if (!(bPlayUnholster ? BeginWeaponSwitch(OwnedWeaponIndex, EquipError)
+                : EquipOwnedWeaponByIndex(OwnedWeaponIndex, false, EquipError)))
         {
             const FString FailedWeaponName = OwnedWeapon->WeaponName;
             OwnedWeapons = OwnedWeaponsBeforePickup;
@@ -32476,7 +32698,22 @@ bool ARedFactionBrowserCharacter::AcquireWeaponPickup(
         OutError = TEXT("LAN match gameplay is not active.");
         return false;
     }
-    return AcquireWeaponInternal(WeaponName, ItemClassName, MeshFileName, PickupCount, true, true, OutError);
+    return AcquireWeaponInternal(WeaponName, ItemClassName, MeshFileName,
+        URedFactionCampaignSubsystem::ScaleAmmoPickup(this, WeaponName, PickupCount), true, true, OutError);
+}
+
+static float EstimateAltAIWeaponDamagePerSecond(
+    const FRedFactionWeaponFirstPersonAnimationDefinition& Definition, const bool bMultiplayerRules)
+{
+    const float Damage = Definition.bHasPrimaryDamage
+        ? (bMultiplayerRules ? Definition.PrimaryDamageMultiplayer : Definition.PrimaryDamageSinglePlayer) : 0.0f;
+    const float AIScale = Definition.bHasAIDamageScale
+        ? (bMultiplayerRules ? Definition.AIDamageScaleMultiplayer : Definition.AIDamageScaleSinglePlayer) : 1.0f;
+    const float FireWait = Definition.bHasPrimaryFireWait ? FMath::Max(Definition.PrimaryFireWaitSeconds, 0.12f) : 0.35f;
+    // One trigger pull of a burst weapon fires several rounds.
+    const int32 Rounds = Definition.bPrimaryBurstFire ? FMath::Max(Definition.BurstCount, 1) : 1;
+    const float Cycle = FireWait + (Rounds - 1) * FMath::Max(Definition.BurstDelaySeconds, 0.0f);
+    return FMath::Max(Damage * AIScale * FMath::Max(Definition.ProjectileCount, 1) * Rounds / Cycle, 0.0f);
 }
 
 bool ARedFactionBrowserCharacter::IsEligibleForAltAIWeaponRecovery() const
@@ -32507,7 +32744,7 @@ bool ARedFactionBrowserCharacter::TryEvaluateAltAIWeaponRecovery(
     const int32 PickupCount, float& OutUtilityGain) const
 {
     OutUtilityGain = 0.0f;
-    if (!IsEligibleForAltAIWeaponRecovery() || PickupCount <= 0 ||
+    if (!IsEligibleForAltAIItemCollection() || PickupCount <= 0 ||
         WeaponName.IsEmpty() || FindOwnedWeaponIndexByName(WeaponName) != INDEX_NONE)
     {
         return false;
@@ -32547,16 +32784,11 @@ bool ARedFactionBrowserCharacter::TryEvaluateAltAIWeaponRecovery(
             Range = Definition.bMelee ? PreviewEnemyCombatMeleeRange : PreviewEnemyCombatFireRange;
         const float Radius = Definition.bHasDamageRadius
             ? (bUseMultiplayerWeaponRules ? Definition.DamageRadiusMultiplayer : Definition.DamageRadiusSinglePlayer) * RfUnitsToUnrealCentimeters : 0.0f;
-        const float Damage = Definition.bHasPrimaryDamage
-            ? (bUseMultiplayerWeaponRules ? Definition.PrimaryDamageMultiplayer : Definition.PrimaryDamageSinglePlayer) : 0.0f;
-        const float AIScale = Definition.bHasAIDamageScale
-            ? (bUseMultiplayerWeaponRules ? Definition.AIDamageScaleMultiplayer : Definition.AIDamageScaleSinglePlayer) : 1.0f;
         const int64 Ammo = static_cast<int64>(FMath::Max(Loaded, 0)) + FMath::Max(Reserve, 0);
         Candidate.EffectiveRangeCentimeters = FMath::Max(Range, 1.0f);
         Candidate.bExplosiveWeapon = Radius > KINDA_SMALL_NUMBER;
         Candidate.MinimumSafeRangeCentimeters = Candidate.bExplosiveWeapon ? FMath::Max(Radius * 1.35f, 650.0f) : 0.0f;
-        Candidate.ExpectedDamagePerSecond = FMath::Max(Damage * AIScale * FMath::Max(Definition.ProjectileCount, 1) /
-            (Definition.bHasPrimaryFireWait ? FMath::Max(Definition.PrimaryFireWaitSeconds, 0.12f) : 0.35f), 0.0f);
+        Candidate.ExpectedDamagePerSecond = EstimateAltAIWeaponDamagePerSecond(Definition, bUseMultiplayerWeaponRules);
         Candidate.AmmoFraction = MaxAmmo > 0 ? FMath::Clamp(static_cast<float>(Ammo) / MaxAmmo, 0.0f, 1.0f) : 1.0f;
         Candidate.bUsable = MaxAmmo <= 0 || Ammo > 0;
         Candidate.bCanFireNow = MaxAmmo <= 0 || (Clip > 0 ? Loaded : Reserve) > 0;
@@ -32609,6 +32841,100 @@ bool ARedFactionBrowserCharacter::AcquireAltAIRecoveredWeapon(
     return AcquireWeaponInternal(WeaponName, ItemClassName, MeshFileName, PickupCount, false, false, OutError);
 }
 
+bool ARedFactionBrowserCharacter::IsAltAIItemCollectingBot() const
+{
+    return PlaysLikeMatchBot() && !bNativeInventoryMode && !bPreviewEnemyHasOriginalSourceEntity &&
+        IsAltAICombatMovementAvailable() && GetNetMode() != NM_Client &&
+        IsLocalMultiplayerCharacterGameplayActive(this);
+}
+
+bool ARedFactionBrowserCharacter::TryEvaluateAltAIMapItem(
+    const ARedFactionWeaponPickupActor& Pickup, float& OutUtilityGain) const
+{
+    // False means the item would give nothing. A small gain is worth taking
+    // on contact, but only a larger one is worth a trip.
+    OutUtilityGain = 0.0f;
+    if (!IsAltAIItemCollectingBot() || Pickup.PickupCount <= 0) { return false; }
+    if (Pickup.bRestoresLife)
+    {
+        if (MaximumLife <= 0.0f || CurrentLife >= MaximumLife) { return false; }
+        const float Missing = 1.0f - CurrentLife / MaximumLife;
+        OutUtilityGain = FMath::Min(Pickup.PickupCount / MaximumLife, Missing) * (1.0f + 2.0f * Missing);
+        return true;
+    }
+    if (Pickup.bRepairsArmor)
+    {
+        if (!bArmorInitialized || MaximumArmor <= 0.0f || CurrentArmor >= MaximumArmor) { return false; }
+        OutUtilityGain = FMath::Min(Pickup.PickupCount / MaximumArmor, 1.0f - CurrentArmor / MaximumArmor);
+        return true;
+    }
+    FString Error;
+    if (Pickup.WeaponName.IsEmpty() ||
+        !EnsureWeaponDefinitionCache(const_cast<ARedFactionBrowserCharacter*>(this), Error)) { return false; }
+    const FRedFactionWeaponFirstPersonAnimationDefinition* Definition =
+        FindFirstPersonWeaponAnimationDefinition(Pickup.WeaponName, nullptr, FString());
+    if (!Definition || Definition->bDetonator || Definition->bRemoteCharge) { return false; }
+
+    const int32 OwnedIndex = FindOwnedWeaponIndexByName(Pickup.WeaponName);
+    if (OwnedIndex != INDEX_NONE)
+    {
+        const int32 MaximumReserve = GetSelectedWeaponMaxAmmo(Definition, bUseMultiplayerWeaponRules);
+        const int32 Reserve = FMath::Max(GetWeaponReserveAmmo(OwnedWeapons[OwnedIndex]), 0);
+        if (MaximumReserve <= 0 || Reserve >= MaximumReserve) { return false; }
+        // Half a reserve lasts long enough not to go looking for more.
+        OutUtilityGain = FMath::Max(0.5f - static_cast<float>(Reserve) / MaximumReserve, 0.0f);
+        return true;
+    }
+    // Ammunition for a weapon this bot does not have is not worth anything yet.
+    if (!Pickup.bWeaponPickup) { return false; }
+    TryEvaluateAltAIWeaponRecovery(Pickup.WeaponName, Pickup.ItemClassName, Pickup.PickupCount, OutUtilityGain);
+    if (!Definition->bMelee)
+    {
+        // The estimate assumes one distance. A second and third gun also cover
+        // the distances where the first one is poor.
+        int32 Firearms = 0;
+        for (const FRedFactionOwnedWeapon& Weapon : OwnedWeapons)
+        {
+            const auto* Owned = Weapon.bInventoryOwned
+                ? FindFirstPersonWeaponAnimationDefinition(Weapon.WeaponName, &Weapon, Weapon.FirstPersonMeshFileName) : nullptr;
+            Firearms += Owned && !Owned->bMelee && !Owned->bDetonator && !Owned->bRemoteCharge ? 1 : 0;
+        }
+        OutUtilityGain += Firearms < 2 ? 0.45f : Firearms < 4 ? 0.2f : 0.0f;
+    }
+    return true;
+}
+
+bool ARedFactionBrowserCharacter::NeedsAltAISupplies() const
+{
+    if (!IsAltAIItemCollectingBot()) { return false; }
+    if (GetCombatHealthFraction() <= 0.6f) { return true; }
+    int32 LoadedFirearms = 0;
+    for (const FRedFactionOwnedWeapon& Weapon : OwnedWeapons)
+    {
+        const auto* Definition = Weapon.bInventoryOwned
+            ? FindFirstPersonWeaponAnimationDefinition(Weapon.WeaponName, &Weapon, Weapon.FirstPersonMeshFileName) : nullptr;
+        LoadedFirearms += Definition && !Definition->bMelee && !Definition->bDetonator && !Definition->bRemoteCharge &&
+            FMath::Max(Weapon.LoadedAmmo, 0) + FMath::Max(GetWeaponReserveAmmo(Weapon), 0) > 0 ? 1 : 0;
+    }
+    return LoadedFirearms < 3;
+}
+
+bool ARedFactionBrowserCharacter::AcquireAltAIMapItem(
+    const ARedFactionWeaponPickupActor& Pickup, FString& OutError)
+{
+    float UtilityGain = 0.0f;
+    if (!TryEvaluateAltAIMapItem(Pickup, UtilityGain))
+    {
+        OutError = TEXT("This bot cannot use the item.");
+        return false;
+    }
+    if (Pickup.bRestoresLife) { return AcquireLifePickup(Pickup.PickupCount, OutError); }
+    if (Pickup.bRepairsArmor) { return AcquireArmorRepairPickup(Pickup.PickupCount, OutError); }
+    // The combat selector decides what to hold, as with a recovered weapon.
+    return AcquireWeaponInternal(Pickup.WeaponName, Pickup.ItemClassName, Pickup.MeshFileName,
+        Pickup.PickupCount, false, false, OutError);
+}
+
 bool ARedFactionBrowserCharacter::AcquireLifePickup(const int32 PickupCount, FString& OutError)
 {
     if (!IsLocalMultiplayerCharacterGameplayActive(this))
@@ -32634,7 +32960,7 @@ bool ARedFactionBrowserCharacter::AcquireLifePickup(const int32 PickupCount, FSt
         return false;
     }
 
-    CurrentLife = FMath::Min(CurrentLife + static_cast<float>(PickupCount), MaximumLife);
+    CurrentLife = FMath::Min(CurrentLife + static_cast<float>(URedFactionCampaignSubsystem::ScaleVitalPickup(this, PickupCount)), MaximumLife);
     OutError.Reset();
     CommitAuthoritativeCombatSnapshot();
     return true;
@@ -32665,7 +32991,7 @@ bool ARedFactionBrowserCharacter::AcquireArmorRepairPickup(const int32 PickupCou
         return false;
     }
 
-    CurrentArmor = FMath::Min(CurrentArmor + static_cast<float>(PickupCount), MaximumArmor);
+    CurrentArmor = FMath::Min(CurrentArmor + static_cast<float>(URedFactionCampaignSubsystem::ScaleVitalPickup(this, PickupCount)), MaximumArmor);
     OutError.Reset();
     CommitAuthoritativeCombatSnapshot();
     return true;
@@ -32763,7 +33089,7 @@ bool ARedFactionBrowserCharacter::PlayStreamedSoundVariant(
         Volume);
     AudioComponent->SetSound(ActiveSoundWave.Get());
     AudioComponent->SetVolumeMultiplier(FMath::Clamp(Volume, 0.0f, 1.0f));
-    AudioComponent->Play();
+    if (!FRedFactionUnrealAudio::PlayGunshot(this, AudioComponent, FileName, Volume, MinimumDistance, bLooping)) AudioComponent->Play();
     OutError.Reset();
     return true;
 }
@@ -32943,7 +33269,7 @@ bool ARedFactionBrowserCharacter::PlayStreamedFoleySoundSet(
         Variant.Volume);
     AudioComponent->SetSound(DecodedSoundWave);
     AudioComponent->SetVolumeMultiplier(FMath::Clamp(Variant.Volume, 0.0f, 1.0f));
-    AudioComponent->Play();
+    if (!FRedFactionUnrealAudio::PlayGunshot(this, AudioComponent, Variant.FileName, Variant.Volume, Variant.MinimumDistance, bLooping)) AudioComponent->Play();
     OutError.Reset();
     return true;
 }
@@ -33024,7 +33350,7 @@ bool ARedFactionBrowserCharacter::PlayStreamedFoleySoundSetAtLocation(
     if (!UGameplayStatics::SpawnSoundAtLocation(
             this,
             SoundWave.Get(),
-            WorldLocation,
+            FRedFactionUnrealAudio::ClearOfWall(this, WorldLocation),
             FRotator::ZeroRotator,
             EffectiveVolume,
             1.0f,
@@ -33149,6 +33475,7 @@ void ARedFactionBrowserCharacter::NotifyWeaponFireInputStarted(const bool bAltFi
             ReloadWeaponIndex != INDEX_NONE,
             IsCombatDead());
     FireAdmissionContext.bEntityHolstered = bPlayerWeaponHolstered;
+    FireAdmissionContext.bPendingWeaponSelection = !PendingSwitchWeaponName.IsEmpty();
     if (!ShouldAdmitRetailPlayerFireRequest(FireAdmissionContext))
     {
         return;
@@ -33258,7 +33585,7 @@ bool ARedFactionBrowserCharacter::TogglePlayerWeaponHolster(FString& OutError)
     else
     {
         TryPlayEquippedWeaponActionAnimation(TEXT("draw"));
-        TryPlayActionAnimation(TEXT("unholster"));
+        TryPlayActionAnimation(TEXT("unholster"), 1.0f, false, false);
     }
 
     RefreshEquippedWeaponAttachment();
@@ -33711,6 +34038,117 @@ void ARedFactionBrowserCharacter::ClearPreviewEnemyWeaponBurst()
     ActivePreviewEnemyBurstWeaponName.Reset();
 }
 
+FString ARedFactionBrowserCharacter::ResolveRetailGroundMaterialName() const
+{
+    const UWorld* World = GetWorld();
+    const UCapsuleComponent* Capsule = GetCapsuleComponent();
+    if (!World || !Capsule) return TEXT("default");
+    // A weapon ray also meets the liquid faces, so wading feet report water.
+    FCollisionQueryParams Query(SCENE_QUERY_STAT(RedFactionGroundMaterial), true, this);
+    Query.bReturnFaceIndex = true;
+    const FVector Start = GetActorLocation();
+    FHitResult Hit;
+    if (!World->LineTraceSingleByChannel(Hit, Start,
+            Start - FVector(0.0f, 0.0f, Capsule->GetScaledCapsuleHalfHeight() + 30.0f), ECC_Visibility, Query))
+        return TEXT("default");
+    if (const auto* Clutter = Cast<ARedFactionImportedMeshActor>(Hit.GetActor()))
+        return ResolveRetailImpactMaterialName(Clutter->GetDecodedMaterialName());
+    if (const auto* Level = Cast<ARedFactionImportedLevelActor>(Hit.GetActor()))
+    {
+        const FString Texture = Level->ResolveImpactTextureName(Hit);
+        return RedFactionWeaponImpactRouting::IsLiquidSurfaceTexture(Texture)
+            ? FString(TEXT("water")) : ResolveRetailImpactMaterialName(Texture);
+    }
+    return TEXT("default");
+}
+
+FString ARedFactionBrowserCharacter::ResolveRetailMaterialSoundSet(
+    const TArray<FString>& SoundSetNames, const FString& MaterialName)
+{
+    // RF 0x424BB0 files each set under its foley.tbl $Material; a later row replaces an earlier one.
+    FString Default;
+    for (int32 Index = SoundSetNames.Num() - 1; Index >= 0; --Index)
+    {
+        const FString* Material = GRedFactionCharacterDefinitionCache.FoleySoundSetMaterials.Find(
+            NormalizeLookupKey(SoundSetNames[Index]));
+        if (Material && Material->Equals(MaterialName, ESearchCase::IgnoreCase)) return SoundSetNames[Index];
+        if (Default.IsEmpty() && (!Material || *Material == TEXT("default"))) Default = SoundSetNames[Index];
+    }
+    return Default;
+}
+
+void ARedFactionBrowserCharacter::PlayRetailBodySound(const FString& SoundSetName)
+{
+    if (SoundSetName.IsEmpty() || GetNetMode() == NM_DedicatedServer || IsCombatDead()) return;
+    FString Error;
+    if (!PlayStreamedFoleySoundSetAtLocation(SoundSetName, GetActorLocation(), Error) &&
+        ShouldLogAnimationWarningOnce(TEXT("body_sound:") + SoundSetName))
+        UE_LOG(LogRedFactionBrowserCharacter, Warning, TEXT("RF body sound %s: %s"), *SoundSetName, *Error);
+}
+
+void ARedFactionBrowserCharacter::OnJumped_Implementation()
+{
+    Super::OnJumped_Implementation();
+    // RF 0x435F80 plays the class's $JumpSnd with the jump impulse.
+    PlayRetailBodySound(JumpSoundSetName);
+}
+
+bool ARedFactionBrowserCharacter::BeginWeaponSwitch(const int32 WeaponIndex, FString& OutError)
+{
+    const UWorld* World = GetWorld();
+    if (!IsOwnedWeaponInventoryIndex(WeaponIndex) || !IsOwnedWeaponInventoryIndex(EquippedWeaponIndex) ||
+        !World || !World->IsGameWorld() || !HasAuthority() || !IsLocallyControlled() || !Cast<APlayerController>(Controller) ||
+        bPreviewEnemy || bPlayerWeaponHolstered || IsCombatDead() || !bEquippedWeaponUsesFirstPersonMesh ||
+        !EquippedWeaponActionAnimations.Contains(TEXT("holster")))
+        return EquipOwnedWeaponByIndex(WeaponIndex, true, OutError);
+
+    // RF 0x4DF180 records the wanted weapon and holsters the one in hand;
+    // 0x4E8390 brings the new one up 150 ms after that action has ended.
+    const bool bAlreadySwitching = !PendingSwitchWeaponName.IsEmpty();
+    const FString WeaponName = OwnedWeapons[WeaponIndex].WeaponName;
+    if (!bAlreadySwitching)
+    {
+        StopActiveContinuousWeaponFire(true);
+        if (ReloadWeaponIndex != INDEX_NONE) CancelEquippedWeaponReload();
+        ResetEquippedWeaponZoom();
+        ResetEquippedWeaponScanner();
+        if (!TryPlayEquippedWeaponActionAnimation(TEXT("holster")))
+            return EquipOwnedWeaponByIndex(WeaponIndex, true, OutError);
+        PendingSwitchReadyTimeSeconds = -1.0;
+        PendingSwitchDeadlineSeconds = World->GetTimeSeconds() + 3.0;
+    }
+    PendingSwitchWeaponName = WeaponName;
+    ResetWeaponSelectorState();
+    OutError.Reset();
+    return true;
+}
+
+void ARedFactionBrowserCharacter::ClearPendingWeaponSwitch()
+{
+    PendingSwitchWeaponName.Reset();
+    PendingSwitchReadyTimeSeconds = -1.0;
+}
+
+void ARedFactionBrowserCharacter::UpdatePendingWeaponSwitch()
+{
+    if (PendingSwitchWeaponName.IsEmpty()) return;
+    const int32 WeaponIndex = FindOwnedWeaponIndexByName(PendingSwitchWeaponName);
+    if (IsCombatDead() || !GetWorld() || !IsOwnedWeaponInventoryIndex(WeaponIndex))
+    {
+        ClearPendingWeaponSwitch();
+        return;
+    }
+    const double Now = GetWorld()->GetTimeSeconds();
+    // A weapon whose skeleton cannot animate must not hold the switch forever.
+    if (Now < PendingSwitchDeadlineSeconds && IsEquippedWeaponActionActive(TEXT("holster"))) return;
+    if (PendingSwitchReadyTimeSeconds < 0.0) PendingSwitchReadyTimeSeconds = Now + 0.15;
+    if (Now < PendingSwitchReadyTimeSeconds) return;
+    FString Error;
+    if (!EquipOwnedWeaponByIndex(WeaponIndex, true, Error))
+        UE_LOG(LogRedFactionBrowserCharacter, Warning, TEXT("RF weapon switch did not finish: %s"), *Error);
+    ClearPendingWeaponSwitch();
+}
+
 void ARedFactionBrowserCharacter::DispatchRetailFootstepTrigger(const int32 TriggerIndex)
 {
     if ((TriggerIndex != 0 && TriggerIndex != 1) || FootstepSoundSetNames.Num() == 0)
@@ -33718,9 +34156,14 @@ void ARedFactionBrowserCharacter::DispatchRetailFootstepTrigger(const int32 Trig
         return;
     }
 
+    // RF 0x440440: the ground's material picks the set, "default" fills the gaps, and
+    // the player's crouched walk has its own set, silent for classes that author none.
+    const FString SoundSetName = IsLocallyControlled() && bIsCrouched
+        ? CrawlFootstepSoundSetName
+        : ResolveRetailMaterialSoundSet(FootstepSoundSetNames, ResolveRetailGroundMaterialName());
     FString FootstepError;
-    if (!PlayStreamedFoleySoundSet(
-            FootstepSoundSetNames[0],
+    if (!SoundSetName.IsEmpty() && !PlayStreamedFoleySoundSet(
+            SoundSetName,
             FootstepAudioComponent,
             ActiveFootstepSoundWave,
             TriggerIndex,
@@ -33729,7 +34172,7 @@ void ARedFactionBrowserCharacter::DispatchRetailFootstepTrigger(const int32 Trig
         const FString WarningKey = FString::Printf(
             TEXT("footstep:%s:%s:%d"),
             *LoadedCharacterName.ToLower(),
-            *FootstepSoundSetNames[0].ToLower(),
+            *SoundSetName.ToLower(),
             TriggerIndex);
         if (ShouldLogAnimationWarningOnce(WarningKey))
         {
@@ -33739,7 +34182,7 @@ void ARedFactionBrowserCharacter::DispatchRetailFootstepTrigger(const int32 Trig
                 TEXT("Unable to dispatch %s footstep trigger for %s from foley set %s: %s"),
                 TriggerIndex == 0 ? TEXT("left") : TEXT("right"),
                 *LoadedCharacterName,
-                *FootstepSoundSetNames[0],
+                *SoundSetName,
                 *FootstepError);
         }
     }
@@ -34277,12 +34720,22 @@ bool ARedFactionBrowserCharacter::ApplyDecodedWeaponDamage(
 }
 
 bool ARedFactionBrowserCharacter::ApplyDecodedWeaponDamage(
-    const float Damage,
+    const float AuthoredDamage,
     const FString& DamageTypeName,
     AActor* DamageSource,
     const FRedFactionDecodedDamageContext& DamageContext,
     FString& OutError)
 {
+    const auto* Attacker = Cast<ARedFactionBrowserCharacter>(DamageSource);
+    const float Damage = DamageContext.BypassesCommonDamageAdmission() ? AuthoredDamage
+        : URedFactionCampaignSubsystem::ScaleDamage(this, AuthoredDamage, IsPlayerControlled(), Attacker && Attacker->IsPlayerControlled());
+    if (bVehicleRide && !DamageContext.BypassesCommonDamageAdmission() &&
+        DamageVehicleInstead(Damage, DamageTypeName, DamageSource, OutError)) return true;
+    if (bMissionShield && !DamageContext.BypassesCommonDamageAdmission() && ShieldTakesDamage(Damage, DamageContext.WorldPoint))
+    {
+        OutError.Reset();
+        return true;
+    }
     if (!IsLocalMultiplayerCharacterGameplayActive(this))
     {
         OutError = TEXT("LAN match gameplay is not active.");
@@ -34383,6 +34836,7 @@ bool ARedFactionBrowserCharacter::ApplyDecodedWeaponDamage(
         HUDDamageDirectionIndex = LocalDamageDirection.Y < 0.0f ? 1 : 3;
     }
     HUDDirectionalDamageAlpha[HUDDamageDirectionIndex] = 1.0f;
+    PushUnrealPose(GetActorLocation() - DamageOrigin, PoolDamage);
     if (!bPreviewEnemy && IsPlayerControlled())
     {
         // rf_player_hud_damage_tint_red (0x004E27A0) is an exact
@@ -34439,6 +34893,19 @@ bool ARedFactionBrowserCharacter::ApplyDecodedWeaponDamage(
         {
             Burn->OnFireDamage(this, DamageContext.bNativeBurnSelf ? nullptr : DamageSource,
                 DamageContext.bNativeBurnSpread, DamageContext.bNativeBurnForced);
+        }
+    }
+
+    if (HasAuthority() && NormalizedPoolDamageType == TEXT("electrical")) MulticastElectricJolt();
+
+    if (HasAuthority() && DamageContext.Delivery != ERedFactionDecodedDamageDelivery::Generic)
+    {
+        const bool bBlast = DamageContext.Delivery == ERedFactionDecodedDamageDelivery::RadialExplosion;
+        if (CharacterMetadata.bFleshEntityClass && NormalizedPoolDamageType != TEXT("fire"))
+        {
+            MulticastUnrealBloodHit(DamageContext.WorldPoint, (bBlast
+                ? FVector(GetActorLocation() - DamageContext.WorldPoint) : FVector(DamageContext.WorldDirection)).GetSafeNormal(),
+                ReactionDamage, bBlast);
         }
     }
 
@@ -34510,6 +34977,9 @@ bool ARedFactionBrowserCharacter::ApplyDecodedWeaponDamage(
         if (ARedFactionAIController* RedFactionAIController = Cast<ARedFactionAIController>(Controller))
         {
             RedFactionAIController->ClearUnrealWeaponScavenging();
+            RedFactionAIController->ClearUnrealSearch();
+            RedFactionAIController->ClearUnrealEvasion();
+            RedFactionAIController->ClearUnrealFlank();
         }
         FVector RagdollPushDirection = DamageContext.WorldDirection;
         if (DamageContext.Delivery ==
@@ -34525,12 +34995,26 @@ bool ARedFactionBrowserCharacter::ApplyDecodedWeaponDamage(
             RagdollPushDirection =
                 GetActorLocation() - DamageSource->GetActorLocation();
         }
+        const bool bLocalHit = DamageContext.Delivery != ERedFactionDecodedDamageDelivery::Generic &&
+            !RagdollPushDirection.IsNearlyZero();
+        LastDeathRagdollImpulse = FRedFactionCorpsePresentationSnapshot();
         LastDeathRagdollLinearVelocity = GetVelocity();
         if (!RagdollPushDirection.IsNearlyZero())
         {
             LastDeathRagdollLinearVelocity +=
                 RagdollPushDirection.GetSafeNormal() *
-                FMath::Clamp(ReactionDamage * 5.0f, 0.0f, 900.0f);
+                FMath::Clamp(ReactionDamage * 5.0f, 0.0f, 900.0f) * (bLocalHit ? 0.5f : 1.0f);
+        }
+        if (bLocalHit)
+        {
+            // The struck limb takes the hit and pulls the body along.
+            LastDeathRagdollImpulse.RagdollImpulseWorldPoint = DamageContext.WorldPoint;
+            LastDeathRagdollImpulse.RagdollImpulseWorldDirection = RagdollPushDirection.GetSafeNormal();
+            LastDeathRagdollImpulse.RagdollImpulseStrength = FMath::Clamp(ReactionDamage * 55.0f, 250.0f, 7000.0f);
+            LastDeathRagdollImpulse.bRagdollImpulseRadial =
+                DamageContext.Delivery == ERedFactionDecodedDamageDelivery::RadialExplosion;
+            LastDeathRagdollImpulse.RagdollImpulseSeverCount = ResolveUnrealSeverCount(
+                DamageTypeName, Damage, DamageSource, DamageContext, false);
         }
         LastDeathRagdollLinearVelocity =
             LastDeathRagdollLinearVelocity.GetClampedToMaxSize(1200.0f);
@@ -34657,6 +35141,7 @@ bool ARedFactionBrowserCharacter::ApplyDecodedWeaponDamage(
                 ClearPreviewEnemyWeaponBurst();
                 if (TryPlayActionAnimation(FlinchActionKey))
                 {
+                    OriginalDamageFlinchAction = FlinchActionKey;
                     DamageFlinchCooldownSeconds =
                         static_cast<float>(FMath::RandRange(1000, 2000)) /
                         1000.0f;
@@ -35106,6 +35591,7 @@ bool ARedFactionBrowserCharacter::ResetForMultiplayerRespawn(FString& OutError)
     bDeathFinalizationEffectsPresented = false;
     LastDeathExplosionWorldLocation = FVector::ZeroVector;
     LastDeathRagdollLinearVelocity = FVector::ZeroVector;
+    LastDeathRagdollImpulse = FRedFactionCorpsePresentationSnapshot();
     bMultiplayerCorpsePresentation = false;
     if (bRestoreLiveModel) RefreshRedFactionVisual(true);
     bRetainedCorpseRetiring = false;
@@ -35124,6 +35610,7 @@ bool ARedFactionBrowserCharacter::ResetForMultiplayerRespawn(FString& OutError)
     SetActorHiddenInGame(false);
     DamageReactionCooldownSeconds = 0.0f;
     DamageFlinchCooldownSeconds = 0.0f;
+    OriginalDamageFlinchAction.Reset();
     DamageFlinchActionLockSeconds = 0.0f;
     ApplyRetailHUDScreenTintState(FColor::Black, 0);
     EquippedWeaponStateTransitionElapsedTicks = 0;
@@ -35444,6 +35931,7 @@ ARedFactionBrowserCharacter::SpawnDedicatedMultiplayerCorpse(bool* OutInterrupte
 
     Corpse->RequestedCharacterIndex = CorpseCharacterIndex;
     Corpse->RequestedAuthoredEntityClass = RequestedAuthoredEntityClass;
+    Corpse->RequestedAuthoredSkin = RequestedAuthoredSkin;
     Corpse->bUseRandomMultiplayerCharacter = false;
     Corpse->bUseMultiplayerWeaponRules = bUseMultiplayerWeaponRules;
     Corpse->bMultiplayerRulesInitialized = true;
@@ -35485,6 +35973,15 @@ ARedFactionBrowserCharacter::SpawnDedicatedMultiplayerCorpse(bool* OutInterrupte
     Snapshot.RetirementStartServerTimeSeconds = -1.0;
     Snapshot.RagdollInitialLinearVelocity =
         LastDeathRagdollLinearVelocity;
+    if (LastDeathRagdollImpulse.RagdollImpulseStrength > 0.0f)
+    {
+        Snapshot.RagdollImpulseSequence = NextRespawnPresentationSequence(LastAppliedUnrealRagdollImpulseSequence);
+        Snapshot.RagdollImpulseWorldPoint = LastDeathRagdollImpulse.RagdollImpulseWorldPoint;
+        Snapshot.RagdollImpulseWorldDirection = LastDeathRagdollImpulse.RagdollImpulseWorldDirection;
+        Snapshot.RagdollImpulseStrength = LastDeathRagdollImpulse.RagdollImpulseStrength;
+        Snapshot.bRagdollImpulseRadial = LastDeathRagdollImpulse.bRagdollImpulseRadial;
+        Snapshot.RagdollImpulseSeverCount = LastDeathRagdollImpulse.RagdollImpulseSeverCount;
+    }
     Snapshot.DeathActionKey = Scope.Metadata.LastDeathActionKey;
     Snapshot.CorpseActionKey = Scope.Metadata.LastCorpseActionKey;
     Snapshot.CorpseActionFileName = Scope.Metadata.LastCorpseActionFileName;
@@ -35628,6 +36125,15 @@ bool ARedFactionBrowserCharacter::ConvertToMultiplayerCorpse(bool* OutInterrupte
     Snapshot.RetirementStartServerTimeSeconds = -1.0;
     Snapshot.RagdollInitialLinearVelocity =
         LastDeathRagdollLinearVelocity;
+    if (LastDeathRagdollImpulse.RagdollImpulseStrength > 0.0f)
+    {
+        Snapshot.RagdollImpulseSequence = NextRespawnPresentationSequence(LastAppliedUnrealRagdollImpulseSequence);
+        Snapshot.RagdollImpulseWorldPoint = LastDeathRagdollImpulse.RagdollImpulseWorldPoint;
+        Snapshot.RagdollImpulseWorldDirection = LastDeathRagdollImpulse.RagdollImpulseWorldDirection;
+        Snapshot.RagdollImpulseStrength = LastDeathRagdollImpulse.RagdollImpulseStrength;
+        Snapshot.bRagdollImpulseRadial = LastDeathRagdollImpulse.bRagdollImpulseRadial;
+        Snapshot.RagdollImpulseSeverCount = LastDeathRagdollImpulse.RagdollImpulseSeverCount;
+    }
     Snapshot.DeathActionKey = Scope.Metadata.LastDeathActionKey;
     Snapshot.CorpseActionKey = Scope.Metadata.LastCorpseActionKey;
     Snapshot.CorpseActionFileName = Scope.Metadata.LastCorpseActionFileName;
@@ -35700,6 +36206,7 @@ void ARedFactionBrowserCharacter::RefreshUnrealRagdollPresentation(
         GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal &&
         bMultiplayerCorpsePresentation &&
         !bRetainedCorpseRetiring &&
+        !bMissionInactive &&
         !bDeathPresentationHidden;
     if (bShouldUseRagdoll)
     {
@@ -35756,83 +36263,63 @@ bool ARedFactionBrowserCharacter::ActivateUnrealRagdoll()
     {
         UpdateCharacterAnimation(0.0f, true);
     }
-    if (CurrentBoneTransforms.Num() != BoneCount)
+    if (CurrentBoneTransforms.Num() != BoneCount || BindBoneTransforms.Num() != BoneCount)
     {
         return false;
     }
+    const FTransform MeshWorldTransform = CharacterVisualMeshComponent->GetComponentTransform();
+    const double SecondsSinceDeath = ResolveRespawnPresentationServerTimeSeconds(this) -
+        MultiplayerCorpsePresentationSnapshot.ServerDeathTimeSeconds;
+    // Coming back from the Original look must not throw an old body again.
+    const bool bJustDied = SecondsSinceDeath < 1.0;
+    if (const ARedFactionBrowserCharacter* Source = DeathRagdollSourceActor.Get();
+        bJustDied && Source && Source != this && Source->CharacterVisualMeshComponent &&
+        Source->LoadedVisualMeshAsset.IsValid() && Source->CurrentBoneTransforms.Num() == BoneCount &&
+        Source->LoadedVisualMeshAsset->Bones[0].Name == LoadedVisualMeshAsset->Bones[0].Name &&
+        // A character that was never drawn still stands with its arms out.
+        !Source->CurrentBoneTransforms.Last().Equals(Source->BindBoneTransforms.Last(), 0.1))
+    {
+        // Fall from the pose the character was last seen in.
+        const FTransform SourceToCorpse = Source->CharacterVisualMeshComponent->GetComponentTransform()
+            .GetRelativeTransform(MeshWorldTransform);
+        for (int32 BoneIndex = 0; BoneIndex < BoneCount; ++BoneIndex)
+        {
+            CurrentBoneTransforms[BoneIndex] = Source->CurrentBoneTransforms[BoneIndex] * SourceToCorpse;
+        }
+    }
 
-    TArray<float> BoneInfluenceWeights;
-    BoneInfluenceWeights.Init(0.0f, BoneCount);
+    TArray<TArray<FVector>> VerticesByBone;
+    VerticesByBone.SetNum(BoneCount);
     for (const FRedFactionMeshSection& Section : VisualMeshSections)
     {
-        if (!Section.bSkinned)
+        for (int32 VertexIndex = 0; Section.bSkinned && VertexIndex < Section.Positions.Num(); ++VertexIndex)
         {
-            continue;
-        }
-        for (int32 VertexIndex = 0;
-             VertexIndex < Section.Positions.Num();
-             ++VertexIndex)
-        {
+            int32 StrongestBone = INDEX_NONE;
+            double StrongestWeight = 0.0;
             for (int32 InfluenceIndex = 0; InfluenceIndex < 4; ++InfluenceIndex)
             {
                 int32 BoneIndex = INDEX_NONE;
                 double InfluenceWeight = 0.0;
-                if (ResolveSectionInfluence(
-                        Section,
-                        VertexIndex,
-                        InfluenceIndex,
-                        BoneIndex,
-                        InfluenceWeight) &&
-                    BoneInfluenceWeights.IsValidIndex(BoneIndex))
+                if (ResolveSectionInfluence(Section, VertexIndex, InfluenceIndex, BoneIndex, InfluenceWeight) &&
+                    InfluenceWeight > StrongestWeight && VerticesByBone.IsValidIndex(BoneIndex))
                 {
-                    BoneInfluenceWeights[BoneIndex] +=
-                        static_cast<float>(InfluenceWeight);
+                    StrongestBone = BoneIndex;
+                    StrongestWeight = InfluenceWeight;
                 }
+            }
+            if (StrongestBone != INDEX_NONE)
+            {
+                VerticesByBone[StrongestBone].Add(ResolveSectionRepresentativePosition(Section, VertexIndex));
             }
         }
     }
-
-    UnrealRagdollDriverBoneIndices = SelectUnrealRagdollDriverBones(
-        LoadedVisualMeshAsset->Bones,
-        BoneInfluenceWeights,
-        LoadedVisualMeshAsset->RootBoneIndex);
-    if (UnrealRagdollDriverBoneIndices.IsEmpty())
+    const TSharedPtr<FRedFactionRagdollRig> Rig = MakeShared<FRedFactionRagdollRig>();
+    if (!FRedFactionRagdollRig::Build(LoadedVisualMeshAsset->Bones, BindBoneTransforms, VerticesByBone,
+            LoadedVisualMeshAsset->RootBoneIndex, *Rig))
     {
         return false;
     }
 
-    TMap<int32, int32> BodyIndexByBone;
-    for (int32 BodyIndex = 0;
-         BodyIndex < UnrealRagdollDriverBoneIndices.Num();
-         ++BodyIndex)
-    {
-        BodyIndexByBone.Add(
-            UnrealRagdollDriverBoneIndices[BodyIndex],
-            BodyIndex);
-    }
-
-    auto ResolveNearestDriverAncestor =
-        [this, &BodyIndexByBone](const int32 BoneIndex) -> int32
-    {
-        int32 CandidateBoneIndex = BoneIndex;
-        TSet<int32> VisitedBones;
-        while (LoadedVisualMeshAsset->Bones.IsValidIndex(CandidateBoneIndex) &&
-               !VisitedBones.Contains(CandidateBoneIndex))
-        {
-            VisitedBones.Add(CandidateBoneIndex);
-            if (const int32* BodyIndex = BodyIndexByBone.Find(CandidateBoneIndex))
-            {
-                return *BodyIndex;
-            }
-            CandidateBoneIndex =
-                LoadedVisualMeshAsset->Bones[CandidateBoneIndex].ParentIndex;
-        }
-        return 0;
-    };
-
-    TArray<FTransform> InitialBodyModelTransforms;
-    InitialBodyModelTransforms.SetNum(UnrealRagdollDriverBoneIndices.Num());
-    UnrealRagdollBodies.Reserve(UnrealRagdollDriverBoneIndices.Num());
     if (UCapsuleComponent* CharacterCapsule = GetCapsuleComponent())
     {
         // Only the articulated bodies collide in Unreal corpse mode. Reusing
@@ -35841,238 +36328,208 @@ bool ARedFactionBrowserCharacter::ActivateUnrealRagdoll()
         CharacterCapsule->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     }
     SetCharacterCollisionEnabled(true);
-    for (int32 BodyIndex = 0;
-         BodyIndex < UnrealRagdollDriverBoneIndices.Num();
-         ++BodyIndex)
+
+    UPhysicalMaterial* Flesh = NewObject<UPhysicalMaterial>(this, NAME_None, RF_Transient);
+    Flesh->Friction = 0.9f;
+    Flesh->Restitution = 0.0f;
+    UnrealRagdollRig = Rig;
+    TArray<FTransform> BodyModelTransforms;
+    for (const FRedFactionRagdollBody& Part : Rig->Bodies)
     {
-        const int32 BoneIndex = UnrealRagdollDriverBoneIndices[BodyIndex];
-        if (!CurrentBoneTransforms.IsValidIndex(BoneIndex))
-        {
-            DeactivateUnrealRagdoll(false);
-            return false;
-        }
-
-        int32 ParentBodyIndex = INDEX_NONE;
-        int32 ParentBoneIndex = LoadedVisualMeshAsset->Bones[BoneIndex].ParentIndex;
-        TSet<int32> VisitedParents;
-        while (LoadedVisualMeshAsset->Bones.IsValidIndex(ParentBoneIndex) &&
-               !VisitedParents.Contains(ParentBoneIndex))
-        {
-            VisitedParents.Add(ParentBoneIndex);
-            if (const int32* ResolvedParentBodyIndex =
-                    BodyIndexByBone.Find(ParentBoneIndex))
-            {
-                ParentBodyIndex = *ResolvedParentBodyIndex;
-                break;
-            }
-            ParentBoneIndex =
-                LoadedVisualMeshAsset->Bones[ParentBoneIndex].ParentIndex;
-        }
-
-        const FVector BoneModelLocation =
-            CurrentBoneTransforms[BoneIndex].GetLocation();
-        FVector SegmentStart = BoneModelLocation;
-        if (UnrealRagdollDriverBoneIndices.IsValidIndex(ParentBodyIndex))
-        {
-            const int32 ResolvedParentBoneIndex =
-                UnrealRagdollDriverBoneIndices[ParentBodyIndex];
-            if (CurrentBoneTransforms.IsValidIndex(ResolvedParentBoneIndex))
-            {
-                SegmentStart =
-                    CurrentBoneTransforms[ResolvedParentBoneIndex].GetLocation();
-            }
-        }
-
-        const FVector Segment = BoneModelLocation - SegmentStart;
-        const float SegmentLength = static_cast<float>(Segment.Size());
-        const float CapsuleRadius = FMath::Clamp(
-            SegmentLength > KINDA_SMALL_NUMBER
-                ? SegmentLength * 0.22f
-                : 12.0f,
-            6.0f,
-            18.0f);
-        const float CapsuleHalfHeight = FMath::Max(
-            SegmentLength * 0.5f,
-            CapsuleRadius);
-        const FVector BodyModelLocation = SegmentLength > KINDA_SMALL_NUMBER
-            ? (SegmentStart + BoneModelLocation) * 0.5f
-            : BoneModelLocation;
-        const FQuat BodyModelRotation = SegmentLength > KINDA_SMALL_NUMBER
-            ? FQuat::FindBetweenNormals(
-                FVector::UpVector,
-                Segment / SegmentLength)
-            : CurrentBoneTransforms[BoneIndex].GetRotation();
-        const FTransform BodyModelTransform(
-            BodyModelRotation,
-            BodyModelLocation);
-        InitialBodyModelTransforms[BodyIndex] = BodyModelTransform;
-
+        BodyModelTransforms.Add(Part.Capsule * CurrentBoneTransforms[Part.BoneIndex]);
         UCapsuleComponent* Body = NewObject<UCapsuleComponent>(this);
-        if (!Body)
-        {
-            DeactivateUnrealRagdoll(false);
-            return false;
-        }
         AddInstanceComponent(Body);
         Body->SetMobility(EComponentMobility::Movable);
-        Body->SetCapsuleSize(CapsuleRadius, CapsuleHalfHeight, false);
+        Body->SetCapsuleSize(Part.Radius, Part.HalfHeight, false);
         Body->SetCollisionObjectType(ECC_PhysicsBody);
         Body->SetCollisionResponseToAllChannels(ECR_Ignore);
         Body->SetCollisionResponseToChannel(ECC_WorldStatic, ECR_Block);
         Body->SetCollisionResponseToChannel(ECC_WorldDynamic, ECR_Block);
+        // Limbs rest on the torso, and bodies on each other.
+        Body->SetCollisionResponseToChannel(ECC_PhysicsBody, ECR_Block);
         Body->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
         Body->SetGenerateOverlapEvents(false);
         Body->SetCanEverAffectNavigation(false);
         Body->SetHiddenInGame(true);
-        Body->SetLinearDamping(0.35f);
+        Body->SetLinearDamping(0.1f);
         Body->SetAngularDamping(1.5f);
         Body->SetEnableGravity(true);
+        Body->BodyInstance.bUseCCD = true;
+        // Arms that start inside the chest are eased out, not shot out.
+        Body->BodyInstance.SetOverrideMaxDepenetrationVelocity(true);
+        Body->BodyInstance.SetMaxDepenetrationVelocity(120.0f);
+        Body->BodyInstance.SetOverrideIterationCounts(true);
+        Body->BodyInstance.SetPositionSolverIterationCount(12);
+        Body->BodyInstance.SetVelocitySolverIterationCount(2);
+        Body->BodyInstance.SetProjectionSolverIterationCount(1);
+        Body->SetWorldTransform(BodyModelTransforms.Last() * MeshWorldTransform);
         Body->RegisterComponent();
-        Body->SetWorldTransform(
-            BodyModelTransform *
-                CharacterVisualMeshComponent->GetComponentTransform(),
-            false,
-            nullptr,
-            ETeleportType::TeleportPhysics);
-        Body->SetMassOverrideInKg(
-            NAME_None,
-            ResolveUnrealRagdollBodyMassKg(
-                LoadedVisualMeshAsset->Bones[BoneIndex].Name,
-                BoneIndex == LoadedVisualMeshAsset->RootBoneIndex,
-                CapsuleRadius),
-            true);
-        if (FBodyInstance* BodyInstance = Body->GetBodyInstance())
-        {
-            BodyInstance->bUseCCD = true;
-        }
+        Body->SetPhysMaterialOverride(Flesh);
+        Body->SetMassOverrideInKg(NAME_None, Part.MassKg, true);
+        Body->SetPhysicsMaxAngularVelocityInDegrees(1200.0f);
         UnrealRagdollBodies.Add(Body);
     }
 
-    UnrealRagdollBoneToBodyIndices.SetNum(BoneCount);
+    UnrealRagdollBoneToBodyIndices = Rig->BodyOfBone;
     UnrealRagdollBoneRelativeToBodyTransforms.SetNum(BoneCount);
     for (int32 BoneIndex = 0; BoneIndex < BoneCount; ++BoneIndex)
     {
-        const int32 DriverBodyIndex = ResolveNearestDriverAncestor(BoneIndex);
-        UnrealRagdollBoneToBodyIndices[BoneIndex] = DriverBodyIndex;
-        UnrealRagdollBoneRelativeToBodyTransforms[BoneIndex] =
-            CurrentBoneTransforms[BoneIndex].GetRelativeTransform(
-                InitialBodyModelTransforms[DriverBodyIndex]);
+        UnrealRagdollBoneRelativeToBodyTransforms[BoneIndex] = CurrentBoneTransforms[BoneIndex]
+            .GetRelativeTransform(BodyModelTransforms[UnrealRagdollBoneToBodyIndices[BoneIndex]]);
     }
 
-    for (int32 BodyIndex = 0;
-         BodyIndex < UnrealRagdollBodies.Num();
-         ++BodyIndex)
+    const auto AddConstraint = [this](const int32 Child, const int32 Parent)
     {
-        const int32 BoneIndex = UnrealRagdollDriverBoneIndices[BodyIndex];
-        int32 ParentBodyIndex = INDEX_NONE;
-        int32 ParentBoneIndex = LoadedVisualMeshAsset->Bones[BoneIndex].ParentIndex;
-        TSet<int32> VisitedParents;
-        while (LoadedVisualMeshAsset->Bones.IsValidIndex(ParentBoneIndex) &&
-               !VisitedParents.Contains(ParentBoneIndex))
-        {
-            VisitedParents.Add(ParentBoneIndex);
-            if (const int32* ResolvedParentBodyIndex =
-                    BodyIndexByBone.Find(ParentBoneIndex))
-            {
-                ParentBodyIndex = *ResolvedParentBodyIndex;
-                break;
-            }
-            ParentBoneIndex =
-                LoadedVisualMeshAsset->Bones[ParentBoneIndex].ParentIndex;
-        }
-        if (!UnrealRagdollBodies.IsValidIndex(ParentBodyIndex))
-        {
-            continue;
-        }
-
-        UPhysicsConstraintComponent* Constraint =
-            NewObject<UPhysicsConstraintComponent>(this);
-        if (!Constraint)
-        {
-            continue;
-        }
+        UPhysicsConstraintComponent* Constraint = NewObject<UPhysicsConstraintComponent>(this);
         AddInstanceComponent(Constraint);
         Constraint->SetMobility(EComponentMobility::Movable);
-        Constraint->RegisterComponent();
-        const FVector JointModelLocation =
-            CurrentBoneTransforms[
-                UnrealRagdollDriverBoneIndices[ParentBodyIndex]]
-                .GetLocation();
-        FVector JointAxisModel =
-            CurrentBoneTransforms[BoneIndex].GetLocation() -
-            JointModelLocation;
-        if (!JointAxisModel.Normalize())
-        {
-            JointAxisModel = FVector::ForwardVector;
-        }
-        const FQuat JointModelRotation = FQuat::FindBetweenNormals(
-            FVector::ForwardVector,
-            JointAxisModel);
-        Constraint->SetWorldTransform(
-            FTransform(JointModelRotation, JointModelLocation) *
-            CharacterVisualMeshComponent->GetComponentTransform());
         Constraint->SetDisableCollision(true);
+        Constraint->SetWorldTransform(UnrealRagdollBodies[Child]->GetComponentTransform());
+        UnrealRagdollConstraints.Add(Constraint);
+        return Constraint;
+    };
+    for (int32 BodyIndex = 0; BodyIndex < Rig->Bodies.Num(); ++BodyIndex)
+    {
+        const FRedFactionRagdollBody& Part = Rig->Bodies[BodyIndex];
+        if (Part.ParentBody == INDEX_NONE) continue;
+        const FRedFactionRagdollBody& Parent = Rig->Bodies[Part.ParentBody];
+        const FTransform& Bone = CurrentBoneTransforms[Part.BoneIndex];
+        const FTransform& ParentBone = CurrentBoneTransforms[Parent.BoneIndex];
+        FTransform InParentBone = Part.JointInParentBone;
+        // Animations may shift a bone; the joint stays where it is now.
+        InParentBone.SetLocation(ParentBone.InverseTransformPositionNoScale(Bone.GetLocation()));
+
+        // A pose beyond the anatomical range tightens after the fall starts.
+        FQuat Swing, Twist;
+        const FQuat Bent = ((InParentBone.GetRotation().Inverse() * ParentBone.GetRotation().Inverse()) *
+            (Bone.GetRotation() * Part.JointInBone.GetRotation())).GetNormalized();
+        Bent.ToSwingTwist(FVector::ForwardVector, Swing, Twist);
+        const auto Degrees = [](const FQuat& Turn, const double Component)
+        {
+            return FMath::Abs(FMath::UnwindDegrees(FMath::RadiansToDegrees(2.0 * FMath::Atan2(Component, Turn.W))));
+        };
+        FVector& Slack = UnrealRagdollJointSlack.Emplace_GetRef(
+            FMath::Clamp(Degrees(Swing, Swing.Z) - Part.Swing1Degrees + 2.0, 0.0, 170.0 - Part.Swing1Degrees),
+            FMath::Clamp(Degrees(Swing, Swing.Y) - Part.Swing2Degrees + 2.0, 0.0, 170.0 - Part.Swing2Degrees),
+            FMath::Clamp(Degrees(Twist, Twist.X) - Part.TwistDegrees + 2.0, 0.0, 170.0 - Part.TwistDegrees));
+
+        UPhysicsConstraintComponent* Constraint = AddConstraint(BodyIndex, Part.ParentBody);
         Constraint->SetLinearXLimit(LCM_Locked, 0.0f);
         Constraint->SetLinearYLimit(LCM_Locked, 0.0f);
         Constraint->SetLinearZLimit(LCM_Locked, 0.0f);
-        const FUnrealRagdollJointProfile JointProfile =
-            ResolveUnrealRagdollJointProfile(
-                LoadedVisualMeshAsset->Bones[BoneIndex].Name);
-        Constraint->SetAngularSwing1Limit(
-            ACM_Limited,
-            JointProfile.Swing1Degrees);
-        Constraint->SetAngularSwing2Limit(
-            ACM_Limited,
-            JointProfile.Swing2Degrees);
-        Constraint->SetAngularTwistLimit(
-            ACM_Limited,
-            JointProfile.TwistDegrees);
-        Constraint->SetAngularDriveMode(EAngularDriveMode::SLERP);
-        Constraint->SetAngularVelocityDriveSLERP(true);
-        Constraint->SetAngularVelocityTarget(FVector::ZeroVector);
-        Constraint->SetAngularDriveParams(
-            0.0f,
-            JointProfile.VelocityDamping,
-            0.0f);
+        Constraint->SetAngularSwing1Limit(ACM_Limited, Part.Swing1Degrees + static_cast<float>(Slack.X));
+        Constraint->SetAngularSwing2Limit(ACM_Limited, Part.Swing2Degrees + static_cast<float>(Slack.Y));
+        Constraint->SetAngularTwistLimit(ACM_Limited, Part.TwistDegrees + static_cast<float>(Slack.Z));
+        Constraint->RegisterComponent();
         Constraint->SetConstrainedComponents(
-            UnrealRagdollBodies[ParentBodyIndex],
-            NAME_None,
-            UnrealRagdollBodies[BodyIndex],
-            NAME_None);
-        UnrealRagdollConstraints.Add(Constraint);
+            UnrealRagdollBodies[BodyIndex], NAME_None, UnrealRagdollBodies[Part.ParentBody], NAME_None);
+        Constraint->SetConstraintReferenceFrame(EConstraintFrame::Frame1,
+            Part.JointInBone.GetRelativeTransform(Part.Capsule));
+        Constraint->SetConstraintReferenceFrame(EConstraintFrame::Frame2,
+            InParentBone.GetRelativeTransform(Parent.Capsule));
+    }
+    for (const FIntPoint& Pair : Rig->IgnoredPairs)
+    {
+        // Moves freely; it only keeps the two parts from colliding.
+        UPhysicsConstraintComponent* Constraint = AddConstraint(Pair.X, Pair.Y);
+        Constraint->SetLinearXLimit(LCM_Free, 0.0f);
+        Constraint->SetLinearYLimit(LCM_Free, 0.0f);
+        Constraint->SetLinearZLimit(LCM_Free, 0.0f);
+        Constraint->SetAngularSwing1Limit(ACM_Free, 0.0f);
+        Constraint->SetAngularSwing2Limit(ACM_Free, 0.0f);
+        Constraint->SetAngularTwistLimit(ACM_Free, 0.0f);
+        Constraint->RegisterComponent();
+        Constraint->SetConstrainedComponents(
+            UnrealRagdollBodies[Pair.X], NAME_None, UnrealRagdollBodies[Pair.Y], NAME_None);
     }
 
-    const FVector InitialLinearVelocity =
-        MultiplayerCorpsePresentationSnapshot.RagdollInitialLinearVelocity
-            .GetClampedToMaxSize(1200.0f);
-    for (int32 BodyIndex = 0;
-         BodyIndex < UnrealRagdollBodies.Num();
-         ++BodyIndex)
+    const FVector InitialLinearVelocity = bJustDied
+        ? MultiplayerCorpsePresentationSnapshot.RagdollInitialLinearVelocity.GetClampedToMaxSize(1200.0f)
+        : FVector::ZeroVector;
+    for (UCapsuleComponent* Body : UnrealRagdollBodies)
     {
-        UCapsuleComponent* Body = UnrealRagdollBodies[BodyIndex];
-        if (!Body)
-        {
-            continue;
-        }
         Body->SetSimulatePhysics(true);
         Body->SetPhysicsLinearVelocity(InitialLinearVelocity);
-        const float AlternatingSign = (BodyIndex & 1) == 0 ? 1.0f : -1.0f;
-        Body->SetPhysicsAngularVelocityInDegrees(
-            FVector(
-                8.0f * AlternatingSign,
-                12.0f,
-                6.0f * AlternatingSign));
         Body->WakeAllRigidBodies();
     }
 
     bUnrealRagdollActive = true;
     bUnrealRagdollPoseDirty = true;
     bUnrealRagdollWasAwake = true;
+    UnrealRagdollAwakeSeconds = 0.0f;
+    UnrealRagdollRestSeconds = 0.0f;
     UnrealRagdollPoseRevision = 0;
     CharacterVisualMeshComponent->SetCastShadow(true);
     CharacterVisualMeshComponent->SetCastHiddenShadow(false);
     ApplyUnrealRagdollPoseToVisualMesh();
+    // A body that was loaded anew loses the same parts again.
+    const TArray<int32> Severed = MoveTemp(UnrealRagdollSeveredBodies);
+    UnrealRagdollSeveredBodies.Reset();
+    UnrealRagdollCaps.Reset();
+    TArray<FUnrealSeveredLimb> Limbs;
+    for (const int32 Body : Severed) Limbs.Add({Body, FVector::ZeroVector, 0.0f});
+    SeverUnrealRagdollBodies(Limbs);
     return true;
+}
+
+bool ARedFactionBrowserCharacter::ReadSkinInfluences(const FRedFactionMeshSection& Section, const int32 VertexIndex,
+    FVector& OutPosition, FVector& OutNormal, TArray<TPair<int32, double>, TInlineAllocator<4>>& OutInfluences)
+{
+    OutInfluences.Reset();
+    if (!Section.Positions.IsValidIndex(VertexIndex)) return false;
+    OutPosition = ResolveSectionRepresentativePosition(Section, VertexIndex);
+    OutNormal = ResolveSectionRepresentativeNormal(Section, VertexIndex);
+    for (int32 Index = 0; Index < 4; ++Index)
+    {
+        int32 Bone = INDEX_NONE;
+        double Weight = 0.0;
+        if (ResolveSectionInfluence(Section, VertexIndex, Index, Bone, Weight)) OutInfluences.Emplace(Bone, Weight);
+    }
+    return !OutInfluences.IsEmpty();
+}
+
+void ARedFactionBrowserCharacter::SettleUnrealRagdoll(const float DeltaSeconds)
+{
+    for (int32 Joint = 0, Body = 0; UnrealRagdollRig.IsValid() && Body < UnrealRagdollRig->Bodies.Num(); ++Body)
+    {
+        const FRedFactionRagdollBody& Part = UnrealRagdollRig->Bodies[Body];
+        if (Part.ParentBody == INDEX_NONE) continue;
+        const int32 Index = Joint++;
+        if (!UnrealRagdollJointSlack.IsValidIndex(Index) || UnrealRagdollJointSlack[Index].IsNearlyZero() ||
+            !UnrealRagdollConstraints.IsValidIndex(Index) || !UnrealRagdollConstraints[Index]) continue;
+        FVector& Slack = UnrealRagdollJointSlack[Index];
+        Slack = (Slack - FVector(120.0 * DeltaSeconds)).ComponentMax(FVector::ZeroVector);
+        UPhysicsConstraintComponent* Constraint = UnrealRagdollConstraints[Index];
+        Constraint->SetAngularSwing1Limit(ACM_Limited, Part.Swing1Degrees + static_cast<float>(Slack.X));
+        Constraint->SetAngularSwing2Limit(ACM_Limited, Part.Swing2Degrees + static_cast<float>(Slack.Y));
+        Constraint->SetAngularTwistLimit(ACM_Limited, Part.TwistDegrees + static_cast<float>(Slack.Z));
+    }
+
+    // Bodies that only tremble, and bodies that fell out of the level, rest.
+    double Fastest = 0.0;
+    for (UCapsuleComponent* Body : UnrealRagdollBodies)
+    {
+        if (!Body) continue;
+        Fastest = FMath::Max3(Fastest, Body->GetPhysicsLinearVelocity().Size(),
+            Body->GetPhysicsAngularVelocityInRadians().Size() * Body->GetScaledCapsuleHalfHeight());
+    }
+    UnrealRagdollAwakeSeconds += DeltaSeconds;
+    // Blood gathers as soon as the trunk lies, while a limb may still move.
+    if (UnrealRagdollAwakeSeconds > 1.2f && !UnrealRagdollBodies.IsEmpty() && UnrealRagdollBodies[0] &&
+        UnrealRagdollBodies[0]->GetPhysicsLinearVelocity().Size() < 25.0) PresentUnrealBodyPools();
+    UnrealRagdollRestSeconds = Fastest < (UnrealRagdollAwakeSeconds > 6.0f ? 20.0 : 6.0)
+        ? UnrealRagdollRestSeconds + DeltaSeconds : 0.0f;
+    const bool bLost = !UnrealRagdollBodies.IsEmpty() && UnrealRagdollBodies[0] &&
+        UnrealRagdollBodies[0]->GetComponentLocation().Z < GetActorLocation().Z - 20000.0;
+    if (UnrealRagdollRestSeconds > 0.4f || bLost)
+    {
+        if (!bLost) PresentUnrealBodyPools();
+        for (UCapsuleComponent* Body : UnrealRagdollBodies)
+        {
+            if (Body) Body->PutAllRigidBodiesToSleep();
+        }
+        UnrealRagdollAwakeSeconds = UnrealRagdollRestSeconds = 0.0f;
+    }
 }
 
 void ARedFactionBrowserCharacter::DeactivateUnrealRagdoll(const bool bRestoreOriginalAnimation)
@@ -36087,7 +36544,7 @@ void ARedFactionBrowserCharacter::DeactivateUnrealRagdoll(const bool bRestoreOri
     //Detach the old cohort before destruction broadcasts. A callback may
     //allocate a new ragdoll; those components never enter this cleanup slice.
     UnrealRagdollConstraints.Reset(); UnrealRagdollBodies.Reset();
-    UnrealRagdollDriverBoneIndices.Reset(); UnrealRagdollBoneToBodyIndices.Reset();
+    UnrealRagdollRig.Reset(); UnrealRagdollJointSlack.Reset(); UnrealRagdollBoneToBodyIndices.Reset();
     UnrealRagdollBoneRelativeToBodyTransforms.Reset();
     bUnrealRagdollActive = false; bUnrealRagdollPoseDirty = false; bUnrealRagdollWasAwake = false;
     UnrealRagdollPoseRevision = 0;
@@ -36118,6 +36575,8 @@ void ARedFactionBrowserCharacter::DeactivateUnrealRagdoll(const bool bRestoreOri
         if (!Self.IsValid() || IsActorBeingDestroyed() || NativeSelectedWeaponLifeSerial != Life ||
             CharacterVisualLoadSerial != Visual || bUnrealRagdollActive) return;
     }
+    // A body that fades away keeps its cuts; the Original look has none.
+    ClearUnrealRagdollCuts(bRestoreOriginalAnimation);
     if (bRestoreOriginalAnimation && bCharacterVisualLoaded && CharacterVisualMeshComponent) UpdateCharacterAnimation(0.0f, true);
 }
 
@@ -36167,6 +36626,7 @@ void ARedFactionBrowserCharacter::UpdateUnrealRagdollVisual()
     ApplyUnrealRagdollPoseToVisualMesh();
     bUnrealRagdollPoseDirty = false;
     bUnrealRagdollWasAwake = bAnyBodyAwake;
+    if (bAnyBodyAwake && GetWorld()) SettleUnrealRagdoll(GetWorld()->GetDeltaSeconds());
 }
 
 void ARedFactionBrowserCharacter::ApplyUnrealRagdollPoseToVisualMesh()
@@ -36256,20 +36716,20 @@ void ARedFactionBrowserCharacter::ApplyUnrealRagdollPoseToVisualMesh()
             CharacterVisualMeshComponent->GetProcMeshSection(SectionIndex), GraphicsPipeline,
             CharacterOriginalShadingBases[SectionIndex], UpdatedNormals,
             CharacterSkinningScratch.UpdatedTangents);
-        CharacterVisualMeshComponent->UpdateMeshSection_LinearColor(
+        URedFactionPoseUploadSubsystem::Present(
+            *CharacterVisualMeshComponent,
             SectionIndex,
             UpdatedPositions,
             UpdatedNormals,
             SourceSection.UV0,
             SourceSection.UV1,
-            EmptyUVs,
-            EmptyUVs,
             SourceSection.VertexColors,
             CharacterSkinningScratch.UpdatedTangents);
         bUpdatedAnySection = true;
     }
     if (bUpdatedAnySection)
     {
+        UpdateUnrealRagdollCaps();
         ++UnrealRagdollPoseRevision;
     }
 }
@@ -36371,6 +36831,10 @@ void ARedFactionBrowserCharacter::ApplyReplicatedUnrealRagdollImpulse()
     }
 
     LastAppliedUnrealRagdollImpulseSequence = ImpulseSequence;
+    SeverUnrealRagdoll(MultiplayerCorpsePresentationSnapshot.RagdollImpulseWorldPoint,
+        MultiplayerCorpsePresentationSnapshot.RagdollImpulseWorldDirection,
+        MultiplayerCorpsePresentationSnapshot.RagdollImpulseStrength,
+        MultiplayerCorpsePresentationSnapshot.RagdollImpulseSeverCount, ImpulseSequence);
     ApplyUnrealRagdollImpulse(
         MultiplayerCorpsePresentationSnapshot.RagdollImpulseWorldPoint,
         MultiplayerCorpsePresentationSnapshot.RagdollImpulseWorldDirection,
@@ -36451,7 +36915,7 @@ void ARedFactionBrowserCharacter::EnforceDecodedCorpseLimit()
         auto* Corpse = *It;
         if (IsValid(Corpse) && !Corpse->IsActorBeingDestroyed() && !Corpse->bRuntimeMemoryReleased &&
             Corpse->bMultiplayerCorpsePresentation && !Corpse->bRetainedCorpseRetiring &&
-            !Corpse->MultiplayerCorpsePresentationSnapshot.bLogicalRemovalCommitted)
+            !Corpse->bPlacedByLevel && !Corpse->MultiplayerCorpsePresentationSnapshot.bLogicalRemovalCommitted)
         {
             FEntry Entry;
             Entry.Body = Corpse; Entry.Created = Corpse->RetainedCorpseCreationTimeSeconds;
@@ -36492,7 +36956,7 @@ void ARedFactionBrowserCharacter::EnforceDecodedCorpseLimit()
         return true;
     };
     if (!CohortCurrent()) return;
-    const int32 Excess = ResolveExcessCorpseCount(Corpses.Num(), Pipeline);
+    const int32 Excess = ResolveExcessCorpseCount(Corpses.Num(), Pipeline, ResolveMultiplayerBotCount(Scope.World.Get()));
     Corpses.Sort([](const FEntry& L, const FEntry& R)
     {
         //Native oldest selection compares stored creation time directly.
@@ -36809,6 +37273,85 @@ bool ARedFactionBrowserCharacter::UpdateDecodedCorpseRetirement()
     return true;
 }
 
+void ARedFactionBrowserCharacter::ShoveUnrealCorpse(
+    const float Damage,
+    const FString& DamageTypeName,
+    AActor* DamageSource,
+    const FRedFactionDecodedDamageContext& DamageContext)
+{
+    if (!HasAuthority() || !bMultiplayerCorpsePresentation || !FMath::IsFinite(Damage) || Damage <= 0.0f)
+    {
+        return;
+    }
+    FVector ImpulseWorldPoint = GetActorLocation();
+    FVector ImpulseWorldDirection = FVector::ZeroVector;
+    const bool bRadialImpulse =
+        DamageContext.Delivery ==
+        ERedFactionDecodedDamageDelivery::RadialExplosion;
+    if (DamageContext.Delivery != ERedFactionDecodedDamageDelivery::Generic)
+    {
+        ImpulseWorldPoint = DamageContext.WorldPoint;
+        ImpulseWorldDirection = DamageContext.WorldDirection;
+    }
+    else if (IsValid(DamageSource))
+    {
+        ImpulseWorldPoint = DamageSource->GetActorLocation();
+        ImpulseWorldDirection =
+            (GetActorLocation() - ImpulseWorldPoint).GetSafeNormal();
+    }
+    const float ImpulseStrength = FMath::Clamp(
+        Damage * 55.0f,
+        250.0f,
+        7000.0f);
+
+    FRedFactionCorpsePresentationSnapshot& Snapshot =
+        MultiplayerCorpsePresentationSnapshot;
+    const FRedFactionCorpsePresentationSnapshot Before = Snapshot;
+    Snapshot.Sequence = NextRespawnPresentationSequence(Snapshot.Sequence);
+    Snapshot.RagdollImpulseSequence = NextRespawnPresentationSequence(
+        Snapshot.RagdollImpulseSequence);
+    Snapshot.RagdollImpulseWorldPoint = ImpulseWorldPoint;
+    Snapshot.RagdollImpulseWorldDirection = ImpulseWorldDirection;
+    Snapshot.RagdollImpulseStrength = ImpulseStrength;
+    Snapshot.bRagdollImpulseRadial = bRadialImpulse;
+    const bool bLocalCorpseHit = DamageContext.Delivery != ERedFactionDecodedDamageDelivery::Generic;
+    Snapshot.RagdollImpulseSeverCount = ResolveUnrealSeverCount(
+        DamageTypeName, Damage, DamageSource, DamageContext, true);
+    LastAppliedUnrealRagdollImpulseSequence =
+        Snapshot.RagdollImpulseSequence;
+    if (bLocalCorpseHit && CharacterMetadata.bFleshEntityClass &&
+        NormalizeVerifiedDamageTypeName(DamageTypeName) != TEXT("fire"))
+    {
+        MulticastUnrealBloodHit(ImpulseWorldPoint, ImpulseWorldDirection.GetSafeNormal(), Damage, bRadialImpulse);
+    }
+    SeverUnrealRagdoll(ImpulseWorldPoint, ImpulseWorldDirection, ImpulseStrength,
+        Snapshot.RagdollImpulseSeverCount, Snapshot.RagdollImpulseSequence);
+    ApplyUnrealRagdollImpulse(
+        ImpulseWorldPoint,
+        ImpulseWorldDirection,
+        ImpulseStrength,
+        bRadialImpulse);
+    // Other peers only see the latest state. The pellet that cut must not be
+    // hidden by the harmless ones right behind it.
+    const double Now = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0;
+    if (Snapshot.RagdollImpulseSeverCount != 0)
+    {
+        LastUnrealSeverSeconds = Now;
+    }
+    else if (Before.RagdollImpulseSeverCount != 0 &&
+        Now - FMath::Max(LastUnrealSeverSeconds, Before.ServerDeathTimeSeconds) < 0.25)
+    {
+        Snapshot.RagdollImpulseWorldPoint = Before.RagdollImpulseWorldPoint;
+        Snapshot.RagdollImpulseWorldDirection = Before.RagdollImpulseWorldDirection;
+        Snapshot.RagdollImpulseStrength = Before.RagdollImpulseStrength;
+        Snapshot.bRagdollImpulseRadial = Before.bRagdollImpulseRadial;
+        Snapshot.RagdollImpulseSeverCount = Before.RagdollImpulseSeverCount;
+        // This body has not been cut yet either while it is still being set up.
+        if (!bUnrealRagdollActive) LastAppliedUnrealRagdollImpulseSequence = Before.RagdollImpulseSequence;
+    }
+    ForceNetUpdate();
+}
+
 bool ARedFactionBrowserCharacter::ApplyDecodedCorpseDamage(
     const float Damage,
     const FString& DamageTypeName,
@@ -36853,44 +37396,7 @@ bool ARedFactionBrowserCharacter::ApplyDecodedCorpseDamage(
         DamageTypeName);
     RetainedCorpseLife = DamageResult.RemainingLife;
 
-    FVector ImpulseWorldPoint = GetActorLocation();
-    FVector ImpulseWorldDirection = FVector::ZeroVector;
-    const bool bRadialImpulse =
-        DamageContext.Delivery ==
-        ERedFactionDecodedDamageDelivery::RadialExplosion;
-    if (DamageContext.Delivery != ERedFactionDecodedDamageDelivery::Generic)
-    {
-        ImpulseWorldPoint = DamageContext.WorldPoint;
-        ImpulseWorldDirection = DamageContext.WorldDirection;
-    }
-    else if (IsValid(DamageSource))
-    {
-        ImpulseWorldPoint = DamageSource->GetActorLocation();
-        ImpulseWorldDirection =
-            (GetActorLocation() - ImpulseWorldPoint).GetSafeNormal();
-    }
-    const float ImpulseStrength = FMath::Clamp(
-        Damage * 55.0f,
-        250.0f,
-        7000.0f);
-
-    FRedFactionCorpsePresentationSnapshot& Snapshot =
-        MultiplayerCorpsePresentationSnapshot;
-    Snapshot.Sequence = NextRespawnPresentationSequence(Snapshot.Sequence);
-    Snapshot.RagdollImpulseSequence = NextRespawnPresentationSequence(
-        Snapshot.RagdollImpulseSequence);
-    Snapshot.RagdollImpulseWorldPoint = ImpulseWorldPoint;
-    Snapshot.RagdollImpulseWorldDirection = ImpulseWorldDirection;
-    Snapshot.RagdollImpulseStrength = ImpulseStrength;
-    Snapshot.bRagdollImpulseRadial = bRadialImpulse;
-    LastAppliedUnrealRagdollImpulseSequence =
-        Snapshot.RagdollImpulseSequence;
-    ApplyUnrealRagdollImpulse(
-        ImpulseWorldPoint,
-        ImpulseWorldDirection,
-        ImpulseStrength,
-        bRadialImpulse);
-    ForceNetUpdate();
+    ShoveUnrealCorpse(Damage, DamageTypeName, DamageSource, DamageContext);
 
     UE_LOG(
         LogRedFactionBrowserCharacter,
@@ -37118,7 +37624,6 @@ bool ARedFactionBrowserCharacter::ApplyWeaponLoadout(
     FString AggregatedErrors;
     bool bFoundExactWeaponDefinition = false;
     bool bGrantedAnyWeapon = false;
-    bool bPrimaryPresenceUnavailable = false;
     const auto AddLoadoutError = [&AggregatedErrors](const FString& Error)
     {
         if (!AggregatedErrors.IsEmpty()) AggregatedErrors += TEXT(" | ");
@@ -37161,13 +37666,8 @@ bool ARedFactionBrowserCharacter::ApplyWeaponLoadout(
                         if (WeaponNativeIndex == SerializedEntityOrdinal) Weapon.bInventoryOwned = false;
                     }
                 }
-                else if (NativePrimaryCount > 0)
-                {
-                    // Higher ordinals address native fire/other state, whose
-                    // owners are not represented by the host inventory.
-                    bPrimaryPresenceUnavailable = true;
-                    AddLoadoutError(FString::Printf(TEXT("Primary-none selected clear committed; native source ordinal %d presence write is unavailable."), SerializedEntityOrdinal));
-                }
+                // Higher ordinals write past the weapon list in the original, into
+                // state that has no part here. The character itself is unharmed.
             }
             AdvanceDecodedNativeInventoryRevision();
             if (!CommitDecodedOriginalAISelectedWeapon(RequestedWeapon.SelectedSlot == 1, INDEX_NONE, FString(), NativeSource))
@@ -37261,7 +37761,7 @@ bool ARedFactionBrowserCharacter::ApplyWeaponLoadout(
         return false;
     }
     CommitAuthoritativeCombatSnapshot();
-    if (bPrimaryPresenceUnavailable || (bFoundExactWeaponDefinition && !bGrantedAnyWeapon))
+    if (bFoundExactWeaponDefinition && !bGrantedAnyWeapon)
     {
         OutError = AggregatedErrors.IsEmpty() ? TEXT("Native loadout ownership provider is unavailable.") : AggregatedErrors;
         return false; // Retain known native selected-prefix mutations.
@@ -37378,14 +37878,14 @@ int32 ARedFactionBrowserCharacter::FindPreferredUsableOwnedWeaponIndex() const
 
         FRedFactionWeaponAutoSelectionCandidate& Candidate = Candidates.AddDefaulted_GetRef();
         Candidate.OwnedWeaponIndex = WeaponIndex;
-        Candidate.PreferencePosition = Definition->PreferencePosition;
+        Candidate.PreferencePosition = ChosenPreference(*this, Definition->WeaponName, Definition->PreferencePosition);
         Candidate.bUsable = IsOwnedWeaponUsableForAutoSelection(WeaponIndex);
         Candidate.bDamageSelf = Definition->bDamageSelf;
     }
 
     return ResolveRetailPreferredUsableWeapon(
         Candidates,
-        bRetailAutoswitchExplosives);
+        ChosenSwitch(*this, ERedFactionSetting::AutoswitchExplosives, bRetailAutoswitchExplosives));
 }
 
 void ARedFactionBrowserCharacter::UpdateEquippedWeaponAutoSelection()
@@ -37394,13 +37894,14 @@ void ARedFactionBrowserCharacter::UpdateEquippedWeaponAutoSelection()
         IsCombatDead() ||
         !HasAuthority() ||
         ReloadWeaponIndex != INDEX_NONE ||
+        !PendingSwitchWeaponName.IsEmpty() ||
         !IsOwnedWeaponInventoryIndex(EquippedWeaponIndex))
     {
         return;
     }
 
     if (!ShouldRetailRecoverExhaustedWeapon(
-            bRetailAutoswitchWeapons,
+            ChosenSwitch(*this, ERedFactionSetting::AutoswitchWeapons, bRetailAutoswitchWeapons),
             OwnedWeapons[EquippedWeaponIndex].WeaponName))
     {
         return;
@@ -37426,7 +37927,7 @@ void ARedFactionBrowserCharacter::UpdateEquippedWeaponAutoSelection()
     }
 
     FString SwitchError;
-    if (!EquipOwnedWeaponByIndex(PreferredWeaponIndex, true, SwitchError))
+    if (!BeginWeaponSwitch(PreferredWeaponIndex, SwitchError))
     {
         UE_LOG(
             LogRedFactionBrowserCharacter,
@@ -37482,7 +37983,7 @@ bool ARedFactionBrowserCharacter::CycleEquippedWeapon(const int32 Direction, FSt
     const int32 CandidateIndex = ResolveRetailCycledWeapon(Candidates, CurrentIndex, Direction);
     if (IsOwnedWeaponInventoryIndex(CandidateIndex))
     {
-        return EquipOwnedWeaponByIndex(CandidateIndex, true, OutError);
+        return BeginWeaponSwitch(CandidateIndex, OutError);
     }
 
     OutError = TEXT("No other usable Red Faction weapon is available in the retail selector ring.");
@@ -37681,6 +38182,9 @@ bool ARedFactionBrowserCharacter::NavigateWeaponSelectorCategory(
     }
     else if (!bCycleWithinCategory)
     {
+        // RF 0x4DDC96 answers an empty category with the refusal beep.
+        FString SoundError;
+        FRedFactionGlobalSoundRuntime::Play2DEvent(this, 2, SoundError);
         OutError = TEXT("No owned Red Faction weapon is registered in that selector category.");
         return false;
     }
@@ -37717,7 +38221,11 @@ bool ARedFactionBrowserCharacter::ConfirmWeaponSelector(
     const int32 ConfirmedWeaponIndex = WeaponSelectorOwnedWeaponIndex;
     OutWeaponName = OwnedWeapons[ConfirmedWeaponIndex].WeaponName;
     ResetWeaponSelectorState();
-    if (!EquipOwnedWeaponByIndex(ConfirmedWeaponIndex, true, OutError))
+    // RF 0x4DF485: the weapon already in hand stays there, without a second draw.
+    const bool bAlreadyHeld = IsOwnedWeaponInventoryIndex(EquippedWeaponIndex) &&
+        NormalizeVisibleWeaponSelectorIndex(EquippedWeaponIndex) == ConfirmedWeaponIndex &&
+        !OwnedWeapons[EquippedWeaponIndex].WeaponName.Equals(TEXT("Remote Charge Detonator"), ESearchCase::IgnoreCase);
+    if (!bAlreadyHeld && !BeginWeaponSwitch(ConfirmedWeaponIndex, OutError))
     {
         OutWeaponName.Reset();
         return false;
@@ -38511,6 +39019,12 @@ void ARedFactionBrowserCharacter::GetEquippedWeaponRuntimeProfile(
             // this is the Machine Pistol custom switch debounce.
             OutProfile.AltCooldownSeconds = AuthoredDefinition->PrimaryFireWaitSeconds;
         }
+        if (bPreviewEnemy)
+        {
+            // 0x51037B: everyone but the player waits longer on easier levels.
+            OutProfile.PrimaryCooldownSeconds = URedFactionCampaignSubsystem::ScaleEnemyFireWait(this, OutProfile.PrimaryCooldownSeconds);
+            OutProfile.AltCooldownSeconds = URedFactionCampaignSubsystem::ScaleEnemyFireWait(this, OutProfile.AltCooldownSeconds);
+        }
         if (AuthoredDefinition->bHasPrimaryDamage)
         {
             if (bAltFire && AuthoredDefinition->bHasAltDamage)
@@ -38913,6 +39427,7 @@ bool ARedFactionBrowserCharacter::ConsumeEquippedWeaponFireCost(
             ReloadWeaponIndex != INDEX_NONE,
             IsCombatDead());
     FireAdmissionContext.bEntityHolstered = bPlayerWeaponHolstered;
+    FireAdmissionContext.bPendingWeaponSelection = !PendingSwitchWeaponName.IsEmpty();
     if (!ShouldAdmitRetailPlayerFireRequest(FireAdmissionContext))
     {
         OutError = FString::Printf(
@@ -39599,6 +40114,7 @@ bool ARedFactionBrowserCharacter::EquipOwnedWeaponByIndex(const int32 WeaponInde
     }
 
     ResetWeaponSelectorState();
+    ClearPendingWeaponSwitch();
 
     const int32 PreviousEquippedWeaponIndex = EquippedWeaponIndex;
     const FString PreviousEquippedWeaponName = EquippedWeaponName;
@@ -39727,7 +40243,10 @@ bool ARedFactionBrowserCharacter::EquipOwnedWeaponByIndex(const int32 WeaponInde
     }
     else if (bPlayUnholster)
     {
-        TryPlayActionAnimation(TEXT("unholster"));
+        // RF asks for the body's draw sound, an Ultor guard's voice, in one place
+        // only: 0x40B9E9, when its AI first draws on somebody. A swap is silent
+        // here; the weapon's own draw is heard from the first-person action.
+        TryPlayActionAnimation(TEXT("unholster"), 1.0f, false, false);
     }
 
     UE_LOG(
@@ -39976,6 +40495,9 @@ void ARedFactionBrowserCharacter::ReleaseRuntimeMemory()
         RedFactionAIController->ClearUnrealCoverMove();
         RedFactionAIController->ClearUnrealWeaponScavenging();
         RedFactionAIController->ClearUnrealInvestigation();
+        RedFactionAIController->ClearUnrealSearch();
+        RedFactionAIController->ClearUnrealEvasion();
+        RedFactionAIController->ClearUnrealFlank();
     }
     bPendingWorldReentryGraphicsRefresh = false;
     if (UWorld* World = GetWorld())
@@ -40059,6 +40581,10 @@ void ARedFactionBrowserCharacter::ReleaseRuntimeMemory()
     ActiveSilencedWeaponKeys.Empty();
     WeaponAmmoPoolsByKey.Empty();
     FootstepSoundSetNames.Empty();
+    LandSoundSetNames.Empty();
+    CrawlFootstepSoundSetName.Empty();
+    JumpSoundSetName.Empty();
+    ClearPendingWeaponSwitch();
 
     LoadedCharacterName.Empty();
     LoadedCharacterMeshFileName.Empty();
@@ -40192,6 +40718,7 @@ bool ARedFactionBrowserCharacter::TryRestoreImportedEntityMissionBindingAfterWor
 
 void ARedFactionBrowserCharacter::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+    StopLiquidLoops();
     ++CorpsePresentationOperationSerial; bCorpsePresentationOperationInProgress = false;
     bCorpseSnapshotApplyInProgress = false;
     bCorpseActionPresentationPending = false; bCorpseActionPresentationInProgress = false;
@@ -40286,7 +40813,16 @@ void ARedFactionBrowserCharacter::CalcCamera(
     Super::CalcCamera(DeltaTime, OutResult);
 #if PLATFORM_MAC
     if (bRestoreHmdLock) CameraComponent->bLockToHmd = true;
+    const bool bShakeAllowed = !UnrealRedDK2::IsStereoActive();
+#else
+    constexpr bool bShakeAllowed = true;
 #endif
+    PlaceVehicleView(OutResult);
+    if (MissionCameraShakeAmplitude > 0.0f && bShakeAllowed && GetWorld())
+    {
+        OutResult.Rotation = (OutResult.Rotation.Quaternion() *
+            SampleMissionCameraShake(GetWorld()->GetTimeSeconds())).Rotator();
+    }
 
     if (OutResult.ProjectionMode == ECameraProjectionMode::Perspective &&
         IsLocallyControlled() &&
@@ -40309,6 +40845,9 @@ void ARedFactionBrowserCharacter::CalcCamera(
 void ARedFactionBrowserCharacter::Tick(const float DeltaSeconds)
 {
     Super::Tick(DeltaSeconds);
+    DecodeAnimationAhead(this);
+    TickVehicle(DeltaSeconds);
+    if (!IsValid(this)) return;
     if (IsCombatDead())
     {
         WeaponShellEjectTimeSeconds = -1.0;
@@ -40400,20 +40939,24 @@ void ARedFactionBrowserCharacter::Tick(const float DeltaSeconds)
     {
         // Preview-enemy movement also owns target selection and weapon damage.
         // Running it on simulated proxies creates a second, divergent combat world.
-        UpdatePreviewEnemyMovement(DeltaSeconds);
+        if (!SeatVehicle.IsValid()) UpdatePreviewEnemyMovement(DeltaSeconds);
     }
     TickDecodedEntitySpeech(DeltaSeconds);
     UpdateCharacterAnimation(DeltaSeconds);
+    RefreshHandItems();
     UpdateOriginalProjectedShadow();
     UpdateDecodedDeathFinalization();
     UpdateEquippedWeaponClipDrain();
     UpdateEquippedWeaponReload();
     UpdateEquippedWeaponAutoSelection();
     UpdateEquippedWeaponAnimation(DeltaSeconds);
+    UpdatePendingWeaponSwitch();
     UpdateFirstPersonWeaponSway(DeltaSeconds);
     UpdateEquippedWeaponZoom(DeltaSeconds);
     UpdateEquippedWeaponScanner();
     RefreshEquippedWeaponAttachment();
+    UpdateEquippedWeaponMonitor();
+    UpdateEquippedWeaponAmmoDigits();
     RefreshOriginalNonWorldVertexLighting();
     CommitAuthoritativeCombatSnapshot();
     UpdateEquippedWeaponShellEjection();
@@ -40424,13 +40967,26 @@ void ARedFactionBrowserCharacter::Landed(const FHitResult& Hit)
     const float InwardContactSpeedRf = ResolveRetailInwardContactSpeedRf(
         GetVelocity(),
         Hit.ImpactNormal);
+    // RF 0x420D00: only a contact that ends real movement is heard.
+    const bool bAudibleLanding = GetVelocity().SizeSquared() > FMath::Square(50.0f);
     Super::Landed(Hit);
 
     TryPlayActionAnimation(TEXT("land"));
+    if (bAudibleLanding)
+        PlayRetailBodySound(ResolveRetailMaterialSoundSet(LandSoundSetNames, ResolveRetailGroundMaterialName()));
 
     if (!HasAuthority() || IsCombatDead() || bDeveloperNoClipEnabled)
     {
         return;
+    }
+
+    // RF 0x4D4CAE: landing inside a jump pad never hurts.
+    for (TActorIterator<ARedFactionImportedLevelActor> It(GetWorld()); It; ++It)
+    {
+        if (It->IsInsideJumpPad(GetActorLocation()))
+        {
+            return;
+        }
     }
 
     // Host movement adapter only: native 4D4BF0's physical contact, packet 49
@@ -40516,6 +41072,12 @@ void ARedFactionBrowserCharacter::SetupPlayerInputComponent(UInputComponent* Pla
         TEXT("RetailKeyboardLook"),
         this,
         &ARedFactionBrowserCharacter::SampleRetailKeyboardLook);
+
+    PlayerInputComponent->BindAxis(TEXT("PadMoveForward"), this, &ARedFactionBrowserCharacter::PadMoveForward);
+    PlayerInputComponent->BindAxis(TEXT("PadMoveRight"), this, &ARedFactionBrowserCharacter::PadMoveRight);
+    PlayerInputComponent->BindAxis(TEXT("PadTurn"), this, &ARedFactionBrowserCharacter::PadTurn);
+    PlayerInputComponent->BindAxis(TEXT("PadLookUp"), this, &ARedFactionBrowserCharacter::PadLookUp);
+    PlayerInputComponent->BindAction(TEXT("PadCrouch"), IE_Pressed, this, &ARedFactionBrowserCharacter::TogglePadCrouch);
 
     PlayerInputComponent->BindAction(TEXT("Jump"), IE_Pressed, this, &ARedFactionBrowserCharacter::StartJumpInput);
     PlayerInputComponent->BindAction(TEXT("Jump"), IE_Released, this, &ARedFactionBrowserCharacter::StopJumpInput);
@@ -42198,6 +42760,9 @@ void ARedFactionBrowserCharacter::ResetPreviewEnemyAIForPipelineChange()
     if (ARedFactionAIController* RedFactionAIController = Cast<ARedFactionAIController>(Controller))
     {
         RedFactionAIController->ClearUnrealWeaponScavenging();
+        RedFactionAIController->ClearUnrealSearch();
+        RedFactionAIController->ClearUnrealEvasion();
+        RedFactionAIController->ClearUnrealFlank();
     }
     ClearPreviewEnemyWeaponBurst();
     bPreviewEnemyHasMoveTarget = false;
@@ -42375,39 +42940,13 @@ bool ARedFactionBrowserCharacter::PrepareAuthoredEntity(
         return false;
     }
 
-    // These source fields require dedicated spawn/animation/attachment owners.
-    // Admit ordinary live bodies without silently substituting a corpse, skin,
-    // held prop, or scripted pose. Empty and retail 'none' mean no override.
-    const auto HasOverride = [](const FString& Value)
-    {
-        return !Value.IsEmpty() && !Value.Equals(TEXT("none"), ESearchCase::IgnoreCase);
-    };
-    // RF 0x4811C0 / 0x487150 resolve the actual list, without a "none"
-    // sentinel. A missing list stays -1 and can use the native startup
-    // fallback; an existing list still requires its own route owner.
-    const ARedFactionImportedLevelActor* AuthoredLevel =
-        Cast<ARedFactionImportedLevelActor>(GetOwner());
-    if (!SourceEntity.WaypointListName.IsEmpty() &&
-        (!AuthoredLevel ||
-         FRedFactionOriginalAIAuthoredMode::FindAuthoredWaypointList(
-             SourceEntity.WaypointListName, AuthoredLevel->ImportedLevel.WaypointLists) != INDEX_NONE))
-    {
-        OutError = TEXT("Authored waypoint lists require their own path owner; generic preview roaming cannot substitute for the specified path.");
-        return false;
-    }
-    if (HasOverride(SourceEntity.CorpsePose) ||
-        HasOverride(SourceEntity.SkinName) ||
-        HasOverride(SourceEntity.DeathAnimation) ||
-        HasOverride(SourceEntity.LeftHandHolding) ||
-        HasOverride(SourceEntity.RightHandHolding) ||
-        (HasOverride(SourceEntity.StateAnimation) &&
-         !SourceEntity.StateAnimation.Equals(TEXT("idle"), ESearchCase::IgnoreCase)))
-    {
-        OutError = TEXT("Authored corpse, skin, held-prop, or scripted-animation override needs an unsupported runtime owner.");
-        return false;
-    }
-
     RequestedAuthoredEntityClass = Definition->Name;
+    RequestedAuthoredSkin = SourceEntity.SkinName;
+    // The names of animation files that some rows carry mean nothing here.
+    AuthoredStateKey = SourceEntity.StateAnimation.EndsWith(TEXT(".mvf"), ESearchCase::IgnoreCase) ||
+        SourceEntity.StateAnimation.Equals(TEXT("idle"), ESearchCase::IgnoreCase) ||
+        SourceEntity.StateAnimation.Equals(TEXT("none"), ESearchCase::IgnoreCase)
+        ? FString() : SourceEntity.StateAnimation;
     RequestedCharacterIndex = INDEX_NONE;
     bUseRandomMultiplayerCharacter = false;
     SetMultiplayerRules(false);
@@ -42451,11 +42990,50 @@ bool ARedFactionBrowserCharacter::ApplyAuthoredEntityInitialVitals(
     return true;
 }
 
+void ARedFactionBrowserCharacter::ConfigureFreePlayBot()
+{
+    bFreePlayBot = true;
+    PreviewEnemyDesiredMoveSpeed = 600.0f;
+}
+
+int32 ARedFactionBrowserCharacter::PickUnusedMultiplayerCharacter(const UWorld* World, const APlayerState* Ignore)
+{
+    FString Error;
+    const int32 Count = EnsureCharacterDefinitionCache(const_cast<UWorld*>(World), Error)
+        ? GRedFactionCharacterDefinitionCache.MultiplayerCharacters.Num() : 0;
+    if (Count <= 0) return 0;
+    TArray<int32> Uses;
+    Uses.Init(0, Count);
+    const auto Use = [&](const int32 Character) { ++Uses[ResolveRetailMultiplayerCharacterSelection(Character, Count)]; };
+    if (const AGameStateBase* State = World ? World->GetGameState() : nullptr)
+    {
+        for (const APlayerState* Player : State->PlayerArray)
+        {
+            const auto* RedFactionPlayer = Cast<ARedFactionMultiplayerPlayerState>(Player);
+            if (RedFactionPlayer && RedFactionPlayer != Ignore) Use(RedFactionPlayer->GetSelectedMultiplayerCharacter());
+        }
+    }
+    if (World)
+    {
+        for (TActorIterator<ARedFactionBrowserCharacter> It(World); It; ++It)
+        {
+            const bool bMatchPlayer = It->GetPlayerState<ARedFactionMultiplayerPlayerState>() != nullptr;
+            if (!bMatchPlayer && !It->bMultiplayerCorpsePresentation && It->bCharacterVisualLoaded &&
+                It->RequestedAuthoredEntityClass.IsEmpty()) Use(It->RequestedCharacterIndex);
+        }
+    }
+    const int32 Fewest = FMath::Min(Uses);
+    TArray<int32> Free;
+    for (int32 Index = 0; Index < Count; ++Index) if (Uses[Index] == Fewest) Free.Add(Index);
+    return Free[FMath::RandHelper(Free.Num())];
+}
+
 void ARedFactionBrowserCharacter::ConfigureLocalMultiplayerBotSkill(
     const ERedFactionMultiplayerBotSkill Skill)
 {
     bLocalMultiplayerBot = true;
     LocalMultiplayerBotSkill = Skill;
+    PreviewEnemyDesiredMoveSpeed = 600.0f;
     SetAIPipeline(AIPipeline);
     PreviewEnemyCombatFireThinkSeconds = 0.0f;
     PreviewEnemyCombatTargetThinkSeconds = 0.0f;
@@ -42992,6 +43570,7 @@ void ARedFactionBrowserCharacter::ConfigureAsPreviewEnemy(
     bPreviewEnemyAltAITakingCover = false;
     bPreviewEnemyAltAIHasTacticalDestination = false;
     PreviewEnemyAltAITacticalDestination = FVector::ZeroVector;
+    OriginalDamageFlinchAction.Reset();
     DamageFlinchActionLockSeconds = 0.0f;
     ClearPreviewEnemyWeaponBurst();
     PreviewEnemyCombatStrafeSeconds = FMath::FRandRange(
@@ -43153,7 +43732,13 @@ void ARedFactionBrowserCharacter::ConfigureOriginalAIFromSourceEntity(
             bHasSavedWaypointList);
     PreviewEnemyOriginalNumericAIMode = bSavedStateValid ? 0 : INDEX_NONE;
     PreviewEnemyOriginalSecondaryNumericState = bSavedStateValid ? 0 : INDEX_NONE;
-    if (!bSavedStateValid || !PreviewEnemyOriginalSavedAIState.RestoreWithoutRoute(
+    if (bSavedStateValid && bHasSavedWaypointList && !PreviewEnemyOriginalSavedAIState.RestoreWithoutRoute(
+            bMultiplayerOrSplitScreen, PreviewEnemyOriginalNumericAIMode, PreviewEnemyOriginalSecondaryNumericState))
+    {
+        // The route itself is a mission order that the level gives (StartAuthoredRoute).
+        PreviewEnemyOriginalNumericAIMode = FRedFactionOriginalAIAuthoredMode::ResolveModeWriterValue(2, bMultiplayerOrSplitScreen);
+    }
+    else if (!bSavedStateValid || !PreviewEnemyOriginalSavedAIState.RestoreWithoutRoute(
             bMultiplayerOrSplitScreen,
             PreviewEnemyOriginalNumericAIMode,
             PreviewEnemyOriginalSecondaryNumericState))
@@ -44070,20 +44655,6 @@ bool ARedFactionBrowserCharacter::TrySelectAltAICombatWeapon(
                 RfUnitsToUnrealCentimeters
             : 0.0f;
         const bool bExplosiveWeapon = DamageRadius > KINDA_SMALL_NUMBER;
-        const float Damage = Definition->bHasPrimaryDamage
-            ? (bUseMultiplayerWeaponRules
-                ? Definition->PrimaryDamageMultiplayer
-                : Definition->PrimaryDamageSinglePlayer)
-            : 0.0f;
-        const float AIDamageScale = Definition->bHasAIDamageScale
-            ? (bUseMultiplayerWeaponRules
-                ? Definition->AIDamageScaleMultiplayer
-                : Definition->AIDamageScaleSinglePlayer)
-            : 1.0f;
-        const float FireWaitSeconds = Definition->bHasPrimaryFireWait
-            ? FMath::Max(Definition->PrimaryFireWaitSeconds, 0.12f)
-            : 0.35f;
-
         FRedFactionAltAIWeaponCandidate& Candidate =
             Candidates.AddDefaulted_GetRef();
         Candidate.StableIdentifier = WeaponIndex;
@@ -44091,11 +44662,7 @@ bool ARedFactionBrowserCharacter::TrySelectAltAICombatWeapon(
         Candidate.MinimumSafeRangeCentimeters = bExplosiveWeapon
             ? FMath::Max(DamageRadius * 1.35f, 650.0f)
             : 0.0f;
-        Candidate.ExpectedDamagePerSecond = FMath::Max(
-            Damage * AIDamageScale *
-                static_cast<float>(FMath::Max(Definition->ProjectileCount, 1)) /
-                FireWaitSeconds,
-            0.0f);
+        Candidate.ExpectedDamagePerSecond = EstimateAltAIWeaponDamagePerSecond(*Definition, bUseMultiplayerWeaponRules);
         Candidate.AmmoFraction = MaximumAmmo > 0
             ? FMath::Clamp(
                 static_cast<float>(AvailableAmmo) /
@@ -44114,6 +44681,10 @@ bool ARedFactionBrowserCharacter::TrySelectAltAICombatWeapon(
         Candidate.bCurrentWeapon = WeaponIndex == EquippedWeaponIndex;
         Candidate.bMeleeWeapon = Definition->bMelee;
         Candidate.bExplosiveWeapon = bExplosiveWeapon;
+        // Everybody starts with the handgun. Whoever went to get something
+        // better also uses it, wherever it reaches.
+        Candidate.Preference = PlaysLikeMatchBot() && !Definition->bMelee &&
+            !OwnedWeapon.WeaponName.Contains(TEXT("12mm handgun")) ? 0.25f : 0.0f;
     }
 
     const FRedFactionAltAIWeaponSelection Selection =
@@ -44337,6 +44908,7 @@ void ARedFactionBrowserCharacter::ConfigurePreviewEnemyExploration(
     bPreviewEnemyAltAITakingCover = false;
     bPreviewEnemyAltAIHasTacticalDestination = false;
     PreviewEnemyAltAITacticalDestination = FVector::ZeroVector;
+    OriginalDamageFlinchAction.Reset();
     DamageFlinchActionLockSeconds = 0.0f;
     ClearPreviewEnemyWeaponBurst();
     PreviewEnemyCombatStrafeSeconds = FMath::FRandRange(
@@ -44512,6 +45084,8 @@ void ARedFactionBrowserCharacter::ConfigurePreviewEnemyExploration(
             PreviewEnemyDesiredMoveSpeed = 300.0f;
             break;
     }
+    // Match characters run at 6 m/s (entity.tbl), as fast as the player.
+    if (PlaysLikeMatchBot()) PreviewEnemyDesiredMoveSpeed = 600.0f;
 
     if (UCharacterMovementComponent* CharacterMovement = GetCharacterMovement())
     {
@@ -44676,6 +45250,14 @@ bool ARedFactionBrowserCharacter::TryChooseUnrealAIMoveTarget(
     if (!NavigationSystem)
     {
         return false;
+    }
+
+    // Guards stay around their post; bots cover the whole level.
+    if (ARedFactionAIController* AltController = Cast<ARedFactionAIController>(Controller);
+        AltController && AltController->ChooseUnrealPatrolPoint(PreviewEnemyHomeLocation,
+            PlaysLikeMatchBot() ? 0.0f : PreviewEnemyHomeWanderRadius * 1.35f, OutTargetLocation))
+    {
+        return true;
     }
 
     if (PreviewEnemyLevelBounds.IsValid &&
@@ -45553,9 +46135,19 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
     }
 
     if (ARedFactionAIController* AltController = Cast<ARedFactionAIController>(Controller);
-        AltController && !IsEligibleForAltAIWeaponRecovery())
+        AltController && !IsEligibleForAltAIItemCollection())
     {
         AltController->ClearUnrealWeaponScavenging();
+    }
+    if (bPreviewEnemyOriginalGotoActive)
+    {
+        // Scripted movement takes over from a search.
+        if (ARedFactionAIController* AltController = Cast<ARedFactionAIController>(Controller))
+        {
+            AltController->ClearUnrealSearch();
+            AltController->ClearUnrealEvasion();
+            AltController->ClearUnrealFlank();
+        }
     }
 
     // Deferred authored BeginPlay precedes level publication. The world body
@@ -45569,6 +46161,7 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
     if (TickDecodedOriginalAIGoto(DeltaSeconds).bHandled) return;
 
     if (TickDecodedOriginalAIAlarm(DeltaSeconds)) return;
+    if (TickDecodedOriginalAIEvasion()) return;
 
     if (TickOriginalAIPanic(DeltaSeconds))
     {
@@ -45582,6 +46175,9 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
         if (ARedFactionAIController* AltController = Cast<ARedFactionAIController>(Controller))
         {
             AltController->ClearUnrealWeaponScavenging();
+            AltController->ClearUnrealSearch();
+            AltController->ClearUnrealEvasion();
+            AltController->ClearUnrealFlank();
         }
         if (UCharacterMovementComponent* CharacterMovement = GetCharacterMovement())
         {
@@ -45626,8 +46222,18 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
         }
     };
 
+    // The walking map is not exact in height, and some pads are thin.
+    const auto IsRoutePointOnJumpPad = [this](const ARedFactionImportedLevelActor& RouteLevel, const FVector& Point)
+    {
+        const double Height = GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
+        for (const double Error : {0.0, -30.0, -60.0, 30.0})
+            if (RouteLevel.IsInsideJumpPad(Point + FVector(0, 0, Height + Error))) return true;
+        return false;
+    };
+    // The orders of a match bot lead over drops and jump pads, which it follows itself.
+    bool bFollowsLinkedRoute = false;
     auto BuildPathToTarget =
-        [this, &CurrentLocation, &PipelineProfile](
+        [this, &CurrentLocation, &PipelineProfile, &bFollowsLinkedRoute, &IsRoutePointOnJumpPad](
             const FVector& TargetLocation,
             const bool bRequireOriginalRouteAdmission = false) -> bool
     {
@@ -45637,7 +46243,12 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
         PreviewEnemyPathPoints.Reset();
         PreviewEnemyPathPointIndex = INDEX_NONE;
 
-        if (PipelineProfile.bUseUnrealPathFollowing)
+        AAIController* RouteController = Cast<AAIController>(Controller);
+        if (bFollowsLinkedRoute && RouteController && RouteController->GetMoveStatus() != EPathFollowingStatus::Idle)
+        {
+            RouteController->StopMovement();
+        }
+        if (PipelineProfile.bUseUnrealPathFollowing && !bFollowsLinkedRoute)
         {
             if (AAIController* PreviewAIController = Cast<AAIController>(Controller))
             {
@@ -45663,9 +46274,13 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
 
                 if (!NavigationPath->IsPartial() || bAcceptPartialPath)
                 {
-                    for (const FVector& PathPoint : NavigationPath->PathPoints)
+                    TArray<FVector> RoutePoints = NavigationPath->PathPoints;
+                    const ARedFactionImportedLevelActor* RouteLevel = bFollowsLinkedRoute ? GetAltAIWeaponRecoveryLevel() : nullptr;
+                    if (const auto* Match = RouteLevel ? ARedFactionCaptureTheFlagMatch::Find(GetWorld()) : nullptr) Match->RefineRoute(RoutePoints);
+                    for (const FVector& PathPoint : RoutePoints)
                     {
-                        if (FVector::DistSquared2D(PathPoint, CurrentLocation) <= FMath::Square(PreviewEnemyWaypointAcceptanceRadius))
+                        if (FVector::DistSquared2D(PathPoint, CurrentLocation) <= FMath::Square(PreviewEnemyWaypointAcceptanceRadius) &&
+                            !(RouteLevel && IsRoutePointOnJumpPad(*RouteLevel, PathPoint)))
                         {
                             continue;
                         }
@@ -45678,6 +46293,13 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
 
         if (PreviewEnemyPathPoints.Num() == 0)
         {
+            if (bFollowsLinkedRoute)
+            {
+                // Off the walking map, as on a beam: a few steps somewhere lead back to it.
+                PreviewEnemyPathPoints.Add(CurrentLocation + FRotator(0, FMath::FRandRange(0.0, 360.0), 0).Vector() * 500.0);
+                PreviewEnemyPathPointIndex = 0;
+                return true;
+            }
             if (bRequireOriginalRouteAdmission)
             {
                 return false;
@@ -45793,6 +46415,17 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
 
         if (!CanRequestPreviewEnemyHostSteering()) return;
         SetActorRotation(FMath::RInterpTo(GetActorRotation(), DesiredRotation, DeltaSeconds, 5.0f));
+    };
+
+    auto FaceUnrealSearch = [this, CharacterMovement, &FacePreviewEnemyInterest](
+        const ARedFactionAIController& SearchController)
+    {
+        FVector LookPoint;
+        if (!SearchController.GetUnrealSearchLookPoint(LookPoint)) { return; }
+        CharacterMovement->MaxWalkSpeed = PreviewEnemyDesiredMoveSpeed * 0.8f;
+        CharacterMovement->bOrientRotationToMovement = false;
+        PreviewEnemyInterestLocation = LookPoint;
+        FacePreviewEnemyInterest();
     };
 
     auto TickPreviewEnemyActing =
@@ -46060,9 +46693,9 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
     };
 
     auto MoveAlongPreviewEnemyPath =
-        [this, &CurrentLocation, &ClearPreviewEnemyTarget, &PipelineProfile]() -> bool
+        [this, &CurrentLocation, &ClearPreviewEnemyTarget, &PipelineProfile, &bFollowsLinkedRoute, &IsRoutePointOnJumpPad]() -> bool
     {
-        if (PipelineProfile.bUseUnrealPathFollowing)
+        if (PipelineProfile.bUseUnrealPathFollowing && !bFollowsLinkedRoute)
         {
             AAIController* PreviewAIController = Cast<AAIController>(Controller);
             if (!PreviewAIController)
@@ -46091,10 +46724,29 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
             return true;
         }
 
-        while (PreviewEnemyPathPoints.IsValidIndex(PreviewEnemyPathPointIndex) &&
-               FVector::DistSquared2D(CurrentLocation, PreviewEnemyPathPoints[PreviewEnemyPathPointIndex]) <= FMath::Square(PreviewEnemyWaypointAcceptanceRadius))
+        const ARedFactionImportedLevelActor* RouteLevel = bFollowsLinkedRoute ? GetAltAIWeaponRecoveryLevel() : nullptr;
+        const bool bInAir = bFollowsLinkedRoute && GetCharacterMovement()->IsFalling();
+        while (PreviewEnemyPathPoints.IsValidIndex(PreviewEnemyPathPointIndex))
         {
+            const FVector& RoutePoint = PreviewEnemyPathPoints[PreviewEnemyPathPointIndex];
+            if (RouteLevel && IsRoutePointOnJumpPad(*RouteLevel, RoutePoint))
+            {
+                // Step onto the pad; the flight then leads to the next point.
+                // Only a pad is this fast, a jump onto it is not.
+                if (!bInAir || GetVelocity().SizeSquared() < FMath::Square(780.0)) break;
+            }
+            else if (FVector::DistSquared2D(CurrentLocation, RoutePoint) > FMath::Square(PreviewEnemyWaypointAcceptanceRadius) ||
+                (bInAir && FMath::Abs(CurrentLocation.Z - RoutePoint.Z) > 200.0))
+            {
+                break;
+            }
             ++PreviewEnemyPathPointIndex;
+        }
+        if (bInAir && PreviewEnemyPathPoints.IsValidIndex(PreviewEnemyPathPointIndex))
+        {
+            AddMovementInput(ARedFactionCaptureTheFlagMatch::GetAirSteering(
+                PreviewEnemyPathPoints[PreviewEnemyPathPointIndex] - CurrentLocation, GetVelocity(), GetCharacterMovement()->MaxWalkSpeed));
+            return true;
         }
 
         const FVector MoveTarget =
@@ -46125,6 +46777,19 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
     };
 
     bool bRetainedUnrealTargetRetirementDecision = false;
+    bool bEvadingBlast = false;
+    bool bCollectingItem = false;
+    bool bFlanking = false;
+    auto FaceUnrealOwnedRoute = [this, &FacePreviewEnemyInterest, &bEvadingBlast, &bFlanking]()
+    {
+        const auto* RouteController = Cast<ARedFactionAIController>(Controller);
+        FVector LookPoint;
+        if (!RouteController || !(bEvadingBlast ? RouteController->GetUnrealEvasionLookPoint(LookPoint)
+                : bFlanking ? RouteController->GetUnrealFlankLookPoint(LookPoint)
+                : RouteController->GetUnrealScavengingLookPoint(LookPoint))) { return; }
+        PreviewEnemyInterestLocation = LookPoint;
+        FacePreviewEnemyInterest();
+    };
     auto TickPreviewEnemyCombat = [&]() -> bool
     {
         APawn* TargetPawn = nullptr;
@@ -46203,9 +46868,11 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
             ? bHasAltSight : HasPreviewEnemyLineOfSightToPawn(TargetPawn, SeenTargetLocation));
         FVector RememberedTargetLocation = PreviewEnemyCombatTargetLocation;
         float RememberedTargetAgeSeconds = TNumericLimits<float>::Max();
+        // A match bot gives an enemy up that it neither sees nor can reach.
+        const bool bGaveUpUnseenTarget = GetWorld()->GetTimeSeconds() < IgnoreUnseenTargetsUntil;
         const bool bHasAltTargetMemory =
             PipelineProfile.bUseAdvancedCombatIntelligence &&
-            RedFactionAIController &&
+            RedFactionAIController && !bGaveUpUnseenTarget &&
             RedFactionAIController->GetUnrealLastKnownTargetLocation(
                 TargetPawn,
                 RememberedTargetLocation,
@@ -46231,7 +46898,7 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
                     ResolvePreviewEnemyTargetRetentionSeconds() - ObservedTargetAgeSeconds, 0.0f);
             }
         }
-        else if ((bWasTrackingTarget &&
+        else if ((bWasTrackingTarget && !bGaveUpUnseenTarget &&
                   IsPreviewEnemyTargetRetentionWindowOpen(
                       bMultiplayerOrSplitScreen)) ||
                  bHasAltTargetMemory)
@@ -46270,6 +46937,11 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
         {
             ClearPreviewEnemyCombatTarget();
             return false;
+        }
+
+        if (PipelineProfile.bUseAdvancedCombatIntelligence && RedFactionAIController)
+        {
+            RedFactionAIController->UpdateUnrealSquadAlert(TargetPawn);
         }
 
         // In Alt AI, all tactics and weapon utility use the observation that
@@ -46485,6 +47157,23 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
             }
         }
 
+        if (bFlanking && bPreviewEnemyCombatHasLineOfSight && RedFactionAIController &&
+            (AdvancedCombatDecision.Intent == ERedFactionAltAITacticalIntent::TakeCover ||
+             AdvancedCombatDecision.Intent == ERedFactionAltAITacticalIntent::Retreat))
+        {
+            // Hurt, reloading or too close: this matters more than the flank.
+            RedFactionAIController->ClearUnrealFlank();
+            bFlanking = false;
+        }
+
+        if ((bEvadingBlast || bCollectingItem || bFlanking) && !bPreviewEnemyCombatHasLineOfSight)
+        {
+            ClearPreviewEnemyWeaponBurst();
+            FaceUnrealOwnedRoute();
+            TickPreviewEnemyActing(DeltaSeconds, false);
+            return true;
+        }
+
         if (!bPreviewEnemyCombatHasLineOfSight)
         {
             ClearPreviewEnemyWeaponBurst();
@@ -46554,13 +47243,30 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
                 CharacterMovement->bOrientRotationToMovement = CanRequestPreviewEnemyHostSteering();
                 CharacterMovement->bUseControllerDesiredRotation = false;
                 CharacterMovement->MaxWalkSpeed = PreviewEnemyDesiredMoveSpeed;
-                if (RedFactionAIController)
+                if (RedFactionAIController && RedFactionAIController->UpdateUnrealSearch(TargetPawn))
+                {
+                    FaceUnrealSearch(*RedFactionAIController);
+                }
+                else if (RedFactionAIController)
                 {
                     // The controller owns one complete route to the sensory
                     // observation. Repeated remembered ticks retain that route
                     // instead of aborting/restarting a request every frame.
                     RedFactionAIController->UpdateUnrealInvestigation(
                         TargetPawn, PipelineProfile.MoveAcceptanceRadiusCentimeters);
+                }
+                // Searching pauses for a moment at each place. Longer than that
+                // there is no way to the enemy, and standing here helps nobody.
+                const bool bStands = PlaysLikeMatchBot() && GetVelocity().SizeSquared2D() < FMath::Square(30.0);
+                UnseenTargetStandSeconds = bStands ? UnseenTargetStandSeconds + DeltaSeconds : 0.0f;
+                if (UnseenTargetStandSeconds > 1.8f && RedFactionAIController)
+                {
+                    UnseenTargetStandSeconds = 0.0f;
+                    IgnoreUnseenTargetsUntil = GetWorld()->GetTimeSeconds() + 6.0;
+                    RedFactionAIController->ClearUnrealInvestigation();
+                    RedFactionAIController->ClearUnrealSearch();
+                    ClearPreviewEnemyCombatTarget();
+                    return false;
                 }
                 TickPreviewEnemyActing(DeltaSeconds, false);
                 return true;
@@ -46590,13 +47296,16 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
         if (PipelineProfile.bUseAdvancedCombatIntelligence && RedFactionAIController)
         {
             RedFactionAIController->ClearUnrealInvestigation();
+            RedFactionAIController->ClearUnrealSearch();
         }
         bPreviewEnemyHasMoveTarget = false;
         PreviewEnemyMoveTargetLocation = FVector::ZeroVector;
         PreviewEnemyPathPoints.Reset();
         PreviewEnemyPathPointIndex = INDEX_NONE;
 
-        if (bHasDirectionToTarget)
+        // A character running from a blast or to an item keeps shooting, but
+        // the route belongs to the controller.
+        if (bHasDirectionToTarget && !bEvadingBlast && !bCollectingItem && !bFlanking)
         {
             FVector CombatMoveDirection = FVector::ZeroVector;
             bool bWantsUnrealCombatMove = false;
@@ -46751,6 +47460,20 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
                             break;
                         }
 
+                        if (RedFactionAIController &&
+                            (AdvancedCombatDecision.Intent == ERedFactionAltAITacticalIntent::FlankLeft ||
+                             AdvancedCombatDecision.Intent == ERedFactionAltAITacticalIntent::FlankRight) &&
+                            RedFactionAIController->StartUnrealFlank(
+                                PreviewEnemyCombatTargetLocation, TargetPawn, AdvancedCombatDecision))
+                        {
+                            // From the next tick on the controller owns this route.
+                            bFlanking = true;
+                            bWantsUnrealCombatMove = bSubmittedUnrealCombatMove = true;
+                            PreviewEnemyRetargetSeconds = UnrealMoveRefreshSeconds;
+                            ClearAltAITacticalDestination();
+                            break;
+                        }
+
                         FVector TacticalLocation = FVector::ZeroVector;
                         bool bHasTacticalLocation = RedFactionAIController &&
                             RedFactionAIController->FindUnrealTacticalLocation(
@@ -46758,6 +47481,17 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
                                 TargetPawn,
                                 AdvancedCombatDecision,
                                 TacticalLocation);
+                        ERedFactionAltAITacticalIntent MoveIntent = AdvancedCombatDecision.Intent;
+                        if (!bHasTacticalLocation && RedFactionAIController)
+                        {
+                            // Standing still in view of the enemy is the worst
+                            // choice, above all for someone who needs cover.
+                            const FRedFactionAltAICombatDecision Fallback =
+                                FRedFactionAltAICombatDecision::WithoutPosition(AdvancedCombatDecision);
+                            MoveIntent = Fallback.Intent;
+                            bHasTacticalLocation = RedFactionAIController->FindUnrealTacticalLocation(
+                                PreviewEnemyCombatTargetLocation, TargetPawn, Fallback, TacticalLocation);
+                        }
                         if (!bHasTacticalLocation)
                         {
                             // All fixed candidates were either off-navmesh or
@@ -46773,12 +47507,11 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
                         RequestUnrealMoveToLocation(
                             TacticalLocation,
                             PipelineProfile.MoveAcceptanceRadiusCentimeters,
-                            AdvancedCombatDecision.Intent == ERedFactionAltAITacticalIntent::TakeCover);
+                            MoveIntent == ERedFactionAltAITacticalIntent::TakeCover);
                         if (bSubmittedUnrealCombatMove)
                         {
                             const bool bTakingCoverIntent =
-                                AdvancedCombatDecision.Intent ==
-                                    ERedFactionAltAITacticalIntent::TakeCover;
+                                MoveIntent == ERedFactionAltAITacticalIntent::TakeCover;
                             bPreviewEnemyAltAITakingCover = bTakingCoverIntent;
                             bPreviewEnemyAltAIHasTacticalDestination = true;
                             PreviewEnemyAltAITacticalDestination =
@@ -46892,6 +47625,18 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
                     {
                         PreviewAIController->StopMovement();
                     }
+                    // Nobody on the move stands still in the open to shoot.
+                    FVector Sidestep;
+                    if (PipelineProfile.bUseAdvancedCombatIntelligence && RedFactionAIController &&
+                        bLineOfSight && !bMeleeWeapon && !bSubmittedUnrealCombatMove &&
+                        AdvancedCombatDecision.MovementSpeedScale > 0.0f &&
+                        PreviewEnemyAltAICoverHoldSeconds <= 0.0f &&
+                        PreviewAIController->GetMoveStatus() == EPathFollowingStatus::Idle &&
+                        CanRequestPreviewEnemyHostSteering() &&
+                        RedFactionAIController->GetUnrealSidestep(PreviewEnemyCombatTargetLocation, TargetPawn, Sidestep))
+                    {
+                        AddMovementInput(Sidestep, 1.0f);
+                    }
                     if (CanRequestPreviewEnemyHostSteering())
                         PreviewAIController->SetFocalPoint(
                             PreviewEnemyCombatTargetLocation,
@@ -46923,6 +47668,31 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
                         !Level->QueryImportedAISphereClearance(CurrentLocation,End,
                             RadiusRF * 100.0f * static_cast<float>(Frame.GetScale3D().X),Clear) || !Clear)
                         bHostCombatMoveAdmitted = false;
+                    if (!bHostCombatMoveAdmitted)
+                    {
+                        FString Error;
+                        const int64 GraphGeneration=Level->GetImportedLevelGeneration();
+                        const uint64 GraphPublication=Level->GetImportedRuntimeGeometryPublicationEpoch();
+                        const auto CurrentGraphOwner=[&]() { return IsValid(Level) &&
+                            Level->GetImportedLevelGeneration()==GraphGeneration &&
+                            Level->GetImportedRuntimeGeometryPublicationEpoch()==GraphPublication &&
+                            Level->GetActorTransform().Equals(Frame,0.0); };
+                        const auto Scene = Level->GetOriginalAINavigationScene(Error);
+                        TArray<FVector3f> Path;
+                        float Cost = 0;
+                        const auto ToWorld = [&](const FVector3f& P)
+                        { return Frame.TransformPosition(FVector(P.X,-P.Z,P.Y)*100.0); };
+                        const auto Clearance = [&](const FVector3f& A,const FVector3f& B,float Radius,bool& OutClear)
+                        { return CurrentGraphOwner() && Level->QueryImportedAISphereClearance(ToWorld(A),ToWorld(B),Radius*100.0f*static_cast<float>(Frame.GetScale3D().X),OutClear) && CurrentGraphOwner(); };
+                        // Native avoidance graph execution with host intent and
+                        // pose endpoints. Native mode7/12 ownership is separate.
+                        if (Scene && CurrentGraphOwner() && FRedFactionNativeAvoidGraph::Search(*Scene,Raw(CurrentLocation),Raw(CombatTargetGroundLocation),
+                                RadiusRF,HeightRF,INDEX_NONE,INDEX_NONE,4.0f,Clearance,Path,Cost) == ERedFactionOriginalAIRouteResult::Following && CurrentGraphOwner() && Path.Num() >= 2)
+                        {
+                            CombatMoveDirection = (ToWorld(Path[1])-CurrentLocation).GetSafeNormal();
+                            bHostCombatMoveAdmitted = !CombatMoveDirection.IsNearlyZero();
+                        }
+                    }
                     }
                 }
                 if (bHostCombatMoveAdmitted)
@@ -47151,6 +47921,8 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
                                     continue;
                                 }
 
+                                URedFactionGlassPhysicsSubsystem::ReportShot(PreviewEnemyLevelActor.Get(), FireOrigin, PiercingContacts->IsEmpty()
+                                    ? FireOrigin + ShotDirection * 20000.0f : FVector(PiercingContacts->Last().Hit.ImpactPoint), ConsumedProfile.ImpulseStrength);
                                 for (const FRedFactionPiercingContact& Contact : *PiercingContacts)
                                 {
                                     ARedFactionBrowserCharacter* HitCharacter = Contact.HitCharacter;
@@ -47361,6 +48133,7 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
                                 continue;
                             }
 
+                            URedFactionGlassPhysicsSubsystem::ReportShot(PreviewEnemyLevelActor.Get(), FireOrigin, CombatHit.ImpactPoint, ConsumedProfile.ImpulseStrength);
                             ARedFactionBrowserCharacter* HitCharacter =
                                 Cast<ARedFactionBrowserCharacter>(CombatHit.GetActor());
                             if (!HitCharacter && CombatHit.GetActor())
@@ -47785,9 +48558,135 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
         return;
     }
 
+    // Carries out a level event's order with the ordinary paths and facing.
+    const auto TickMissionOrder = [&]() -> bool
+    {
+        FRedFactionMissionOrderStep Step;
+        if (!UpdateMissionOrder(DeltaSeconds, Step)) return false;
+        bFollowsLinkedRoute = bLocalMultiplayerBot;
+        PreviewEnemyInterestLocation = Step.LookPoint;
+        UpdatePreviewEnemyWeaponReadiness();
+        if (!Step.bMove)
+        {
+            if (bPreviewEnemyHasMoveTarget) ClearPreviewEnemyTarget();
+            CharacterMovement->StopMovementImmediately();
+            CharacterMovement->bOrientRotationToMovement = false;
+            FacePreviewEnemyInterest();
+            if (Step.bShoot) TickMissionOrderShot(Step.LookPoint);
+            else TickPreviewEnemyActing(DeltaSeconds, true);
+            return true;
+        }
+        // Whoever is sent walks at the slow pace of the class (RF 4344D0).
+        const float SlowPace = CharacterMetadata.NativeMaximumVelocityRF * CharacterMetadata.NativeSlowFactor * RfUnitsToUnrealCentimeters;
+        CharacterMovement->MaxWalkSpeed = Step.bRun ? PreviewEnemyDesiredMoveSpeed
+            : !bLocalMultiplayerBot && FMath::IsFinite(SlowPace) && SlowPace > 60.0f ? FMath::Min(SlowPace, PreviewEnemyDesiredMoveSpeed)
+            : PreviewEnemyDesiredMoveSpeed * 0.5f;
+        MissionOrder.RepathSeconds = FMath::Max(MissionOrder.RepathSeconds - DeltaSeconds, 0.0f);
+        const bool bFlies = bFollowsLinkedRoute && CharacterMovement->IsFalling() &&
+            PreviewEnemyPathPoints.IsValidIndex(PreviewEnemyPathPointIndex);
+        if (bFlies)
+        {
+            // Straight up from a pad is progress, a jump at a wall is not.
+            if (GetVelocity().SizeSquared() > FMath::Square(500.0)) PreviewEnemyStuckSeconds = 0.0f;
+        }
+        else if (!bPreviewEnemyHasMoveTarget ||
+            (MissionOrder.RepathSeconds <= 0.0f && !PreviewEnemyMoveTargetLocation.Equals(Step.Destination, 100.0f)))
+        {
+            if (MissionOrder.RepathSeconds > 0.0f)
+            {
+                CharacterMovement->bOrientRotationToMovement = false;
+                FacePreviewEnemyInterest();
+                TickPreviewEnemyActing(DeltaSeconds, true);
+                return true;
+            }
+            MissionOrder.RepathSeconds = 0.5f;
+            bPreviewEnemyHasMoveTarget = BuildPathToTarget(Step.Destination, true);
+            PreviewEnemyMoveTargetLocation = Step.Destination;
+            PreviewEnemyLastMovementSampleLocation = CurrentLocation;
+            PreviewEnemyStuckSeconds = 0.0f;
+        }
+        // A match bot jumps over what blocks its way.
+        if (bFollowsLinkedRoute && bPreviewEnemyHasMoveTarget && !bFlies && CharacterMovement->IsMovingOnGround() &&
+            PreviewEnemyStuckSeconds > 0.3f && GetVelocity().SizeSquared2D() < FMath::Square(60.0) &&
+            FVector::DistSquared2D(CurrentLocation, Step.Destination) > FMath::Square(150.0))
+        {
+            LaunchCharacter(FVector(0, 0, CharacterMovement->JumpZVelocity), false, true);
+        }
+        // Without progress, plan the route again.
+        PreviewEnemyStuckSeconds += DeltaSeconds;
+        const bool bSampleProgress = PreviewEnemyStuckSeconds >= 1.0f;
+        const bool bStuck = bSampleProgress && FVector::DistSquared2D(CurrentLocation,
+            PreviewEnemyLastMovementSampleLocation) <= FMath::Square(PreviewEnemyStuckDistanceThreshold);
+        if (bSampleProgress)
+        {
+            const bool bBeforeDrop = bFollowsLinkedRoute && bStuck && PreviewEnemyPathPoints.IsValidIndex(PreviewEnemyPathPointIndex) &&
+                PreviewEnemyPathPoints[PreviewEnemyPathPointIndex].Z < CurrentLocation.Z - 200.0;
+            LocalBotBlockedSeconds = bBeforeDrop ? LocalBotBlockedSeconds + 1 : 0;
+            if (LocalBotBlockedSeconds >= 3)
+            {
+                LocalBotBlockedSeconds = 0;
+                if (auto* Match = ARedFactionCaptureTheFlagMatch::Find(GetWorld())) Match->CloseRoute(CurrentLocation);
+            }
+            PreviewEnemyLastMovementSampleLocation = CurrentLocation;
+            PreviewEnemyStuckSeconds = 0.0f;
+        }
+        CharacterMovement->bOrientRotationToMovement = CanRequestPreviewEnemyHostSteering();
+        // After those few steps the route is planned anew.
+        if (bFollowsLinkedRoute && !bFlies && !PreviewEnemyPathPoints.IsEmpty() &&
+            FVector::DistSquared2D(PreviewEnemyPathPoints.Last(), Step.Destination) > FMath::Square(250.0) &&
+            FVector::DistSquared2D(PreviewEnemyPathPoints.Last(), CurrentLocation) < FMath::Square(100.0))
+        {
+            ClearPreviewEnemyTarget();
+            return true;
+        }
+        if (!bStuck && bPreviewEnemyHasMoveTarget && MoveAlongPreviewEnemyPath())
+        {
+            TickPreviewEnemyActing(DeltaSeconds, false);
+            return true;
+        }
+        ClearPreviewEnemyTarget();
+        CharacterMovement->StopMovementImmediately();
+        TickPreviewEnemyActing(DeltaSeconds, true);
+        return true;
+    };
+    // A fight must not stop a bot in the middle of a flight from a jump pad.
+    const bool bRidesJumpPad = bLocalMultiplayerBot && CharacterMovement->IsFalling() &&
+        MissionOrder.Kind == ERedFactionMissionOrder::Waypoints && PreviewEnemyPathPoints.IsValidIndex(PreviewEnemyPathPointIndex);
+    if ((bRidesJumpPad || MissionOrder.PrecedesCombat()) && TickMissionOrder()) return;
+
     if (PreviewEnemyInterestRetargetSeconds <= KINDA_SMALL_NUMBER || PreviewEnemyInterestLocation.ContainsNaN())
     {
         RefreshPreviewEnemyInterest();
+    }
+
+    if (ARedFactionAIController* AltController = PipelineProfile.bUseAdvancedCombatIntelligence
+            ? Cast<ARedFactionAIController>(Controller) : nullptr;
+        AltController)
+    {
+        if (!bRidesJumpPad) { AltController->SteerUnrealFlight(); }
+        bEvadingBlast = AltController->UpdateUnrealEvasion();
+        // Bots collect map items during a fight too, except from cover.
+        const bool bRetreating = !bEvadingBlast && AltController->UpdateUnrealRetreat();
+        if (!bEvadingBlast && (!bPreviewEnemyAltAITakingCover || bRetreating) && IsAltAIItemCollectingBot())
+        {
+            AltController->UpdateUnrealWeaponScavenging();
+            bCollectingItem = AltController->IsUnrealScavengingRouteActive();
+        }
+        if (bRetreating && !bCollectingItem) { AltController->StartUnrealRetreat(); }
+        bFlanking = !bEvadingBlast && !bCollectingItem && AltController->UpdateUnrealFlank();
+    }
+    if (bEvadingBlast || bCollectingItem || bFlanking)
+    {
+        bPreviewEnemyAltAITakingCover = false;
+        bPreviewEnemyAltAIHasTacticalDestination = false;
+        PreviewEnemyAltAICoverHoldSeconds = 0.0f;
+        PreviewEnemyAltAITacticalDestination = FVector::ZeroVector;
+        bPreviewEnemyHasMoveTarget = false;
+        PreviewEnemyPathPoints.Reset();
+        PreviewEnemyPathPointIndex = INDEX_NONE;
+        PreviewEnemyStuckSeconds = 0.0f;
+        CharacterMovement->MaxWalkSpeed = PreviewEnemyDesiredMoveSpeed * (bEvadingBlast ? 1.15f : 1.0f);
+        CharacterMovement->bOrientRotationToMovement = false;
     }
 
     const bool bHandledPreviewEnemyCombat = TickPreviewEnemyCombat();
@@ -47795,15 +48694,47 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
     if (bHandledPreviewEnemyCombat)
     {
         if (ARedFactionAIController* AltController = Cast<ARedFactionAIController>(Controller);
-            AltController && !bRetainedUnrealTargetRetirementDecision)
+            AltController && !bRetainedUnrealTargetRetirementDecision && !bCollectingItem)
         {
             AltController->ClearUnrealWeaponScavenging();
         }
         return;
     }
 
+    if (PipelineProfile.bUseAdvancedCombatIntelligence && IsAltAIItemCollectingBot())
+    {
+        // Between fights, have the best weapon in hand already.
+        PreviewEnemyCombatWeaponThinkSeconds -= DeltaSeconds;
+        if (PreviewEnemyCombatWeaponThinkSeconds <= 0.0f && !HasActiveActionAnimation())
+        {
+            PreviewEnemyCombatWeaponThinkSeconds = 1.0f;
+            TrySelectAltAICombatWeapon(1200.0f);
+        }
+    }
+
+    if (bEvadingBlast || bCollectingItem || bFlanking)
+    {
+        FaceUnrealOwnedRoute();
+        TickPreviewEnemyActing(DeltaSeconds, false);
+        return;
+    }
+
+    if (MissionOrder.IsActive() && TickMissionOrder()) return;
+
     if (PipelineProfile.bUseAdvancedCombatIntelligence)
     {
+        if (ARedFactionAIController* AltController = Cast<ARedFactionAIController>(Controller);
+            AltController && AltController->UpdateUnrealSearch(nullptr))
+        {
+            // Keep looking for a while after the exact memory has faded.
+            bPreviewEnemyHasMoveTarget = false;
+            PreviewEnemyPathPoints.Reset();
+            PreviewEnemyPathPointIndex = INDEX_NONE;
+            PreviewEnemyStuckSeconds = 0.0f;
+            FaceUnrealSearch(*AltController);
+            TickPreviewEnemyActing(DeltaSeconds, false);
+            return;
+        }
         if (ARedFactionAIController* AltController = Cast<ARedFactionAIController>(Controller);
             AltController && AltController->UpdateUnrealWeaponScavenging())
         {
@@ -47820,11 +48751,18 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
     if (bPreviewEnemyHasMoveTarget)
     {
         const float DistanceToGoal = FVector::Dist2D(CurrentLocation, PreviewEnemyMoveTargetLocation);
-        if (DistanceToGoal <= PreviewEnemyMoveAcceptanceRadius)
+        // UE's own arrival test ends some routes a little earlier than this one.
+        const AAIController* RoamingController = PipelineProfile.bUseUnrealReachableRoaming ? Cast<AAIController>(Controller) : nullptr;
+        const bool bRouteEnded = RoamingController && !RoamingController->GetCurrentMoveRequestID().IsValid();
+        if (DistanceToGoal <= PreviewEnemyMoveAcceptanceRadius || bRouteEnded)
         {
             ClearPreviewEnemyTarget();
-            CharacterMovement->StopMovementImmediately();
-            PreviewEnemyPauseSeconds = FMath::FRandRange(PreviewEnemyPauseMinSeconds, PreviewEnemyPauseMaxSeconds);
+            // A bot runs on to the next place. Guards stop to look around.
+            if (!PlaysLikeMatchBot() || !RoamingController)
+            {
+                CharacterMovement->StopMovementImmediately();
+                PreviewEnemyPauseSeconds = FMath::FRandRange(PreviewEnemyPauseMinSeconds, PreviewEnemyPauseMaxSeconds);
+            }
         }
     }
 
@@ -47844,6 +48782,38 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
         PreviewEnemyStuckSeconds = 0.0f;
     }
 
+    if (PipelineProfile.bUseUnrealReachableRoaming && CharacterMovement->IsFalling())
+    {
+        // Finish the fall first. Stopping here would hold the body in the air.
+        TickPreviewEnemyActing(DeltaSeconds, false);
+        return;
+    }
+
+    if (UnrealReturnSeconds > 0.0f)
+    {
+        // Off the walkable area, as on a crate: walk back to it.
+        UnrealReturnSeconds -= DeltaSeconds;
+        CharacterMovement->bOrientRotationToMovement = CanRequestPreviewEnemyHostSteering();
+        AddMovementInput(UnrealReturnDirection, 1.0f);
+        if (UnrealReturnSeconds < 0.6f && GetVelocity().SizeSquared2D() < FMath::Square(40.0))
+        {
+            LaunchCharacter(FVector(0, 0, CharacterMovement->JumpZVelocity), false, true);
+        }
+        TickPreviewEnemyActing(DeltaSeconds, false);
+        return;
+    }
+
+    // Who comes from a campaign level stays at the post it was given there. Only
+    // a route, an order or a fight moves such a character; the original knows no strolling.
+    const bool bHoldsPost = bPreviewEnemyHasOriginalSourceEntity && !PlaysLikeMatchBot() && !bUseMultiplayerWeaponRules;
+    if (bHoldsPost && !bPreviewEnemyHasMoveTarget)
+    {
+        if (!CharacterMovement->IsFalling()) CharacterMovement->StopMovementImmediately();
+        CharacterMovement->bOrientRotationToMovement = false;
+        TickPreviewEnemyActing(DeltaSeconds, true);
+        return;
+    }
+
     if (PreviewEnemyPauseSeconds > KINDA_SMALL_NUMBER)
     {
         CharacterMovement->StopMovementImmediately();
@@ -47855,7 +48825,7 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
 
     CharacterMovement->bOrientRotationToMovement = CanRequestPreviewEnemyHostSteering();
 
-    if (!bPreviewEnemyHasMoveTarget || PreviewEnemyRetargetSeconds <= KINDA_SMALL_NUMBER)
+    if (!bPreviewEnemyHasMoveTarget || (!bHoldsPost && PreviewEnemyRetargetSeconds <= KINDA_SMALL_NUMBER))
     {
         FVector NewTargetLocation = FVector::ZeroVector;
         if (TryChoosePreviewEnemyMoveTarget(CurrentLocation, NewTargetLocation) && BuildPathToTarget(NewTargetLocation))
@@ -47863,6 +48833,13 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
             bPreviewEnemyHasMoveTarget = true;
             PreviewEnemyMoveTargetLocation = NewTargetLocation;
             PreviewEnemyRetargetSeconds = FMath::FRandRange(PreviewEnemyRetargetMinSeconds, PreviewEnemyRetargetMaxSeconds);
+            if (const auto* AltController = Cast<ARedFactionAIController>(Controller);
+                AltController && PipelineProfile.bUseUnrealReachableRoaming)
+            {
+                // Do not turn back halfway to a distant place.
+                PreviewEnemyRetargetSeconds = FMath::Max(PreviewEnemyRetargetSeconds,
+                    AltController->GetUnrealPatrolLength() / FMath::Max(PreviewEnemyDesiredMoveSpeed, 100.0f) * 1.5f + 1.0f);
+            }
             PreviewEnemyInterestLocation = NewTargetLocation;
             PreviewEnemyInterestRetargetSeconds = FMath::FRandRange(
                 PreviewEnemyInterestRetargetMinSeconds,
@@ -47872,6 +48849,13 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
         {
             ClearPreviewEnemyTarget();
             PreviewEnemyPauseSeconds = FMath::FRandRange(PreviewEnemyPauseMinSeconds, PreviewEnemyPauseMaxSeconds);
+            if (const auto* AltController = Cast<ARedFactionAIController>(Controller);
+                AltController && PipelineProfile.bUseUnrealReachableRoaming &&
+                AltController->GetUnrealReturnDirection(UnrealReturnDirection))
+            {
+                UnrealReturnSeconds = 1.2f;
+                PreviewEnemyPauseSeconds = 0.0f;
+            }
             RefreshPreviewEnemyInterest();
             FacePreviewEnemyInterest();
             TickPreviewEnemyActing(DeltaSeconds, true);
@@ -47900,6 +48884,7 @@ void ARedFactionBrowserCharacter::NotifyPrimaryFire(
     if (bMissionInactive) return;
     AttackStateHoldSeconds = FMath::Max(AttackStateHoldSeconds, 0.35f);
     QueueEquippedWeaponShellEjection(bAltFire);
+    PresentMuzzleFlash(bAltFire);
 
     FRedFactionWeaponRuntimeProfile RuntimeProfile;
     GetEquippedWeaponRuntimeProfile(bAltFire, RuntimeProfile);
@@ -48364,6 +49349,58 @@ void ARedFactionBrowserCharacter::QueueEquippedWeaponShellEjection(const bool bA
         GRedFactionWeaponDefinitionCache.SourceIdentity);
 }
 
+void ARedFactionBrowserCharacter::PresentMuzzleFlash(const bool bAltFire)
+{
+    if (URedFactionCombatLightSubsystem* Lights = URedFactionCombatLightSubsystem::Find(this)) Lights->AddMuzzleFlash(*this, bAltFire);
+    if (HasAuthority() && (GetNetMode() == NM_ListenServer || GetNetMode() == NM_DedicatedServer)) MulticastMuzzleFlash(bAltFire);
+}
+
+void ARedFactionBrowserCharacter::MulticastMuzzleFlash_Implementation(const bool bAltFire)
+{
+    // The server and the shooter's own machine have shown it already.
+    if (!HasAuthority() && !IsLocallyControlled()) PresentMuzzleFlash(bAltFire);
+}
+
+bool ARedFactionBrowserCharacter::CaptureMuzzlePose(const bool bAltFire, FRedFactionMuzzlePose& OutPose) const
+{
+    if (IsCombatDead() || IsHidden() || IsRetailSilencerCustomWeapon(EquippedWeaponName) && IsWeaponCustomModeActive(EquippedWeaponName))
+    {
+        return false;
+    }
+    const FRedFactionWeaponFirstPersonAnimationDefinition* Definition =
+        FindFirstPersonWeaponAnimationDefinition(EquippedWeaponName, nullptr, EquippedWeaponResolvedMeshFileName);
+    if (!Definition || Definition->bMelee)
+    {
+        return false;
+    }
+    OutPose.WeaponName = IsRetailMachinePistolWeapon(EquippedWeaponName) && bMachinePistolSpecialModeActive
+        ? FString(TEXT("Machine Pistol Special")) : Definition->WeaponName;
+    OutPose.EntityClassName = CharacterMetadata.NativeEntityClassName;
+    OutPose.bFirstPerson = IsLocallyControlled() && !bPreviewEnemy && bEquippedWeaponUsesFirstPersonMesh;
+    OutPose.bGunHidden = OutPose.bFirstPerson && (!EquippedWeaponMeshComponent ||
+        !EquippedWeaponMeshComponent->IsVisible() || EquippedWeaponMeshComponent->bHiddenInGame);
+    OutPose.Direction = GetBaseAimRotation().Vector();
+    FTransform Muzzle;
+    FString Anchor;
+    if (!GetEquippedWeaponFireTransform(bAltFire, Muzzle, Anchor))
+    {
+        // Machines carry the muzzle on their own body.
+        if (!LoadedVisualMeshAsset.IsValid() || !CharacterVisualMeshComponent)
+        {
+            return false;
+        }
+        const TArray<FTransform>* Pose = CurrentBoneTransforms.Num() == LoadedVisualMeshAsset->Bones.Num()
+            ? &CurrentBoneTransforms : &BindBoneTransforms;
+        if (!TryResolveMeshPropTransform(*LoadedVisualMeshAsset, Pose, GetExactPrimaryWeaponMuzzleAnchorNamePriority, Muzzle))
+        {
+            return false;
+        }
+        Muzzle *= CharacterVisualMeshComponent->GetComponentTransform();
+    }
+    OutPose.Location = Muzzle.GetLocation();
+    return !OutPose.Location.ContainsNaN();
+}
+
 void ARedFactionBrowserCharacter::UpdateEquippedWeaponShellEjection()
 {
     if (WeaponShellEjectTimeSeconds < 0.0)
@@ -48396,8 +49433,10 @@ void ARedFactionBrowserCharacter::PresentEquippedWeaponShellEjection()
         return;
     }
     const APawn* LocalPawn = UGameplayStatics::GetPlayerPawn(this, 0);
-    if (LocalPawn && FVector::DistSquared(LocalPawn->GetActorLocation(), GetActorLocation()) >
-        FMath::Square(8.0f * RfUnitsToUnrealCentimeters))
+    // Casings that stay on the floor are worth more than the original 8 m.
+    const float CasingDistance = URedFactionCasingLitterSubsystem::IsEnabled(this)
+        ? URedFactionCasingLitterSubsystem::WatchDistance : 8.0f * RfUnitsToUnrealCentimeters;
+    if (LocalPawn && FVector::DistSquared(LocalPawn->GetActorLocation(), GetActorLocation()) > FMath::Square(CasingDistance))
     {
         return;
     }
@@ -49673,6 +50712,11 @@ void ARedFactionBrowserCharacter::SetPreviewActivitySuppressed(const bool bPause
             if (!IsSamePauseRequest()) return;
             RedFactionAIController->ClearUnrealInvestigation();
             if (!IsSamePauseRequest()) return;
+            RedFactionAIController->ClearUnrealSearch();
+            RedFactionAIController->ClearUnrealEvasion();
+            RedFactionAIController->ClearUnrealFlank();
+            if (!IsSamePauseRequest()) return;
+            if (!IsSamePauseRequest()) return;
         }
         if (UCharacterMovementComponent* CharacterMovement = GetCharacterMovement())
         {
@@ -50809,7 +51853,25 @@ bool ARedFactionBrowserCharacter::ParsePlayerCharacterTables(FString& OutError)
         }
     }
 
-    const FResolvedEntityClass ResolvedMeshEntity = *MeshEntity;
+    FResolvedEntityClass ResolvedMeshEntity = *MeshEntity;
+    if (bUseMultiplayerWeaponRules && RequestedAuthoredEntityClass.IsEmpty())
+    {
+        // RF 4ADDE0/4DE480: a match body is always created as "miner1". The
+        // chosen character only lends its looks, so all have the same life.
+        if (const FResolvedEntityClass* MatchClass = FindEntityClassByName(Entities, TEXT("miner1")))
+        {
+            ResolvedMeshEntity.MaximumLife = MatchClass->MaximumLife;
+            ResolvedMeshEntity.bHasNativeMaximumLife = MatchClass->bHasNativeMaximumLife;
+            ResolvedMeshEntity.MaximumArmor = MatchClass->MaximumArmor;
+            ResolvedMeshEntity.bHasNativeMaximumArmor = MatchClass->bHasNativeMaximumArmor;
+            ResolvedMeshEntity.DamageTypeFactors = MatchClass->DamageTypeFactors;
+            ResolvedMeshEntity.bNanoShield = MatchClass->bNanoShield;
+            ResolvedMeshEntity.NativeMaximumVelocityRF = MatchClass->NativeMaximumVelocityRF;
+            ResolvedMeshEntity.NativeSlowFactor = MatchClass->NativeSlowFactor;
+            ResolvedMeshEntity.NativeFastFactor = MatchClass->NativeFastFactor;
+            ResolvedMeshEntity.NativeAccelerationRF = MatchClass->NativeAccelerationRF;
+        }
+    }
     MeshEntity = &ResolvedMeshEntity;
     LoadedCharacterMeshEntityType = MeshEntity->Name;
     LoadedCharacterMeshFileName = MeshEntity->MeshFileName;
@@ -50900,6 +51962,8 @@ bool ARedFactionBrowserCharacter::ParsePlayerCharacterTables(FString& OutError)
     CharacterMetadata.bNativeAILinkedEyeClass = MeshEntity->bNativeAILinkedEye;
     CharacterMetadata.CorpseMeshFileName = MeshEntity->CorpseMeshFileName;
     CharacterMetadata.bNanoShieldEntityClass = MeshEntity->bNanoShield;
+    CharacterMetadata.bFleshEntityClass = MeshEntity->bHasNativeMaterial &&
+        MeshEntity->NativeMaterialId == ERedFactionMaterialId::Flesh;
     CharacterMetadata.bIgnoreFireEntityClass = MeshEntity->bIgnoreFire;
     CharacterMetadata.bNativeDroolsSlimeClass = MeshEntity->bNativeDroolsSlime;
     CharacterMetadata.ClassMaximumLife = MeshEntity->MaximumLife;
@@ -50943,6 +52007,9 @@ bool ARedFactionBrowserCharacter::ParsePlayerCharacterTables(FString& OutError)
     DeathExplosionRadiusRfUnits = MeshEntity->ExplodeAnimationRadius;
     DeathExplosionLocalOffsetRfUnits = MeshEntity->ExplodeLocalOffset;
     FootstepSoundSetNames = MeshEntity->FootstepSoundSetNames;
+    LandSoundSetNames = MeshEntity->LandSoundSetNames;
+    CrawlFootstepSoundSetName = MeshEntity->CrawlFootstepSoundSetName;
+    JumpSoundSetName = MeshEntity->JumpSoundSetName;
     CharacterDamageTypeFactors = MeshEntity->DamageTypeFactors;
     if (!bNativeInventoryMode) bCombatDead = CurrentLife <= 0.0f;
 
@@ -51678,6 +52745,15 @@ bool ARedFactionBrowserCharacter::RefreshLoadedAnimationSet(const bool bForceRel
     CandidateProbeResults.Sort(
         [this](const FAnimationEntityProbeResult& Left, const FAnimationEntityProbeResult& Right)
         {
+            // The character's own animation set decides, the body's class only fills
+            // gaps: a medic's attack_stand is unarmed and hid the multiplayer rifle stance.
+            const auto IsNamedAnimationSet = [this](const FAnimationEntityProbeResult& Probe)
+            {
+                return Probe.CompatibleSamples >= 2 && Probe.SourceEntity &&
+                    Probe.SourceEntity->Name.Equals(LoadedCharacterAnimEntityType, ESearchCase::IgnoreCase);
+            };
+            if (IsNamedAnimationSet(Left) != IsNamedAnimationSet(Right)) return IsNamedAnimationSet(Left);
+
             if (Left.CompatibleSamples != Right.CompatibleSamples)
             {
                 return Left.CompatibleSamples > Right.CompatibleSamples;
@@ -51768,6 +52844,28 @@ bool ARedFactionBrowserCharacter::RefreshLoadedAnimationSet(const bool bForceRel
             AddAnimationMapToCharacterHoldingStream(FindWeaponAnimationMap(CandidateEntity->WeaponActions, RequestedEquippedWeaponName, EquippedOwnedWeapon));
         }
 
+        if (GetWorld() && GetWorld()->IsGameWorld() && !GIsAutomationTesting)
+        {
+            TArray<FString> Ahead;
+            for (const FResolvedEntityClass* Entity : CandidateAnimationEntities)
+            {
+                if (!Entity) continue;
+                for (const auto* Weapons : {&Entity->WeaponStates, &Entity->WeaponActions})
+                    for (const auto& Weapon : *Weapons)
+                        for (const auto& Clip : Weapon.Value) AddAnimationHoldingStreamFile(Ahead, Clip.Value);
+            }
+            AskAnimationsAhead(Ahead);
+        }
+
+        // What is decoded already needs no reading.
+        if (!GIsAutomationTesting)
+        {
+            const FRedFactionVirtualFileSourceIdentity Source = ResolveSharedDecodedAssetSourceIdentity(this);
+            CharacterHoldingAnimationStreamFiles.RemoveAll([&Source](const FString& File)
+            {
+                return GRedFactionSharedDecodedCharacterAssetCache.FindAnimation(Source, File).IsValid();
+            });
+        }
         FRedFactionHoldingAssetStreamStats CharacterHoldingAnimationStreamStats;
         FString CharacterHoldingAnimationStreamError;
         PrewarmVirtualFilesIntoCache(
@@ -52823,6 +53921,126 @@ bool ARedFactionBrowserCharacter::RefreshLoadedAnimationSet(const bool bForceRel
     return true;
 }
 
+void ARedFactionBrowserCharacter::WearAuthoredSkin()
+{
+    if (RequestedAuthoredSkin.IsEmpty() || RequestedAuthoredEntityClass.IsEmpty()) return;
+    const FResolvedEntityClass* Class = FindEntityClassByName(GRedFactionCharacterDefinitionCache.Entities, RequestedAuthoredEntityClass);
+    // An unknown name leaves the model as it is (RF 4BD040).
+    const FRedFactionClutterSkinDefinition* Skin = !Class ? nullptr : Class->Skins.FindByPredicate(
+        [this](const FRedFactionClutterSkinDefinition& Row) { return Row.SkinName.Equals(RequestedAuthoredSkin, ESearchCase::IgnoreCase); });
+    if (!Skin) return;
+    const auto Dress = [Skin](TArray<FRedFactionMeshSection>& Sections)
+    {
+        for (FRedFactionMeshSection& Section : Sections)
+        {
+            if (!Skin->TextureFilenames.IsValidIndex(Section.MaterialIndex) || Skin->TextureFilenames[Section.MaterialIndex].IsEmpty()) continue;
+            Section.TextureName = Skin->TextureFilenames[Section.MaterialIndex];
+            if (Section.bHasSourceMeshMaterial) Section.SourceMeshMaterial.DiffuseMapName = Section.TextureName;
+        }
+    };
+    for (FVisualMeshSubmeshLods& Submesh : VisualMeshSubmeshLods)
+        for (FVisualMeshLodSections& Lod : Submesh.Lods) Dress(Lod.Sections);
+    Dress(ReferenceVisualMeshSections);
+}
+
+ARedFactionBrowserCharacter* ARedFactionBrowserCharacter::SpawnAuthoredBody(
+    ARedFactionImportedLevelActor& Level, const FRedFactionLevelEntity& Source, FString& OutError)
+{
+    UWorld* World = Level.GetWorld();
+    if (!World || !EnsureCharacterDefinitionCache(&Level, OutError)) return nullptr;
+    const FResolvedEntityClass* Class = FindEntityClassByName(GRedFactionCharacterDefinitionCache.Entities, Source.ClassName);
+    if (!Class || !Class->bHumanoid || Class->MeshFileName.IsEmpty())
+    {
+        OutError = FString::Printf(TEXT("There is no body for the class '%s'."), *Source.ClassName);
+        return nullptr;
+    }
+    const FTransform Place = FTransform(Source.Orientation.Rotation, Source.Position) * Level.GetActorTransform();
+    ARedFactionCorpseActor* Body = World->SpawnActorDeferred<ARedFactionCorpseActor>(ARedFactionCorpseActor::StaticClass(), Place,
+        nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+    if (!Body) return nullptr;
+    const double Now = ResolveRespawnPresentationServerTimeSeconds(&Level);
+    Body->RequestedCharacterIndex = 0;
+    Body->RequestedAuthoredEntityClass = Class->Name;
+    Body->RequestedAuthoredSkin = Source.SkinName;
+    Body->bUseRandomMultiplayerCharacter = false;
+    Body->bUseMultiplayerWeaponRules = false;
+    Body->bMultiplayerRulesInitialized = true;
+    Body->bPlacedByLevel = true;
+    Body->MaximumLife = Class->MaximumLife;
+    Body->CurrentLife = 0.0f;
+    Body->bLifeInitialized = true;
+    Body->bCombatDead = true;
+    // Long dead: at the end of the pose, cold, and nothing to throw.
+    Body->CombatDeathTimeSeconds = Body->DeathFinalizationTimeSeconds = Now - 600.0;
+    Body->bDeathPresentationFinalized = true;
+    Body->RetainedCorpseLife = Class->MaximumLife;
+    Body->RetainedCorpseCreationTimeSeconds = Now;
+    Body->Tags.AddUnique(TEXT("RedFactionCorpse"));
+    Body->Tags.AddUnique(TEXT("RedFactionAuthoredEntity"));
+    Body->SetCanBeDamaged(false);
+    Body->SetCharacterCollisionEnabled(false);
+    FRedFactionCorpsePresentationSnapshot& Snapshot = Body->MultiplayerCorpsePresentationSnapshot;
+    Snapshot.Sequence = 1u;
+    Snapshot.ServerDeathTimeSeconds = Body->CombatDeathTimeSeconds;
+    Snapshot.RetirementStartServerTimeSeconds = -1.0;
+    const FString Pose = NormalizeLookupKey(Source.CorpsePose);
+    if (Class->Actions.Contains(Pose)) Snapshot.DeathActionKey = Pose;
+    else UE_LOG(LogRedFactionBrowserCharacter, Log, TEXT("%s knows no pose '%s'."), *Class->Name, *Source.CorpsePose);
+    Snapshot.DeathEffectLevelActor = &Level;
+    Snapshot.CharacterIndex = 0;
+    Snapshot.bRetained = Snapshot.bDedicatedType7 = true;
+    Snapshot.bSourceDeathFinalizedAtHandoff = true;
+    UGameplayStatics::FinishSpawningActor(Body, Place);
+    if (!IsValid(Body)) return nullptr;
+    // The row gives the feet, the actor sits in the middle of its capsule. Only
+    // the loaded class tells how tall that is, so the limbs come loose after it.
+    Body->DeactivateUnrealRagdoll(true);
+    Body->SetActorLocation(Place.GetLocation() + FVector(0.0, 0.0, Body->GetSimpleCollisionHalfHeight()), false, nullptr, ETeleportType::TeleportPhysics);
+    Body->RefreshUnrealRagdollPresentation(URedFactionGraphicsPipelineSubsystem::ResolveGraphicsPipeline(Body));
+    return Body;
+}
+
+void ARedFactionBrowserCharacter::HoldAuthoredItem(const bool bRight, const FString& MeshFileName)
+{
+    TObjectPtr<UProceduralMeshComponent>& Item = HandItemMeshes[bRight ? 1 : 0];
+    if (Item) Item->DestroyComponent();
+    Item = nullptr;
+    FString Error;
+    FRedFactionMeshAsset Model;
+    TArray<FRedFactionMeshSection> Sections;
+    if (!URedFactionImportLibrary::LoadVirtualMesh(this, MeshFileName, Model, Error))
+    {
+        UE_LOG(LogRedFactionBrowserCharacter, Warning, TEXT("%s holds nothing: %s"), *GetName(), *Error);
+        return;
+    }
+    for (const FRedFactionMeshSubmesh& Submesh : Model.Submeshes)
+        if (!Submesh.Lods.IsEmpty()) AppendResolvedSubmeshLodSections(Submesh, Submesh.Lods[0], Sections, nullptr, nullptr);
+    Item = NewObject<UProceduralMeshComponent>(this,
+        MakeUniqueObjectName(this, UProceduralMeshComponent::StaticClass(), TEXT("HandItem")), RF_Transient);
+    Item->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+    Item->SetupAttachment(CharacterVisualMeshComponent);
+    Item->RegisterComponent();
+    if (!URedFactionImportLibrary::BuildProceduralMeshFromSections(this, Item, Sections, false, Error))
+        UE_LOG(LogRedFactionBrowserCharacter, Warning, TEXT("%s holds nothing: %s"), *GetName(), *Error);
+    RefreshHandItems();
+}
+
+void ARedFactionBrowserCharacter::RefreshHandItems()
+{
+    if ((!HandItemMeshes[0] && !HandItemMeshes[1]) || !LoadedVisualMeshAsset.IsValid()) return;
+    const TArray<FTransform>& Pose = CurrentBoneTransforms.Num() == LoadedVisualMeshAsset->Bones.Num() ? CurrentBoneTransforms : BindBoneTransforms;
+    for (int32 Hand = 0; Hand < 2; ++Hand)
+    {
+        if (!HandItemMeshes[Hand]) continue;
+        FTransform Place;
+        const bool bPlaced = TryResolveMeshPropTransform(*LoadedVisualMeshAsset, &Pose, Hand == 1
+            ? [](const FString& Name) { return Name == TEXT("hand_right") ? 0 : TNumericLimits<int32>::Max(); }
+            : [](const FString& Name) { return Name == TEXT("hand_left") ? 0 : TNumericLimits<int32>::Max(); }, Place);
+        HandItemMeshes[Hand]->SetVisibility(bPlaced && !IsCombatDead());
+        if (bPlaced) HandItemMeshes[Hand]->SetRelativeTransform(Place);
+    }
+}
+
 bool ARedFactionBrowserCharacter::BuildLoadedCharacterMesh(FString& OutError)
 {
     const uint64 Request = CharacterVisualLoadSerial;
@@ -52932,6 +54150,7 @@ bool ARedFactionBrowserCharacter::BuildLoadedCharacterMesh(FString& OutError)
 
         ActiveVisualMeshSubmeshLodIndices.Add(0);
     }
+    WearAuthoredSkin();
 
     if (VifSamePositionSourceVertexCount > 0 || ReferenceVifSamePositionSourceVertexCount > 0)
     {
@@ -53157,8 +54376,11 @@ void ARedFactionBrowserCharacter::UpdateCharacterAnimation(
     const bool bWeaponEquipped =
         IsOwnedWeaponInventoryIndex(EquippedWeaponIndex) ||
         !EquippedWeaponName.IsEmpty();
+    // Multiplayer characters always carry their weapon ready, only campaign
+    // characters put it away between fights.
     const bool bWeaponReadyPoseAllowed =
         !bPreviewEnemy ||
+        bUseMultiplayerWeaponRules ||
         (bPreviewEnemyWeaponReady &&
          !bPreviewEnemyOriginalInitialUnholsterGate &&
          !bRetailMissionAIHolsterState);
@@ -53906,6 +55128,20 @@ void ARedFactionBrowserCharacter::UpdateCharacterAnimation(
     {
         DesiredStateKey = ActiveStateAnimationKey;
         DesiredStateAnimation = ResolveStateAnimationByKey(DesiredStateKey);
+    }
+
+    if (bRunStateScheduler && !AuthoredStateKey.IsEmpty())
+    {
+        // The pose from the level holds until the character walks or fights.
+        const FRedFactionAnimationAsset* Authored = FindStateAnimation(AuthoredStateKey);
+        if (bIsMoving || bPreviewEnemyHasCombatTarget || IsCombatDead()) AuthoredStateKey.Reset();
+        else if (HasUsableAnimation(Authored))
+        {
+            DesiredStateKey = AuthoredStateKey;
+            DesiredStateAnimation = Authored;
+            DesiredWeaponReadyOverlayAnimation = nullptr;
+            DesiredWeaponReadyOverlayKey.Reset();
+        }
     }
 
     float StateSampleTimeSeconds = 0.0f;
@@ -54932,6 +56168,7 @@ void ARedFactionBrowserCharacter::UpdateCharacterAnimation(
             CurrentBoneTransforms[BoneIndex] = SampledBoneTransform;
         }
     }
+    RefineUnrealPose(EffectiveDeltaSeconds);
 
     TArray<FVector2D> EmptyUVs;
     CharacterOriginalShadingBases.SetNum(VisualMeshSections.Num());
@@ -55113,14 +56350,13 @@ void ARedFactionBrowserCharacter::UpdateCharacterAnimation(
             ShadingPipeline,
             CharacterOriginalShadingBases[SectionIndex], UpdatedNormals,
             CharacterSkinningScratch.UpdatedTangents);
-        CharacterVisualMeshComponent->UpdateMeshSection_LinearColor(
+        URedFactionPoseUploadSubsystem::Present(
+            *CharacterVisualMeshComponent,
             SectionIndex,
             UpdatedPositions,
             UpdatedNormals,
             SourceSection.UV0,
             SourceSection.UV1,
-            EmptyUVs,
-            EmptyUVs,
             SourceSection.VertexColors,
             CharacterSkinningScratch.UpdatedTangents);
     }
@@ -55134,6 +56370,7 @@ void ARedFactionBrowserCharacter::MoveForward(const float Value)
     {
         return;
     }
+    if (DriveVehicle(Value, 0.0f)) return;
 
     const FRotator ControlRotation = Controller->GetControlRotation();
     const FRotator MovementRotation = bDeveloperNoClipEnabled
@@ -55148,6 +56385,7 @@ void ARedFactionBrowserCharacter::MoveRight(const float Value)
     {
         return;
     }
+    if (DriveVehicle(0.0f, Value)) return;
 
     const FRotator ControlRotation = Controller->GetControlRotation();
     const FRotator MovementRotation = bDeveloperNoClipEnabled
@@ -55169,16 +56407,22 @@ void ARedFactionBrowserCharacter::MoveVertical(const float Value)
     AddMovementInput(FVector::UpVector, Value);
 }
 
+float ARedFactionBrowserCharacter::GetWeaponLookScale() const
+{
+    return ResolveRetailWeaponLookScale(EquippedWeaponZoomFactor, bEquippedWeaponScannerActive);
+}
+
 void ARedFactionBrowserCharacter::TurnAtRate(const float Value)
 {
-    AddControllerYawInput(Value * ResolveRetailWeaponLookScale(
+    AddControllerYawInput(Value * FRedFactionGameSettings::Get(ERedFactionSetting::MouseSpeed) * ResolveRetailWeaponLookScale(
         EquippedWeaponZoomFactor,
         bEquippedWeaponScannerActive));
 }
 
 void ARedFactionBrowserCharacter::LookUpAtRate(const float Value)
 {
-    AddControllerPitchInput(Value * ResolveRetailWeaponLookScale(
+    AddControllerPitchInput(Value * FRedFactionGameSettings::Get(ERedFactionSetting::MouseSpeed) *
+        (FRedFactionGameSettings::IsOn(ERedFactionSetting::InvertLook) ? -1.0f : 1.0f) * ResolveRetailWeaponLookScale(
         EquippedWeaponZoomFactor,
         bEquippedWeaponScannerActive));
 }
@@ -55244,6 +56488,8 @@ void ARedFactionBrowserCharacter::StartJumpInput()
     {
         return;
     }
+    if (GetVehicle()) { VehicleRise = 1.0f; return; }
+    bSwimAscendHeld = true;
     if (bDeveloperNoClipEnabled)
     {
         bDeveloperNoClipAscending = true;
@@ -55258,6 +56504,8 @@ void ARedFactionBrowserCharacter::StartJumpInput()
 void ARedFactionBrowserCharacter::StopJumpInput()
 {
     bDeveloperNoClipAscending = false;
+    VehicleRise = FMath::Min(VehicleRise, 0.0f);
+    bSwimAscendHeld = false;
     if (!bDeveloperNoClipEnabled)
     {
         StopJumping();
@@ -55270,6 +56518,7 @@ void ARedFactionBrowserCharacter::StartCrouchInput()
     {
         return;
     }
+    if (GetVehicle()) { VehicleRise = -1.0f; return; }
     if (bDeveloperNoClipEnabled)
     {
         bDeveloperNoClipDescending = true;
@@ -55283,6 +56532,7 @@ void ARedFactionBrowserCharacter::StartCrouchInput()
 
 void ARedFactionBrowserCharacter::StopCrouchInput()
 {
+    VehicleRise = FMath::Max(VehicleRise, 0.0f);
     bDeveloperNoClipDescending = false;
     if (!bDeveloperNoClipEnabled)
     {
@@ -55637,6 +56887,22 @@ bool ARedFactionBrowserCharacter::CaptureDecodedOriginalAISelectedWeapon(
     // ammo, mesh readiness, or a lookup in the evictable global definition cache.
     OutNativeWeaponIndex = NativeSelectedWeaponSlots[bSecondary ? 1 : 0].NativeIndex;
     OutError.Reset();
+    return true;
+}
+
+bool ARedFactionBrowserCharacter::CaptureOriginalProbeWeapon(bool& NoFireThrough, FString& Error) const
+{
+    int32 Index = INDEX_NONE;
+    const auto Inventory = NativeInventoryOwner;
+    const auto Mutation = NativeSelectedWeaponMutationSerial;
+    if (!CaptureDecodedOriginalAISelectedWeapon(false, Index, Error)) return false;
+    if (Index == INDEX_NONE) { NoFireThrough = false; return true; }
+    const auto Source = NativeSelectedWeaponSlots[0].Source;
+    if (!Inventory || !Inventory->Definitions.IsValidIndex(Index) || !Source ||
+        !Source->Matches(Inventory->Source) || Inventory->LifeSerial != NativeSelectedWeaponLifeSerial ||
+        !IsPublishedDecodedAssetSourceCurrent(const_cast<ARedFactionBrowserCharacter*>(this), Inventory->Source) ||
+        NativeInventoryOwner != Inventory || Mutation != NativeSelectedWeaponMutationSerial) return false;
+    NoFireThrough = Inventory->Definitions[Index].bNoFireThrough;
     return true;
 }
 

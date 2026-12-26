@@ -273,6 +273,8 @@ FRedFactionMainMenuModel::FRedFactionMainMenuModel()
         {ERedFactionMainMenuEntry::Save, TEXT("SAVE"), 31, false},
         {ERedFactionMainMenuEntry::Multiplayer, TEXT("MULTI"), 50, true},
         {ERedFactionMainMenuEntry::Options, TEXT("OPTIONS"), 24, true},
+        // Only in the pause menu: straight to the picture settings.
+        {ERedFactionMainMenuEntry::Graphics, TEXT("GRAPHICS"), 24, false},
         {ERedFactionMainMenuEntry::Return, TEXT("RETURN"), 19, false},
         {ERedFactionMainMenuEntry::Extras, TEXT("EXTRAS"), 18, true},
         {ERedFactionMainMenuEntry::Quit, TEXT("QUIT"), 16, true},
@@ -289,8 +291,9 @@ void FRedFactionMainMenuModel::Configure(const bool bHasActiveSession, const boo
     Entries[3].bEnabled = !bHasActiveSession || bMultiplayerRuntime;
     Entries[4].bEnabled = true;
     Entries[5].bEnabled = bHasActiveSession;
-    Entries[6].bEnabled = !bHasActiveSession;
-    Entries[7].bEnabled = true;
+    Entries[6].bEnabled = bHasActiveSession;
+    Entries[7].bEnabled = !bHasActiveSession;
+    Entries[8].bEnabled = true;
     SelectedIndex = FindEnabledIndex(-1, 1);
 }
 
@@ -426,8 +429,9 @@ bool FRedFactionMainMenuModelTest::RunTest(const FString& Parameters)
     FRedFactionMainMenuModel Model;
     TestEqual(TEXT("No-session initial selection is NEW"), Model.GetSelectedIndex(), 0);
     TestFalse(TEXT("SAVE is disabled without a session"), Model.GetEntries()[2].bEnabled);
-    TestFalse(TEXT("RETURN is disabled without a session"), Model.GetEntries()[5].bEnabled);
-    TestEqual(TEXT("EXTRAS occupies the fifth enabled row"), Model.GetEnabledEntryY(6), 58.0f + 61.0f * 4.0f);
+    TestTrue(TEXT("Outside a game the original OPTIONS stands alone"), Model.GetEntries()[4].Label == TEXT("OPTIONS") && !Model.GetEntries()[5].bEnabled);
+    TestFalse(TEXT("RETURN is disabled without a session"), Model.GetEntries()[6].bEnabled);
+    TestEqual(TEXT("EXTRAS occupies the fifth enabled row"), Model.GetEnabledEntryY(7), 58.0f + 61.0f * 4.0f);
     TestEqual(TEXT("Decoded Mars background scroll rate is preserved"), FRedFactionMainMenuModel::BackgroundScrollPixelsPerSecond, 15.0f);
     TestEqual(TEXT("Decoded legal/bootstrap screen minimum is preserved"), FRedFactionMainMenuModel::StartupLegalMinimumSeconds, 3.0f);
     const FVector2D WidescreenScale = FRedFactionMainMenuModel::GetDisplayScale(FVector2D(1280.0, 720.0));
@@ -438,8 +442,11 @@ bool FRedFactionMainMenuModelTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("Active-session initial selection is LOAD"), Model.GetSelectedIndex(), 1);
     TestTrue(TEXT("SAVE is enabled in single-player session"), Model.GetEntries()[2].bEnabled);
     TestFalse(TEXT("MULTI is disabled in single-player session"), Model.GetEntries()[3].bEnabled);
-    TestTrue(TEXT("RETURN is enabled with a session"), Model.GetEntries()[5].bEnabled);
+    TestTrue(TEXT("RETURN is enabled with a session"), Model.GetEntries()[6].bEnabled);
     TestFalse(TEXT("Disabled NEW cannot be selected"), Model.Select(0));
+    TestTrue(TEXT("The pause menu keeps the original OPTIONS"), Model.GetEntries()[4].bEnabled && Model.GetEntries()[4].Label == TEXT("OPTIONS"));
+    TestTrue(TEXT("and leads straight to GRAPHICS"), Model.GetEntries()[5].bEnabled && Model.GetEntries()[5].Label == TEXT("GRAPHICS"));
+    TestTrue(TEXT("Every pause menu row fits the screen"), Model.GetEnabledEntryY(8) + FRedFactionMainMenuModel::RowStepY <= FRedFactionMainMenuModel::LogicalHeight);
 
     Model.Configure(true, true);
     TestTrue(TEXT("MULTI remains enabled in multiplayer runtime"), Model.GetEntries()[3].bEnabled);
@@ -447,7 +454,7 @@ bool FRedFactionMainMenuModelTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("SAVE is disabled in multiplayer runtime"), Model.GetEntries()[2].bEnabled);
     TestEqual(TEXT("Multiplayer initial selection skips to MULTI"), Model.GetSelectedIndex(), 3);
     Model.MovePrevious();
-    TestEqual(TEXT("Reverse selection wraps to QUIT"), Model.GetSelectedIndex(), 7);
+    TestEqual(TEXT("Reverse selection wraps to QUIT"), Model.GetSelectedIndex(), 8);
 
     FRedFactionMenuInputQueue Queue;
     for (uint16 Event = 0; Event < FRedFactionMenuInputQueue::Capacity; ++Event)

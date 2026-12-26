@@ -903,6 +903,24 @@ RedFactionOriginalFacing::FResult ARedFactionBrowserCharacter::CaptureDecodedOri
     return Captured;
 }
 
+bool ARedFactionBrowserCharacter::ReadDecodedOriginalAICachedRoom(int32& OutRoom) const
+{
+    // 486DE0 reads the retained assignment. Once physics can replace it,
+    // a birth receipt alone no longer proves the current COMMON room.
+    const auto Room = NativeConstructorRoomReceipt;
+    const auto Held = NativeFacingOwner;
+    uint64 Attempt = 0;
+    bool Active = false;
+    if (!Room || !Room->bRoomKnown || Room->bNativeRejected || !Held || !Held->bBirthPhaseKnown ||
+        Room->SourceUid != PreviewEnemySourceEntityUid || !Held->Level.IsValid() ||
+        Room->Level != Held->Level || !Held->Level->IsNativeConstructorRoomReceiptCurrent(*Room) ||
+        !GetNativeFacingPhysicalPhase(Held->World.Get(), Attempt, Active) || Active ||
+        Attempt != Held->BirthPhysicalAttempt || NativeFacingOwner != Held || NativeConstructorRoomReceipt != Room)
+        return false;
+    OutRoom = Room->RoomIndex;
+    return true;
+}
+
 RedFactionOriginalFacing::FResult ARedFactionBrowserCharacter::CaptureDecodedOriginalAICommonPositionRF(
     FVector3f& OutPosition, uint64* OutPhysicalAttempt) const
 {

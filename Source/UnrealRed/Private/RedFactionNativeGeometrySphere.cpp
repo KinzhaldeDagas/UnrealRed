@@ -428,6 +428,28 @@ bool IsRedFactionNativeGeometryPickupSegmentObstructed(
     return !IsRedFactionNativeGeometrySphereClearInternal(Scene, Start, End, 0.0f, RedFactionNativeGeometrySpherePrivate::EQuery::Pickup);
 }
 
+bool QueryRedFactionMode12Cover(const TSharedPtr<const FRedFactionNativeGeometryScene>& Scene,
+    const FVector3f& Start, const FVector3f& End, bool& Blocked, FString& Error, uint32 Mask)
+{
+    // 405E00 -> 4D0220(17,NULL) -> 4D0590. Both inputs are already solid-local.
+    // Trace preserves the alpha requirement on face80, including unavailability.
+    FRedFactionNativeGeometrySphereQuery Query;
+    Query.Start = Start;
+    Query.Delta = End - Start;
+    // Both 4025D0 masks add internal 400, an additional rejection
+    // predicate. Without the face owner only a miss of this superset is conclusive.
+    if (Mask != 17 && Mask != 0x21 && Mask != 0x27) return false;
+    Query.Flags = (Mask == 17 ? 0x101u : Mask == 0x27 ? 0x61u : 1u) | 4u;
+    FRedFactionNativeGeometryFaceCache Cache;
+    FRedFactionNativeGeometrySphereContact Hit;
+    if (TraceRedFactionNativeGeometrySphere(Scene, Query, true, Cache, Hit, Error) !=
+        ERedFactionNativeGeometrySweepStatus::Ready) return false;
+    if (Mask != 17 && Hit.HitCount > 0)
+    { Error = TEXT("Probe hit requires the native GeoMod face owner type and byte 152."); return false; }
+    Blocked = Hit.HitCount > 0;
+    return true;
+}
+
 bool IsRedFactionNativeGeometrySightSegmentObstructed(
     const FRedFactionNativeGeometryScene& Scene, const FVector3f& Start,
     const FVector3f& End)

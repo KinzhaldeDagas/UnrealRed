@@ -1,6 +1,11 @@
 #include "RedFactionImportedLevelActor.h"
+#include "RedFactionLevelMeshComponent.h"
+#include "RedFactionSky.h"
+#include "Sound/SoundAttenuation.h"
+#include "RedFactionPushRegion.h"
 #include "RedFactionRealLevelTestFixture.h"
 #include "RedFactionNativeMissionImportLease.h"
+#include "RedFactionLampHalo.h"
 #include "RedFactionMovingGeometryActor.h"
 #include "RedFactionProjectedShadowAdmission.h"
 
@@ -60,11 +65,16 @@
 #include "ProceduralMeshComponent.h"
 #include "RedFactionImportLibrary.h"
 #include "RedFactionBrowserCharacter.h"
+#include "RedFactionCaptureTheFlag.h"
 #include "RedFactionBurnWorldSubsystem.h"
 #include "RedFactionBrowserPlayerController.h"
 #include "RedFactionGlassShardActor.h"
 #include "RedFactionGlobalSoundRuntime.h"
 #include "RedFactionImportedMeshActor.h"
+#include "RedFactionSecurityMonitorComponent.h"
+#include "RedFactionSecurityCameraActor.h"
+#include "RedFactionCreatureActor.h"
+#include "RedFactionVehicleActor.h"
 #include "RedFactionInstallSubsystem.h"
 #include "RedFactionVirtualFileSourceIdentity.h"
 #include "RedFactionMultiplayerState.h"
@@ -74,6 +84,7 @@
 #include "RedFactionUnrealGeoProjection.h"
 #include "RedFactionUnrealGeoStructuralCollapse.h"
 #include "RedFactionWeaponGeomod.h"
+#include "RedFactionBlood.h"
 #include "RedFactionWeaponImpactDecalActor.h"
 #include "RedFactionWeaponPickupActor.h"
 #include "RedFactionWeaponParticleFxActor.h"
@@ -3949,12 +3960,99 @@ namespace
             : WorldPosition;
     }
 
+    bool HasValidRoomBounds(const FRedFactionRoomGeometry& Room);
+
+    // A light mounted flush on a wall burns a white spot into it. Its source
+    // moves into the room, but never past the middle between two walls.
+    FVector ResolveUnrealLightPosition(
+        const TArray<FRedFactionRoomGeometry>& Rooms, const FVector& Position, const float Clearance)
+    {
+        if (Clearance <= 0.0f) return Position;
+        TArray<TArray<FVector, TInlineAllocator<8>>> Walls;
+        const FBox Reach = FBox(Position, Position).ExpandBy(Clearance * 2.0);
+        for (const FRedFactionRoomGeometry& Room : Rooms)
+        {
+            if (Room.bSkyRoom || !HasValidRoomBounds(Room) || !FBox(Room.BoundsMin, Room.BoundsMax).Intersect(Reach)) continue;
+            for (const FRedFactionSourcePolygon& Polygon : Room.SourcePolygons)
+                if (Polygon.bRfSurfaceRenderable && !Polygon.bShowSky && Polygon.Positions.Num() >= 3 &&
+                    FBox(Polygon.Positions).Intersect(Reach)) Walls.Emplace(Polygon.Positions);
+        }
+        const auto Nearest = [&Walls](const FVector& Point, FVector& OutAway)
+        {
+            double Best = TNumericLimits<double>::Max();
+            for (const auto& Wall : Walls)
+                for (int32 Corner = 2; Corner < Wall.Num(); ++Corner)
+                {
+                    const FVector Offset = Point - FMath::ClosestPointOnTriangleToPoint(Point, Wall[0], Wall[Corner - 1], Wall[Corner]);
+                    if (Offset.SizeSquared() >= Best) continue;
+                    Best = Offset.SizeSquared();
+                    OutAway = Offset;
+                }
+            return Best == TNumericLimits<double>::Max() ? Best : FMath::Sqrt(Best);
+        };
+        FVector Point = Position;
+        FVector Away = FVector::ZeroVector;
+        double Distance = Nearest(Point, Away);
+        for (int32 Step = 0; Step < 12 && Distance < Clearance; ++Step)
+        {
+            // On the wall itself neither side is known.
+            if (Distance < 0.5) break;
+            const FVector Next = Point + Away / Distance * FMath::Min(Clearance - Distance, 10.0);
+            FVector NextAway = FVector::ZeroVector;
+            const double NextDistance = Nearest(Next, NextAway);
+            if (NextDistance <= Distance) break;
+            Point = Next;
+            Away = NextAway;
+            Distance = NextDistance;
+        }
+        return Point;
+    }
+
+    // Tube lights of the original may run through floors and ceilings, where a
+    // physical source would burn a spot. Both ends stop clear of the surfaces.
+    void TrimUnrealTubeLight(
+        const TArray<FRedFactionRoomGeometry>& Rooms, const float Clearance, FVector& InOutCenter, const FVector& Direction, float& InOutLength)
+    {
+        if (Clearance <= 0.0f || InOutLength <= 0.0f) return;
+        const double Half = InOutLength * 0.5;
+        double Ends[2] = {Half, Half};
+        const FVector Reach = Direction * (Half + Clearance);
+        const FBox Bounds = FBox(TArray<FVector>{InOutCenter - Reach, InOutCenter + Reach}).ExpandBy(1.0);
+        for (const FRedFactionRoomGeometry& Room : Rooms)
+        {
+            if (Room.bSkyRoom || !HasValidRoomBounds(Room) || !FBox(Room.BoundsMin, Room.BoundsMax).ExpandBy(1.0).Intersect(Bounds)) continue;
+            for (const FRedFactionSourcePolygon& Polygon : Room.SourcePolygons)
+            {
+                if (!Polygon.bRfSurfaceRenderable || Polygon.bShowSky) continue;
+                for (int32 Corner = 2; Corner < Polygon.Positions.Num(); ++Corner)
+                    for (const int32 End : {0, 1})
+                    {
+                        const FVector Target = InOutCenter + (End == 0 ? -Reach : Reach);
+                        FVector Hit, Normal;
+                        if (FMath::SegmentTriangleIntersection(InOutCenter, Target,
+                                Polygon.Positions[0], Polygon.Positions[Corner - 1], Polygon.Positions[Corner], Hit, Normal))
+                            Ends[End] = FMath::Min(Ends[End], FVector::Dist(InOutCenter, Hit) - Clearance);
+                    }
+            }
+        }
+        if (Ends[0] + Ends[1] < 0.0)
+        {
+            // Too little room for both: a point halfway between the surfaces.
+            InOutCenter += Direction * ((Ends[1] - Ends[0]) * 0.5);
+            InOutLength = 0.0f;
+            return;
+        }
+        InOutCenter += Direction * ((Ends[1] - Ends[0]) * 0.5);
+        InOutLength = static_cast<float>(Ends[0] + Ends[1]);
+    }
+
     void ApplyImportedRuntimeLightTransform(
         AActor& LightActor,
         USceneComponent* LevelMesh,
         const FRedFactionLevelLight& SourceLight,
         const bool bUseUnrealGraphicsPipeline,
-        const FRotator& RuntimeLightRotation)
+        const FRotator& RuntimeLightRotation,
+        const FVector& UnrealPosition)
     {
         if (bUseUnrealGraphicsPipeline && LevelMesh)
         {
@@ -3962,7 +4060,7 @@ namespace
             {
                 LightActor.AttachToComponent(LevelMesh, FAttachmentTransformRules::KeepRelativeTransform);
             }
-            LightActor.SetActorRelativeLocation(SourceLight.Position);
+            LightActor.SetActorRelativeLocation(UnrealPosition);
             LightActor.SetActorRelativeRotation(RuntimeLightRotation);
         }
         else
@@ -4022,6 +4120,39 @@ namespace
             0.0f,
             Shape.SourceRadiusCentimeters);
         return Shape;
+    }
+
+    // How far a light can be seen to reach, at most its imported reach.
+    float ResolveRuntimeLightVisibleReach(
+        const float ImportedReach,
+        const float Intensity,
+        const FColor& Color,
+        const FRedFactionGraphicsPipelineProfile& PipelineProfile)
+    {
+        const float Reach = FMath::Max(ImportedReach, 1.0f);
+        if (!PipelineProfile.bUseInverseSquaredRuntimeLightFalloff ||
+            PipelineProfile.RuntimeLightInvisibleIlluminance <= 0.0f)
+        {
+            return Reach;
+        }
+        const float Peak = FMath::Max(Intensity, 0.0f) * FMath::Max3(Color.R, Color.G, Color.B) / 255.0f;
+        return FMath::Clamp(FMath::Sqrt(Peak / PipelineProfile.RuntimeLightInvisibleIlluminance), 1.0f, Reach);
+    }
+
+    // Widens a light again that a script made brighter than when it was placed.
+    void GrowRuntimeLightReach(
+        ULightComponent& Light,
+        const FColor& Color,
+        const float ImportedReach,
+        const FRedFactionGraphicsPipelineProfile& PipelineProfile)
+    {
+        ULocalLightComponent* const Local = Cast<ULocalLightComponent>(&Light);
+        if (!Local) return;
+        const float Reach = ResolveRuntimeLightVisibleReach(ImportedReach, Local->Intensity, Color, PipelineProfile);
+        // Never shrinks, so a flickering light does not refresh every frame.
+        if (Reach <= Local->AttenuationRadius + 1.0f) return;
+        Local->SetAttenuationRadius(Reach);
+        Local->MarkRenderStateDirty();
     }
 
     float ResolveRuntimeLightDistanceFadeRange(
@@ -4212,6 +4343,23 @@ namespace
         return Result;
     }
 
+    int32 ResolveRfOriginalWorldReceiverRoomIndex(
+        const TArray<FRedFactionRoomGeometry>& Rooms,
+        const FVector& Position);
+
+    // Unreal shares the retail liquid-room rule. ViewLocation is level space.
+    FRfOriginalViewFogSettings ResolveUnrealViewLiquidFog(
+        const FRedFactionLevelProperties& LevelProperties,
+        const TArray<FRedFactionRoomGeometry>& Rooms,
+        const FVector& ViewLocation)
+    {
+        return ResolveRfOriginalViewFogSettings(
+            LevelProperties,
+            Rooms,
+            ResolveRfOriginalWorldReceiverRoomIndex(Rooms, ViewLocation),
+            ViewLocation);
+    }
+
     bool ShouldFinalizeImportedPipelineLighting(
         const ERedFactionGraphicsPipeline RequestedPipeline,
         const bool bMaterialRefreshSucceeded)
@@ -4348,7 +4496,7 @@ namespace
         Settings.AutoExposureBias = ExposureCompensation;
         Settings.bOverride_AutoExposureMinBrightness = true;
         Settings.AutoExposureMinBrightness =
-            bUseExtendedAutoExposureRange ? -4.0f : 0.03f;
+            bUseExtendedAutoExposureRange ? -1.0f : 0.03f;
         Settings.bOverride_AutoExposureMaxBrightness = true;
         Settings.AutoExposureMaxBrightness =
             bUseExtendedAutoExposureRange ? 10.0f : 8.0f;
@@ -4371,6 +4519,104 @@ namespace
         Settings.LocalExposureDetailStrength = 1.0f;
         Settings.bOverride_LocalExposureBlurredLuminanceBlend = true;
         Settings.LocalExposureBlurredLuminanceBlend = 0.50f;
+    }
+
+    // Unreal keeps its lighting but shows colour the way Original does: no film
+    // curve, gamut or blue shifts, vignette or local contrast reshaping.
+    constexpr float SourceGradeContrast = 1.2f;
+    constexpr float SourceGradeSaturation = 1.1f;
+
+    // The grade works on ACEScg colours.
+    FVector3f ToAcesCg(const FLinearColor& C)
+    {
+        return FVector3f(
+            0.6131f * C.R + 0.3395f * C.G + 0.0474f * C.B,
+            0.0702f * C.R + 0.9164f * C.G + 0.0134f * C.B,
+            0.0206f * C.R + 0.1096f * C.G + 0.8698f * C.B);
+    }
+
+    FLinearColor FromAcesCg(const FVector3f& C)
+    {
+        return FLinearColor(
+            1.7051f * C.X - 0.6218f * C.Y - 0.0833f * C.Z,
+            -0.1303f * C.X + 1.1408f * C.Y - 0.0105f * C.Z,
+            -0.0240f * C.X - 0.1290f * C.Y + 1.1530f * C.Z);
+    }
+
+    float AcesCgLuminance(const FVector3f& C)
+    {
+        return 0.2722f * C.X + 0.6741f * C.Y + 0.0537f * C.Z;
+    }
+
+    // What the grade does to the tint of a colour, whatever the exposure.
+    FLinearColor ApplySourceGradeTint(const FLinearColor& Color)
+    {
+        const FVector3f In = ToAcesCg(Color);
+        const float Grey = AcesCgLuminance(In);
+        const auto Channel = [Grey](const float V)
+        {
+            return FMath::Pow(FMath::Max(Grey + (V - Grey) * SourceGradeSaturation, 0.0f), SourceGradeContrast);
+        };
+        return FromAcesCg(FVector3f(Channel(In.X), Channel(In.Y), Channel(In.Z)));
+    }
+
+    // Fog is a flat colour stored in the level, not a lit surface. The grade
+    // would take the last blue out of a yellow fog, so hand it a colour of the
+    // same brightness that the grade turns into the stored tint.
+    FLinearColor ResolveGradeCompensatedFogColor(const FLinearColor& Stored)
+    {
+        const float Luminance = Stored.GetLuminance();
+        if (Luminance <= KINDA_SMALL_NUMBER) return Stored;
+        const FVector3f Target = ToAcesCg(Stored);
+        const auto Uncontrast = [](const float V) { return FMath::Pow(FMath::Max(V, 0.0f), 1.0f / SourceGradeContrast); };
+        FVector3f Out(Uncontrast(Target.X), Uncontrast(Target.Y), Uncontrast(Target.Z));
+        const float Grey = AcesCgLuminance(Out);
+        Out = FVector3f(Grey) + (Out - FVector3f(Grey)) / SourceGradeSaturation;
+        FLinearColor Result = FromAcesCg(Out);
+        Result = FLinearColor(FMath::Max(Result.R, 0.0f), FMath::Max(Result.G, 0.0f), FMath::Max(Result.B, 0.0f));
+        Result *= Luminance / FMath::Max(Result.GetLuminance(), KINDA_SMALL_NUMBER);
+        Result.A = Stored.A;
+        return Result;
+    }
+
+    // Sunlight crosses the fog above the ground before it reaches it.
+    float ResolveSunTransmissionThroughFog(const float FogDensity)
+    {
+        constexpr float FogAboveGroundCentimeters = 6000.0f;
+        return FMath::Pow(2.0f, -FMath::Max(FogDensity, 0.0f) * FogAboveGroundCentimeters / 1000.0f);
+    }
+
+    void ConfigureUnrealSourceColorGrade(FPostProcessSettings& Settings)
+    {
+        Settings.bOverride_ToneCurveAmount = true;
+        Settings.ToneCurveAmount = 0.0f;
+        Settings.bOverride_ExpandGamut = true;
+        Settings.ExpandGamut = 0.0f;
+        Settings.bOverride_BlueCorrection = true;
+        Settings.BlueCorrection = 0.0f;
+        Settings.bOverride_VignetteIntensity = true;
+        Settings.VignetteIntensity = 0.0f;
+        Settings.bOverride_LocalExposureHighlightContrastScale = true;
+        Settings.LocalExposureHighlightContrastScale = 1.0f;
+        Settings.bOverride_LocalExposureShadowContrastScale = true;
+        Settings.LocalExposureShadowContrastScale = 1.0f;
+
+        // Fitted to four pictures of the 2001 game taken from the same spots:
+        // deeper shadows, brighter lamp light and fuller colours. Highlights
+        // get less of it, so that daylight keeps its detail. Any more contrast
+        // darkens dim rooms such as dm02.
+        Settings.bOverride_ColorContrast = true;
+        Settings.ColorContrast = FVector4(1.0, 1.0, 1.0, SourceGradeContrast);
+        Settings.bOverride_ColorGain = true;
+        Settings.ColorGain = FVector4(1.0, 1.0, 1.0, 1.4);
+        Settings.bOverride_ColorSaturation = true;
+        Settings.ColorSaturation = FVector4(1.0, 1.0, 1.0, SourceGradeSaturation);
+        Settings.bOverride_ColorCorrectionHighlightsMin = true;
+        Settings.ColorCorrectionHighlightsMin = 0.5f;
+        Settings.bOverride_ColorGainHighlights = true;
+        Settings.ColorGainHighlights = FVector4(1.0, 1.0, 1.0, 0.92);
+        Settings.bOverride_ColorContrastHighlights = true;
+        Settings.ColorContrastHighlights = FVector4(1.0, 1.0, 1.0, 0.92);
     }
 
     bool AreModernEnvironmentPresentationStatesNearlyEqual(
@@ -7140,7 +7386,8 @@ namespace
             Kind == ERedFactionLevelEventKind::DropWeapon ||
             Kind == ERedFactionLevelEventKind::RemoveObject ||
             Kind == ERedFactionLevelEventKind::PlayAnimation ||
-            Kind == ERedFactionLevelEventKind::WhenDead || Kind == ERedFactionLevelEventKind::Alarm;
+            Kind == ERedFactionLevelEventKind::WhenDead || Kind == ERedFactionLevelEventKind::Alarm ||
+            IsRedFactionMissionEffectKind(Kind);
     }
 
     bool TryNormalizeImportedLevelTransitionToken(
@@ -7267,7 +7514,11 @@ namespace
         FString& OutError,
         const bool bForward,
         TMap<int64, FRedFactionRuntimeSwitchState>* SwitchPreview,
-        TArray<TPair<int32, bool>>* OwnerVisits)
+        TArray<TPair<int32, bool>>* OwnerVisits,
+        // Everything else the level knows by UID. Generic completion enables
+        // triggers and ignores the rest. Passing this also means that an event
+        // type without a runtime is skipped instead of failing the graph.
+        const TSet<int64>* KnownTargetUids)
     {
         if (!Events.IsValidIndex(EventIndex))
         {
@@ -7395,7 +7646,8 @@ namespace
             Event.Kind != ERedFactionLevelEventKind::RemoveObject &&
             Event.Kind != ERedFactionLevelEventKind::PlayAnimation &&
             Event.Kind != ERedFactionLevelEventKind::PushRegionState &&
-            Event.Kind != ERedFactionLevelEventKind::WhenDead && Event.Kind != ERedFactionLevelEventKind::Alarm)
+            Event.Kind != ERedFactionLevelEventKind::WhenDead && Event.Kind != ERedFactionLevelEventKind::Alarm &&
+            !IsRedFactionMissionEffectKind(Event.Kind))
         {
             OutError = FString::Printf(
                 TEXT("Mission-event uid=%lld has no forward target."),
@@ -7426,6 +7678,8 @@ namespace
             Event.Kind == ERedFactionLevelEventKind::RemoveObject ||
             Event.Kind == ERedFactionLevelEventKind::ReverseMover ||
             Event.Kind == ERedFactionLevelEventKind::ModifyRotatingMover)) return true;
+        // Type 69 reads navigation point IDs, which are not object IDs.
+        if (Event.Kind == ERedFactionLevelEventKind::EnableNavpoint) return true;
         if (ActiveEventIndices.Contains(EventIndex))
         {
             OutError = FString::Printf(
@@ -7452,7 +7706,8 @@ namespace
                 // particle / bolt / ambient / light precedence. They are never
                 // graph edges, even when an event shares an auxiliary UID.
                 // Production admission additionally validates concrete owners.
-                if (!bTargetsImportedEntity && !bTargetsRuntimeLight)
+                if (!bTargetsImportedEntity && !bTargetsRuntimeLight &&
+                    !(KnownTargetUids && KnownTargetUids->Contains(TargetUid)))
                 {
                     OutError = FString::Printf(TEXT("Remove_Object uid=%lld has an unsupported owner uid=%lld."),
                         static_cast<long long>(Event.EventUid), static_cast<long long>(TargetUid));
@@ -7464,10 +7719,14 @@ namespace
             // forwards them as graph edges. Unresolved IDs are retail no-ops.
             if (Event.Kind == ERedFactionLevelEventKind::ReverseMover ||
                 Event.Kind == ERedFactionLevelEventKind::ModifyRotatingMover) continue;
+            // The effect handlers accept any owner and skip what they cannot
+            // use. Only events are followed further.
+            if (IsRedFactionMissionEffectKind(Event.Kind) && !bTargetsNestedEvent) continue;
             // Invert uses event -> trigger -> mover -> ambient resolution.
             // Other common types, direct lights and unresolved UIDs are no-ops.
             if ((!bForward || Event.Kind == ERedFactionLevelEventKind::Invert || Event.Kind == ERedFactionLevelEventKind::MakeInvulnerable || Event.Kind == ERedFactionLevelEventKind::UnHide || Event.Kind == ERedFactionLevelEventKind::PushRegionState || Event.Kind == ERedFactionLevelEventKind::IgniteEntity) && !bTargetsNestedEvent) continue;
-            if (bForward && TargetDomainCount > 1 && Event.Kind != ERedFactionLevelEventKind::Invert && Event.Kind != ERedFactionLevelEventKind::MakeInvulnerable && Event.Kind != ERedFactionLevelEventKind::UnHide && Event.Kind != ERedFactionLevelEventKind::PushRegionState && Event.Kind != ERedFactionLevelEventKind::IgniteEntity && Event.Kind != ERedFactionLevelEventKind::Alarm)
+            if (bForward && TargetDomainCount > 1 && Event.Kind != ERedFactionLevelEventKind::Invert && Event.Kind != ERedFactionLevelEventKind::MakeInvulnerable && Event.Kind != ERedFactionLevelEventKind::UnHide && Event.Kind != ERedFactionLevelEventKind::PushRegionState && Event.Kind != ERedFactionLevelEventKind::IgniteEntity && Event.Kind != ERedFactionLevelEventKind::Alarm &&
+                !IsRedFactionMissionEffectKind(Event.Kind))
             {
                 OutError = FString::Printf(
                     TEXT("Mission-event uid=%lld has ambiguous target uid=%lld across event, light, entity, or mover identity domains."),
@@ -7510,6 +7769,8 @@ namespace
                 }
             }
             if (bTargetsMover && !bTargetsNestedEvent) continue;
+            if (KnownTargetUids && !bTargetsRuntimeLight && !bTargetsNestedEvent && KnownTargetUids->Contains(TargetUid)) continue;
+            if (KnownTargetUids && bTargetsNestedEvent && !IsSupportedImportedMissionEventKind(Events[*NestedEventIndex].Kind)) continue;
             if (!bTargetsNestedEvent && !bTargetsRuntimeLight)
             {
                 OutError = FString::Printf(
@@ -7555,7 +7816,7 @@ namespace
                     InOutLoadLevelNodeCount,
                     InOutMessageNodeCount,
                     OutError,
-                    bTargetForward, NestedSwitchPreview, OwnerVisits))
+                    bTargetForward, NestedSwitchPreview, OwnerVisits, KnownTargetUids))
             {
                 return false;
             }
@@ -7578,7 +7839,8 @@ namespace
         const TSet<int64>* AdmittedMoverUids = nullptr,
         const bool bForward = true,
         TMap<int64, FRedFactionRuntimeSwitchState>* SwitchPreview = nullptr,
-        TArray<TPair<int32, bool>>* OwnerVisits = nullptr)
+        TArray<TPair<int32, bool>>* OwnerVisits = nullptr,
+        const TSet<int64>* KnownTargetUids = nullptr)
     {
         const TSet<int64> EmptyMoverUids;
         TSet<int32> ActiveEventIndices;
@@ -7599,7 +7861,7 @@ namespace
             LoadLevelNodeCount,
             MessageNodeCount,
             OutError,
-            bForward, SwitchPreview, OwnerVisits);
+            bForward, SwitchPreview, OwnerVisits, KnownTargetUids);
         if (OutLoadLevelNodeCount)
         {
             *OutLoadLevelNodeCount = LoadLevelNodeCount;
@@ -16557,7 +16819,7 @@ bool FRedFactionImportedEnvironmentPolicyTest::RunTest(const FString& Parameters
             UnrealExposureSettings.bOverride_AutoExposureMaxBrightness != 0 &&
             FMath::IsNearlyEqual(
                 UnrealExposureSettings.AutoExposureMinBrightness,
-                -4.0f) &&
+                -1.0f) &&
             FMath::IsNearlyEqual(
                 UnrealExposureSettings.AutoExposureMaxBrightness,
                 10.0f));
@@ -16744,13 +17006,13 @@ bool FRedFactionImportedEnvironmentPolicyTest::RunTest(const FString& Parameters
             FRedFactionGraphicsPipelineProfile::ForPipeline(
                 ERedFactionGraphicsPipeline::Unreal));
     TestTrue(
-        TEXT("Unreal derives a fixture-sized 25 cm source from a 20 m mathematical point light"),
-        FMath::IsNearlyEqual(UnrealSourceShape.SourceRadiusCentimeters, 25.0f));
+        TEXT("Unreal derives a fixture-sized 40 cm source from a 20 m mathematical point light"),
+        FMath::IsNearlyEqual(UnrealSourceShape.SourceRadiusCentimeters, 40.0f));
     TestTrue(
         TEXT("Unreal derives a bounded soft-source penumbra"),
         FMath::IsNearlyEqual(
             UnrealSourceShape.SoftSourceRadiusCentimeters,
-            8.75f));
+            38.0f));
 
     const FRuntimeLightSourceShape OriginalSourceShape =
         ResolveRuntimeLightSourceShape(
@@ -16779,6 +17041,29 @@ bool FRedFactionImportedEnvironmentPolicyTest::RunTest(const FString& Parameters
         TEXT("Original compatibility lights retain a hard draw-distance boundary"),
         FMath::IsNearlyZero(
             ResolveRuntimeLightDistanceFadeRange(5000.0f, OriginalProfile)));
+
+    TestTrue(
+        TEXT("A faint Unreal light ends where it can no longer be seen"),
+        FMath::IsNearlyEqual(
+            ResolveRuntimeLightVisibleReach(3000.0f, 500.0f, FColor::White, UnrealProfile), 1000.0f, 1.0f));
+    TestEqual(
+        TEXT("A strong Unreal light keeps its imported reach"),
+        ResolveRuntimeLightVisibleReach(700.0f, 9800.0f, FColor::White, UnrealProfile), 700.0f);
+    TestEqual(
+        TEXT("Original lights always keep their imported reach"),
+        ResolveRuntimeLightVisibleReach(3000.0f, 500.0f, FColor::White, OriginalProfile), 3000.0f);
+    {
+        UPointLightComponent* const Flicker = NewObject<UPointLightComponent>();
+        Flicker->SetMobility(EComponentMobility::Movable);
+        Flicker->SetAttenuationRadius(1000.0f);
+        Flicker->SetIntensity(50.0f);
+        GrowRuntimeLightReach(*Flicker, FColor::White, 3000.0f, UnrealProfile);
+        TestEqual(TEXT("A light that dims keeps its reach"), Flicker->AttenuationRadius, 1000.0f);
+        Flicker->SetIntensity(20000.0f);
+        GrowRuntimeLightReach(*Flicker, FColor::White, 3000.0f, UnrealProfile);
+        TestEqual(TEXT("A light switched on brightly reaches its full imported range"),
+            Flicker->AttenuationRadius, 3000.0f);
+    }
 
     TArray<FRedFactionRoomGeometry> EnvironmentRooms;
     EnvironmentRooms.SetNum(4);
@@ -17277,9 +17562,38 @@ bool FRedFactionModernImportedLightPlacementTest::RunTest(const FString& Paramet
     Level->bUseVolumetricFogForImportedLevels = false;
     Level->bUseRealTimeSkyCapture = false;
     Level->MaxRuntimeLights = 3;
-    TestEqual(TEXT("The explicit default shadow budget is eight"), Level->MaxShadowedRuntimeLights, 8);
+    TestEqual(TEXT("The explicit default shadow budget is sixty-four"), Level->MaxShadowedRuntimeLights, 64);
     TestEqual(TEXT("Large explicit budgets are no longer density-capped at nine"),
         ResolveImportedRuntimeShadowBudget(true, 64, 12), 12);
+    {
+        TArray<FRedFactionRoomGeometry> Rooms;
+        FRedFactionRoomGeometry& Room = Rooms.AddDefaulted_GetRef();
+        Room.BoundsMin = FVector(-500.0, -500.0, 0.0);
+        Room.BoundsMax = FVector(500.0, 500.0, 300.0);
+        for (const double Height : {0.0, 300.0})
+            Room.SourcePolygons.AddDefaulted_GetRef().Positions = {
+                FVector(-500.0, -500.0, Height), FVector(500.0, -500.0, Height),
+                FVector(500.0, 500.0, Height), FVector(-500.0, 500.0, Height)};
+        TestTrue(TEXT("A ceiling lamp's light source hangs clear of the ceiling"),
+            ResolveUnrealLightPosition(Rooms, FVector(0.0, 0.0, 295.0), 100.0f).Equals(FVector(0.0, 0.0, 200.0), 0.1));
+        FVector TubeCenter(0.0, 0.0, 200.0);
+        float TubeLength = 400.0f;
+        TrimUnrealTubeLight(Rooms, 100.0f, TubeCenter, FVector::UpVector, TubeLength);
+        TestTrue(TEXT("A tube through floor and ceiling ends clear of both"),
+            TubeCenter.Equals(FVector(0.0, 0.0, 150.0), 0.1) && FMath::IsNearlyEqual(TubeLength, 100.0f, 0.1f));
+        TubeCenter = FVector(0.0, 0.0, 150.0);
+        TubeLength = 60.0f;
+        TrimUnrealTubeLight(Rooms, 100.0f, TubeCenter, FVector::ForwardVector, TubeLength);
+        TestTrue(TEXT("A free tube keeps its place and length"),
+            TubeCenter.Equals(FVector(0.0, 0.0, 150.0), 0.1) && FMath::IsNearlyEqual(TubeLength, 60.0f, 0.1f));
+        TestTrue(TEXT("A free light stays where the level put it"),
+            ResolveUnrealLightPosition(Rooms, FVector(0.0, 0.0, 150.0), 100.0f).Equals(FVector(0.0, 0.0, 150.0), 0.1));
+        Room.SourcePolygons[1].Positions = {
+            FVector(-500.0, -500.0, 120.0), FVector(500.0, -500.0, 120.0),
+            FVector(500.0, 500.0, 120.0), FVector(-500.0, 500.0, 120.0)};
+        const double Low = ResolveUnrealLightPosition(Rooms, FVector(0.0, 0.0, 115.0), 100.0f).Z;
+        TestTrue(TEXT("In a low passage the light stays between both sides"), Low > 45.0 && Low < 75.0);
+    }
     Level->MaxShadowedRuntimeLights = 0;
     Level->ImportedLevel.LogicalFileName = TEXT("modern_light_placement_fixture.rfl");
     Level->ImportedLevel.LevelProperties.bIsValid = true;
@@ -18501,6 +18815,11 @@ bool FRedFactionChangingLightRuntimeTest::RunTest(const FString& Parameters)
         TriangleLightMasks[0][0],
         MAX_uint32);
     FRedFactionLevelLight SmallDeltaLight = ChangingLight;
+    // The shared light was switched to stepped mode above; this case needs
+    // interpolation. A quarter of the way from slot 9 (1.0) to slot 6 is
+    // half an epsilon.
+    SmallDeltaLight.RawProfileIntensityMode = 3;
+    SmallDeltaLight.bInterpolateChangingIntensity = true;
     SmallDeltaLight.RawParameters[6] = 1.0002f;
     SmallDeltaLight.RawParameters[9] = 1.0f;
     FRedFactionRuntimeLightState SmallDeltaState;
@@ -19734,10 +20053,9 @@ bool FRedFactionMissionWhenDeadTargetsTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("Zero-life clutter still blocks during corpse delay"), Level->FiredWhenDeadEventUids.Contains(602));
     {
         TGuardValue<uint64> FrameGuard(GFrameCounter, GFrameCounter);
-        ++GFrameCounter; Fixture.World->GetTimerManager().Tick(0.0f);
-        ++GFrameCounter; Fixture.World->GetTimerManager().Tick(0.05f);
+        ++GFrameCounter; Level->ClutterExplosionClock.Advance(0.05f); Delayed->UpdateDecodedClutterDeath();
         TestFalse(TEXT("Fifty milliseconds does not retire delayed clutter"), Delayed->bCombatDestroyed);
-        ++GFrameCounter; Fixture.World->GetTimerManager().Tick(0.03f);
+        ++GFrameCounter; Level->ClutterExplosionClock.Advance(0.03f); Delayed->UpdateDecodedClutterDeath();
     }
     TestTrue(TEXT("Timer commits the corpse visual transition"), Delayed->bCombatDestroyed);
     TestTrue(TEXT("Corpse visual remains on the UE actor"), IsValid(Delayed) && !Delayed->VirtualMeshFileName.IsEmpty());
@@ -19760,12 +20078,70 @@ bool FRedFactionMissionWhenDeadTargetsTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("Both clutter monitor paths forwarded once"), Level->RuntimeMissionStatePayload.SwitchStates[0].ActivationCount, 3);
     Level->RegisterImportedClutterCommonObject(Delayed);
     TestTrue(TEXT("Re-registering corpse presentation cannot revive its old handle"), Level->ImportedClutterCommonObjects.FindChecked(501).bRetired);
+
+    // A trigger runs the links it can run and skips the rest.
+    AddEvent(1001, ERedFactionLevelEventKind::Other, {});
+    TriggerState.bExhausted = false;
+    TriggerState.bForwardDisabled = false;
+    TriggerState.CooldownRemainingSeconds = 0;
+    ++GFrameCounter;
+    const auto SwitchCount = [Level]() { return Level->RuntimeMissionStatePayload.SwitchStates[0].ActivationCount; };
+    auto SetLinks = [Level, InteractionIndex](TArray<int32> Links)
+    {
+        Level->ImportedLevel.Triggers[0].LinkedIds = Links;
+        Level->SceneInteractions[InteractionIndex].LinkedIds.Reset();
+        for (const int32 Link : Links) Level->SceneInteractions[InteractionIndex].LinkedIds.Add(Link);
+    };
+    SetLinks({1001, 1000});
+    int32 Before = SwitchCount(), Activations = TriggerState.ActivationCount;
+    TestTrue(TEXT("An unsupported link does not veto its sibling"),
+        Level->ActivateImportedTriggerMissionLinks(InteractionIndex, Occupant, false));
+    TestEqual(TEXT("The supported link ran once"), SwitchCount(), Before + 1);
+    TestEqual(TEXT("A partial activation is committed"), TriggerState.ActivationCount, Activations + 1);
+    TestTrue(TEXT("The skipped link is reported once"), Level->ReportedUnsupportedTriggerLinks.Contains(TPair<int64, int64>(701, 1001)));
+    SetLinks({1001});
+    TriggerState.CooldownRemainingSeconds = 0;
+    ++GFrameCounter;
+    TestFalse(TEXT("A trigger with nothing to run does not activate"),
+        Level->ActivateImportedTriggerMissionLinks(InteractionIndex, Occupant, false));
+    TestEqual(TEXT("It also keeps its activation"), TriggerState.ActivationCount, Activations + 1);
+    TestTrue(TEXT("It is not validated again every frame"), Level->UnsupportedTriggerRetryTimes.Contains(0));
+    Level->UnsupportedTriggerRetryTimes.Reset();
+    SetLinks({1000});
+
+    // Generic completion reaches triggers from any forwarding event.
+    AddEvent(1002, ERedFactionLevelEventKind::Delay, {701, 501});
+    TriggerState.bForwardDisabled = true;
+    TestTrue(TEXT("Delay may target a trigger and clutter"), Level->ActivateImportedMissionEvent(1002));
+    TestFalse(TEXT("Delay enables its linked trigger"), TriggerState.bForwardDisabled);
+
+    // Remove_Object deletes events and triggers with the next drain.
+    Level->TriggerAttachmentGeneration = Level->GetImportedLevelGeneration();
+    AddEvent(1003, ERedFactionLevelEventKind::RemoveObject, {1000, 701});
+    AddEvent(605, ERedFactionLevelEventKind::WhenDead, {1000, 502}, 255);
+    AddEvent(1004, ERedFactionLevelEventKind::Delay, {1000});
+    Level->ImportedLevel.Clutters.AddDefaulted_GetRef().ClutterUid = 598;
+    TestTrue(TEXT("Remove_Object accepts events and triggers"), Level->ActivateImportedMissionEvent(1003));
+    TestFalse(TEXT("Event deletion is deferred"), Level->IsImportedEventRemoved(1000));
+    Level->DrainImportedEntityCommonObjectRemovals(0.0f);
+    Level->UpdateImportedTriggerAttachments();
+    TestTrue(TEXT("The event is deleted"), Level->IsImportedEventRemoved(1000));
+    TestTrue(TEXT("The trigger is retired"), Level->IsImportedTriggerRetired(0));
+    Before = SwitchCount();
+    TestFalse(TEXT("A deleted event cannot be activated"), Level->ActivateImportedMissionEvent(1000));
+    TestTrue(TEXT("A link to a deleted event is a no-op"), Level->ActivateImportedMissionEvent(1004));
+    TestEqual(TEXT("The deleted event did not run"), SwitchCount(), Before);
+    TestFalse(TEXT("A retired trigger cannot activate"),
+        Level->ActivateImportedTriggerMissionLinks(InteractionIndex, Occupant, false));
+    TestTrue(TEXT("Removing a deleted event again is harmless"), Level->ActivateImportedMissionEvent(1003));
+
     FRedFactionLevelClutter& Unsupported = Level->ImportedLevel.Clutters.AddDefaulted_GetRef();
     Unsupported.ClutterUid = 599;
     Unsupported.ClassName = TEXT("unsupported");
     const int32 UnsupportedMonitor = AddEvent(604, ERedFactionLevelEventKind::WhenDead, {599});
     TestFalse(TEXT("An unadmitted clutter source is never guessed missing"), Level->ValidateImportedMissionEventGraph(UnsupportedMonitor, Error));
     Level->RuntimeTriggerStatePayload.LevelGeneration += 1;
+    Level->ImportedTriggerAttachments.Reset();
     TestFalse(TEXT("Stale trigger payload cannot be enabled"), Level->ActivateImportedMissionEvent(603));
     return !HasAnyErrors();
 }
@@ -19778,9 +20154,32 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FRedFactionTypedMissionOwnershipTest::RunTest(const FString& Parameters)
 {
     static_cast<void>(Parameters);
-    ARedFactionImportedLevelActor* Level = NewObject<ARedFactionImportedLevelActor>(GetTransientPackage());
-    ARedFactionBrowserCharacter* Character = NewObject<ARedFactionBrowserCharacter>(GetTransientPackage());
-    ARedFactionBrowserCharacter* Replacement = NewObject<ARedFactionBrowserCharacter>(GetTransientPackage());
+    // Dispatch is bound to a world, so the actors need a real one.
+    struct FScopedOwnershipWorld
+    {
+        UGameInstance* Instance = nullptr;
+        UWorld* World = nullptr;
+        ~FScopedOwnershipWorld()
+        {
+            if (World) World->EndPlay(EEndPlayReason::Quit);
+            if (Instance) Instance->Shutdown();
+            if (World && GEngine)
+            {
+                GEngine->ShutdownWorldNetDriver(World);
+                World->DestroyWorld(true);
+                World->SetPhysicsScene(nullptr);
+                GEngine->DestroyWorldContext(World);
+            }
+        }
+    } Fixture;
+    Fixture.Instance = NewObject<UGameInstance>(GEngine);
+    Fixture.Instance->InitializeStandalone(FName(*FString::Printf(TEXT("rf_typed_owner_%s"), *FGuid::NewGuid().ToString(EGuidFormats::Digits))));
+    Fixture.World = Fixture.Instance->GetWorld();
+    if (!TestNotNull(TEXT("Ownership fixture world"), Fixture.World)) return false;
+    auto* Level = Fixture.World->SpawnActor<ARedFactionImportedLevelActor>();
+    auto* Character = Fixture.World->SpawnActor<ARedFactionBrowserCharacter>();
+    auto* Replacement = Fixture.World->SpawnActor<ARedFactionBrowserCharacter>(FVector(1000, 0, 0), FRotator::ZeroRotator);
+    if (!TestTrue(TEXT("Ownership fixture actors"), Level && Character && Replacement)) return false;
     Level->AppliedImportedLevelDescriptor.Generation = 7;
     FRedFactionLevelLight& CollidingLight = Level->ImportedLevel.Lights.AddDefaulted_GetRef();
     CollidingLight.LightUid = 1001;
@@ -19812,11 +20211,15 @@ bool FRedFactionTypedMissionOwnershipTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("Ambient removal fixture has an addressable initial state"),
         Level->GetRuntimeAmbientSoundEnabledByUid(1001, bEnabled));
     TestTrue(TEXT("Positive source volume initializes the ambient target enabled"), bEnabled);
-    TestFalse(TEXT("An unsupported reachable node rejects before any supported removal"),
+    TestTrue(TEXT("An event type without a runtime is skipped, not fatal for its siblings"),
         Level->ActivateImportedMissionEvent(4004));
-    TestTrue(TEXT("Graph rejection retains the ambient target state"),
+    TestTrue(TEXT("The skipped sibling leaves the ambient target addressable"),
         Level->GetRuntimeAmbientSoundEnabledByUid(1001, bEnabled));
-    TestTrue(TEXT("Rejected graph leaves its earlier ambient target enabled"), bEnabled);
+    TestFalse(TEXT("The supported sibling still removes its target"), bEnabled);
+    TestFalse(TEXT("An event without a runtime cannot be activated by itself"), Level->ActivateImportedMissionEvent(5005));
+    Level->SetRuntimeAmbientSoundEnabledByUid(1001, true);
+    Level->SetRuntimeLightEnabledByUid(2002, true);
+    Level->GetRuntimeAmbientSoundEnabledByUid(1001, bEnabled);
     Level->ImportedLevel.bHasUnownedParticleOrBoltEmitters = true;
     TestFalse(TEXT("Unparsed particle/bolt ownership blocks auxiliary fallback"), Level->ActivateImportedMissionEvent(3003));
     TestTrue(TEXT("Unknown higher-precedence families retain the ambient target state"),
@@ -21725,6 +22128,15 @@ bool FUnrealGeoRepeatedSameWallCutTest::RunTest(const FString& Parameters)
             TEXT("The fixture resets after the excluded-architecture Unreal proof: %s"),
             *Error),
         LevelActor->ReplayUnrealGeoOperations(EmptyHistory, Error));
+    LevelActor->SetDamageKeptToGeoRegions(true);
+    TestFalse(TEXT("Kept to the GeoRegions, Unreal leaves the wall outside them whole"),
+        LevelActor->ApplyGeomodSphereDamage(FVector(0.0, -800.0, 0.0), 160.0f, 0.0f, Error));
+    TestTrue(TEXT("and still cuts inside one"),
+        LevelActor->ApplyGeomodSphereDamage(ArchitecturalRegion.Center, 160.0f, 0.0f, Error));
+    if (TestEqual(TEXT("as one operation"), LevelActor->UnrealGeoOperationHistory.Num(), 1))
+        TestEqual(TEXT("at its full size"), LevelActor->UnrealGeoOperationHistory[0].Radius, 160.0f);
+    LevelActor->SetDamageKeptToGeoRegions(false);
+    TestTrue(TEXT("The fixture resets after the kept proof"), LevelActor->ReplayUnrealGeoOperations(EmptyHistory, Error));
 
     // Preserve the original repeated-cut Boolean stress fixture after the
     // excluded-face admission proof; RF component eligibility is tested above.
@@ -26998,18 +27410,20 @@ bool FRedFactionUnrealPbrWholeMeshReconciliationTest::RunTest(
                 1.0f) &&
             Mid->K2_GetScalarParameterValue(TEXT("PreviewPBRHeightRatio")) >
                 0.0f &&
-            FMath::IsNearlyZero(
+            FMath::IsNearlyEqual(
                 Mid->K2_GetScalarParameterValue(
-                    TEXT("PreviewPBRSpatialAlignment"))) &&
+                    TEXT("PreviewPBRSpatialAlignment")),
+                1.0f) &&
             BaseColor &&
             !BaseColor->GetPathName().StartsWith(
                 TEXT("/Game/RedFaction/PBR/Textures/")) &&
             Normal &&
-            Normal->GetPathName().StartsWith(
-                TEXT("/Game/RedFaction/PBR/Textures/")) &&
-            Properties &&
-            Properties->GetPathName().StartsWith(
-                TEXT("/Game/RedFaction/PBR/Textures/"));
+            Properties && Normal != Properties &&
+            // Both maps are worked out from the picture and lie exactly on it.
+            Normal->GetSurfaceWidth() == BaseColor->GetSurfaceWidth() &&
+            Normal->GetSurfaceHeight() == BaseColor->GetSurfaceHeight() &&
+            Properties->GetSurfaceWidth() == BaseColor->GetSurfaceWidth() &&
+            Properties->GetSurfaceHeight() == BaseColor->GetSurfaceHeight();
     };
     TestFalse(TEXT("The first stale section begins without source-preserving PBR"),
         IsSourcePreservingPbrMaterial(InitialMaterial0));
@@ -27186,10 +27600,8 @@ bool FRedFactionUnrealPbrRetailInitialLevelBindingTest::RunTest(
         ERedFactionGraphicsPipeline::Unreal);
 
     int32 PbrSectionCount = 0;
-    int32 CompletePbrSectionCount = 0;
-    int32 ReliefSectionCount = 0;
-    int32 StructurallyIsolatedSectionCount = 0;
-    int32 AspectCompensatedSectionCount = 0;
+    int32 OwnMapSectionCount = 0;
+    int32 RegisteredOwnMapSectionCount = 0;
     for (int32 SectionIndex = 0;
          SectionIndex < LevelActor->ProceduralMeshComponent->GetNumSections();
          ++SectionIndex)
@@ -27216,63 +27628,74 @@ bool FRedFactionUnrealPbrRetailInitialLevelBindingTest::RunTest(
             continue;
         }
 
-        ++PbrSectionCount;
         const UTexture* Normal = Mid->K2_GetTextureParameterValue(
             TEXT("PreviewPBRNormalTexture"));
         const UTexture* Properties = Mid->K2_GetTextureParameterValue(
             TEXT("PreviewPBRPropertiesTexture"));
-        if (Normal && Properties &&
-            Normal->GetPathName().StartsWith(
-                TEXT("/Game/RedFaction/PBR/Textures/")) &&
-            Properties->GetPathName().StartsWith(
-                TEXT("/Game/RedFaction/PBR/Textures/")))
+        if (FMath::IsNearlyEqual(Mid->K2_GetScalarParameterValue(TEXT("PreviewPBRSpatialAlignment")), 1.0f))
         {
-            ++CompletePbrSectionCount;
+            // Walls, floors and tiles carry maps made from their own picture, laid exactly on it.
+            ++OwnMapSectionCount;
+            const UTexture* Picture = Mid->K2_GetTextureParameterValue(TEXT("PreviewTexture"));
+            const FLinearColor Aspect = Mid->K2_GetVectorParameterValue(TEXT("PreviewPBRDetailUVAspect"));
+            if (Picture && Normal && Properties && Normal != Properties &&
+                Normal->GetSurfaceWidth() == Picture->GetSurfaceWidth() &&
+                Normal->GetSurfaceHeight() == Picture->GetSurfaceHeight() &&
+                Properties->GetSurfaceWidth() == Picture->GetSurfaceWidth() &&
+                Properties->GetSurfaceHeight() == Picture->GetSurfaceHeight() &&
+                !Normal->GetPathName().StartsWith(TEXT("/Game/RedFaction/PBR/Textures/")) &&
+                Aspect.R == 1.0f && Aspect.G == 1.0f &&
+                Mid->K2_GetScalarParameterValue(TEXT("PreviewPBRHeightRatio")) > 0.0f &&
+                Mid->K2_GetScalarParameterValue(TEXT("PreviewPBRBakedReliefStrength")) > 0.0f)
+            {
+                ++RegisteredOwnMapSectionCount;
+            }
+            continue;
         }
-        if (Mid->K2_GetScalarParameterValue(
-                TEXT("PreviewPBRHeightRatio")) > 0.0f)
-        {
-            ++ReliefSectionCount;
-        }
-        const FLinearColor DetailAspect =
-            Mid->K2_GetVectorParameterValue(
-                TEXT("PreviewPBRDetailUVAspect"));
-        if (FMath::IsNearlyZero(
-                Mid->K2_GetScalarParameterValue(
-                    TEXT("PreviewPBRSpatialAlignment"))) &&
-            DetailAspect.R > 0.0f &&
-            DetailAspect.G > 0.0f &&
-            FMath::IsNearlyEqual(DetailAspect.R * DetailAspect.G, 1.0f))
-        {
-            ++StructurallyIsolatedSectionCount;
-        }
-        if (!FMath::IsNearlyEqual(DetailAspect.R, 1.0f) ||
-            !FMath::IsNearlyEqual(DetailAspect.G, 1.0f))
-        {
-            ++AspectCompensatedSectionCount;
-        }
+        ++PbrSectionCount;
     }
 
-    TestTrue(
-        TEXT("The untouched initial dm01 mesh has StableMaterials PBR sections"),
-        PbrSectionCount > 0);
+    TestTrue(TEXT("dm01 has walls and tiles with PBR"), OwnMapSectionCount > 0);
     TestEqual(
-        TEXT("Every initial dm01 PBR section has its complete cooked map pair"),
-        CompletePbrSectionCount,
-        PbrSectionCount);
+        TEXT("Every one of them has relief that lies on its own picture"),
+        RegisteredOwnMapSectionCount,
+        OwnMapSectionCount);
     TestEqual(
-        TEXT("Every initial dm01 PBR section enables bounded parallax before damage"),
-        ReliefSectionCount,
-        PbrSectionCount);
-    TestEqual(
-        TEXT("Every initial dm01 PBR section isolates RF structure and compensates source aspect"),
-        StructurallyIsolatedSectionCount,
-        PbrSectionCount);
-    AddInfo(FString::Printf(
-        TEXT("Validated %d initial dm01 PBR sections before UnrealGeo damage; observed %d non-square source bindings in this level."),
+        TEXT("No dm01 surface shows the relief of a different picture"),
         PbrSectionCount,
-        AspectCompensatedSectionCount));
+        0);
     return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRedFactionFogGradeTintTest,
+    "UnrealRed.Graphics.FogGradeTint",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRedFactionFogGradeTintTest::RunTest(const FString& Parameters)
+{
+    // l12s1's yellow, a grey and a blue fog.
+    for (const FColor Stored : {FColor(97, 60, 8), FColor(90, 90, 90), FColor(20, 40, 90)})
+    {
+        const FLinearColor Color = Stored.ReinterpretAsLinear();
+        const FLinearColor Sent = ResolveGradeCompensatedFogColor(Color);
+        const FLinearColor Shown = ApplySourceGradeTint(Sent);
+        const float Scale = Color.GetLuminance() / Shown.GetLuminance();
+        TestTrue(FString::Printf(TEXT("%s fog keeps its brightness"), *Stored.ToString()),
+            FMath::IsNearlyEqual(Sent.GetLuminance(), Color.GetLuminance(), 0.002f));
+        TestTrue(FString::Printf(TEXT("%s fog is shown in its own tint"), *Stored.ToString()),
+            (Shown * Scale).Equals(FLinearColor(Color.R, Color.G, Color.B, (Shown * Scale).A), 0.01f));
+    }
+    const FLinearColor Yellow = FColor(97, 60, 8).ReinterpretAsLinear();
+    const FLinearColor Uncorrected = ApplySourceGradeTint(Yellow);
+    TestTrue(TEXT("Without that, a yellow fog loses its blue"),
+        Uncorrected.B / Uncorrected.GetLuminance() < 0.7f * Yellow.B / Yellow.GetLuminance());
+    TestEqual(TEXT("Black fog stays black"), ResolveGradeCompensatedFogColor(FLinearColor::Black), FLinearColor::Black);
+    TestEqual(TEXT("Clear air keeps the sun"), ResolveSunTransmissionThroughFog(0.0f), 1.0f);
+    TestTrue(TEXT("Thicker fog dims the sun more"),
+        ResolveSunTransmissionThroughFog(0.5f) < ResolveSunTransmissionThroughFog(0.1f) &&
+            ResolveSunTransmissionThroughFog(0.1f) < 1.0f);
+    return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
@@ -31747,7 +32170,10 @@ ARedFactionImportedLevelActor::ARedFactionImportedLevelActor()
     bReplicates = true;
     SetReplicateMovement(false);
 
-    ProceduralMeshComponent = CreateDefaultSubobject<UProceduralMeshComponent>(TEXT("ProceduralLevelMesh"));
+    ProceduralMeshComponent = CreateDefaultSubobject<URedFactionLevelMeshComponent>(TEXT("ProceduralLevelMesh"));
+    // RF room walls face inward; without this a light behind a wall sees only
+    // culled backfaces in the raster shadow depth pass and leaks through.
+    ProceduralMeshComponent->bCastShadowAsTwoSided = true;
     SetRootComponent(ProceduralMeshComponent);
     ProceduralMeshComponent->bUseAsyncCooking = true;
 
@@ -31831,7 +32257,7 @@ ARedFactionImportedLevelActor::ARedFactionImportedLevelActor()
     ImportedLadderClimbSpeed = 260.0f;
     ImportedDoorInteractionCooldown = 0.30f;
     MaxRuntimeLights = 48;
-    MaxShadowedRuntimeLights = 8;
+    MaxShadowedRuntimeLights = 64;
     bApplyImportedEnvironmentLighting = true;
     GraphicsPipeline = ERedFactionGraphicsPipeline::Unreal;
     GlassPipeline = ERedFactionGlassPipeline::Original;
@@ -32193,6 +32619,7 @@ void ARedFactionImportedLevelActor::GetLifetimeReplicatedProps(TArray<FLifetimeP
     DOREPLIFETIME(ARedFactionImportedLevelActor, RuntimePickupStatePayload);
     DOREPLIFETIME(ARedFactionImportedLevelActor, RuntimeTriggerStatePayload);
     DOREPLIFETIME(ARedFactionImportedLevelActor, RuntimeMissionStatePayload);
+    DOREPLIFETIME(ARedFactionImportedLevelActor, MissionMusicState);
 }
 
 FRedFactionImportedLevelDescriptor ARedFactionImportedLevelActor::BuildImportedLevelDescriptor(
@@ -32277,6 +32704,19 @@ bool ARedFactionImportedLevelActor::IsImportedLevelReadyForNetworkGameplay() con
             ImportedLevelDescriptor,
             AppliedImportedLevelDescriptor,
             true);
+}
+
+bool ARedFactionImportedLevelActor::IsImportedCollisionCookPending() const
+{
+    const UBodySetup* BodySetup = ProceduralMeshComponent
+        ? ProceduralMeshComponent->ProcMeshBodySetup.Get() : nullptr;
+    // A level that never asked for a collision build has nothing to wait for.
+    return bImportedLevelCollisionBuildRequested && !IsImportedLevelCollisionStateReady(
+        bCreateCollision,
+        bImportedLevelCollisionBuildRequested,
+        BodySetup && BodySetup->bCreatedPhysicsMeshes,
+        ImportedLevelCollisionBaselineGuid,
+        BodySetup ? BodySetup->BodySetupGuid : FGuid());
 }
 
 bool ARedFactionImportedLevelActor::CanApplyReplicatedImportedLevelOverlays() const
@@ -32432,12 +32872,22 @@ void ARedFactionImportedLevelActor::PublishImportedLevelDescriptorAfterSuccessfu
     {
         Entry.Value.LevelGeneration = NextGeneration;
     }
+    // The props were built before this and registered with the former one.
+    if (ClutterExplosionClockGeneration != -1) ClutterExplosionClockGeneration = NextGeneration;
     RuntimePickupStatePayload.LevelGeneration = NextGeneration;
     RuntimeTriggerStatePayload.LevelGeneration = NextGeneration;
     RuntimeMissionStatePayload.LevelGeneration = NextGeneration;
     for (FRedFactionRuntimeTriggerState& State : RuntimeTriggerStatePayload.States)
     {
         State.LevelGeneration = NextGeneration;
+    }
+    // Airlock state is initialized with the trigger states, which happens
+    // before the generation is published. Re-stamp it, otherwise every trigger
+    // query (including ordinary auto-opening doors) fails the generation gate
+    // in AdmitImportedAirlockQuery and no door ever opens.
+    if (ImportedAirlocks.Num() == ImportedLevel.Triggers.Num())
+    {
+        AirlockGeneration = NextGeneration;
     }
     bImportedLevelReadyForNetworkGameplay = true;
     if (UWorld* World = GetWorld())
@@ -32789,6 +33239,8 @@ void ARedFactionImportedLevelActor::InitializeRuntimeMissionStates()
 {
     bRuntimePushRegionStatesReady = false;
     ImportedLightingEventIndexByUid.Reset();
+    ReportedUnsupportedTriggerLinks.Reset();
+    UnsupportedTriggerRetryTimes.Reset();
     for (int32 EventIndex = 0; EventIndex < ImportedLevel.Events.Num(); ++EventIndex)
     {
         const FRedFactionLevelEvent& Event = ImportedLevel.Events[EventIndex];
@@ -32811,6 +33263,7 @@ void ARedFactionImportedLevelActor::InitializeRuntimeMissionStates()
                 EventIndex);
             continue;
         }
+        if (IsImportedEventRemoved(Event.EventUid)) continue;
         ImportedLightingEventIndexByUid.Add(Event.EventUid, EventIndex);
     }
 
@@ -33555,6 +34008,15 @@ bool ARedFactionImportedLevelActor::ValidateImportedMissionEventGraph(
     TSet<int64> MoverUids;
     for (const auto& Group : ImportedLevel.MovingGroups)
         if (IsImportedMoverTargetAvailable(Group.GetMoverUid())) MoverUids.Add(Group.GetMoverUid());
+    TSet<int64> KnownTargetUids = ImportedEntityUids;
+    for (const auto& Clutter : ImportedLevel.Clutters) KnownTargetUids.Add(Clutter.ClutterUid);
+    for (const auto& Event : ImportedLevel.Events) KnownTargetUids.Add(Event.EventUid);
+    for (const auto& Emitter : ImportedLevel.Effects.Particles) KnownTargetUids.Add(Emitter.Uid);
+    for (const auto& Bolt : ImportedLevel.Effects.Bolts) KnownTargetUids.Add(Bolt.Uid);
+    // Trigger state is only owned by a standalone level.
+    if (GetNetMode() == NM_Standalone)
+        for (const auto& Trigger : ImportedLevel.Triggers) KnownTargetUids.Add(Trigger.TriggerUid);
+    KnownTargetUids.Remove(0);
     TMap<int64, FRedFactionRuntimeSwitchState> SwitchPreview;
     for (const auto& State : RuntimeMissionStatePayload.SwitchStates) SwitchPreview.Add(State.EventUid, State);
     TArray<TPair<int32, bool>> PendingOwnerValidation;
@@ -33573,7 +34035,8 @@ bool ARedFactionImportedLevelActor::ValidateImportedMissionEventGraph(
         &MoverUids,
         bActiveMissionForward,
         &SwitchPreview,
-        &PendingOwnerValidation);
+        &PendingOwnerValidation,
+        &KnownTargetUids);
     if (!bValid)
     {
         return false;
@@ -33664,6 +34127,12 @@ bool ARedFactionImportedLevelActor::ValidateImportedMissionEventGraph(
             }
             if (OwnerEvent.Kind != ERedFactionLevelEventKind::MoverPause) continue;
         }
+        if (GetNetMode() != NM_Standalone && IsRedFactionMissionEffectKind(OwnerEvent.Kind) &&
+            !IsImportedMissionEffectSharedInMultiplayer(OwnerEvent.Kind))
+        {
+            OutError = FString::Printf(TEXT("%s requires standalone play."), *OwnerEvent.TypeName);
+            return false;
+        }
         if (bForward && OwnerEvent.Kind == ERedFactionLevelEventKind::PlayAnimation && GetNetMode() != NM_Standalone)
         {
             OutError = TEXT("Play_Animation requires standalone play until scripted animation ownership replicates.");
@@ -33717,14 +34186,25 @@ ARedFactionImportedLevelActor::ResolveImportedRemoveObjectTarget(const int64 Tar
             [TargetUid](const FRedFactionMovingSolid& Solid) { return Solid.ObjectUid == TargetUid; }) ||
         ImportedLevel.MovingGroups.ContainsByPredicate(
             [TargetUid](const FRedFactionLevelMovingGroup& Group) { return Group.GetMoverUid() == TargetUid; }) ||
-        ImportedLevel.Events.ContainsByPredicate(
-            [TargetUid](const FRedFactionLevelEvent& Event) { return Event.EventUid == TargetUid; }) ||
         ImportedLevel.Clutters.ContainsByPredicate(
             [TargetUid](const FRedFactionLevelClutter& Clutter) { return Clutter.ClutterUid == TargetUid; }) ||
         ImportedLevel.Items.ContainsByPredicate(
             [TargetUid](const FRedFactionLevelItem& Item) { return Item.ItemUid == TargetUid; });
     if (bOtherCommonOwner)
     {
+        return Target;
+    }
+    if (TargetUid != 0 && ImportedLevel.Events.ContainsByPredicate(
+            [TargetUid](const FRedFactionLevelEvent& Event) { return Event.EventUid == TargetUid; }))
+    {
+        Target.Owner = EImportedRemoveObjectOwner::Event;
+        return Target;
+    }
+    Target.SourceIndex = ImportedLevel.Triggers.IndexOfByPredicate(
+        [TargetUid](const FRedFactionLevelTrigger& Trigger) { return Trigger.TriggerUid == TargetUid; });
+    if (TargetUid != 0 && Target.SourceIndex != INDEX_NONE)
+    {
+        Target.Owner = EImportedRemoveObjectOwner::Trigger;
         return Target;
     }
     if (ARedFactionBrowserCharacter* Character = ResolveRuntimeCharacterForImportedEntity(TargetUid))
@@ -33736,13 +34216,16 @@ ARedFactionImportedLevelActor::ResolveImportedRemoveObjectTarget(const int64 Tar
     if (ImportedLevel.Entities.ContainsByPredicate(
             [TargetUid](const FRedFactionLevelEntity& Entity) { return Entity.EntityUid == TargetUid; }))
     {
-        // An unimplemented source body is not permission to delete a different
-        // family with the same identifier.
+        // Dead and removed already, or never spawned. Nothing is left to do,
+        // and it is no permission to delete a different family with this UID.
+        Target.Owner = EImportedRemoveObjectOwner::Absent;
         return Target;
     }
-    // Particle and bolt runtime records are not parsed/owned yet. Unknown
-    // identifiers remain unsupported; this bounded resolver admits only the
-    // currently represented auxiliary families in their decoded order.
+    if (ImportedLevel.Effects.Owns(TargetUid))
+    {
+        Target.Owner = EImportedRemoveObjectOwner::LevelEffect;
+        return Target;
+    }
     if (ImportedLevel.bHasUnownedParticleOrBoltEmitters)
     {
         // Those families precede ambient/light in RF's Remove_Object lookup.
@@ -33786,6 +34269,14 @@ bool ARedFactionImportedLevelActor::ValidateImportedRemoveObjectTargets(
             break;
         case EImportedRemoveObjectOwner::Light:
             bRuntimeStateExists = GetRuntimeLightEnabledByUid(TargetUid, bEnabled);
+            break;
+        case EImportedRemoveObjectOwner::Event:
+        case EImportedRemoveObjectOwner::LevelEffect:
+        case EImportedRemoveObjectOwner::Absent:
+            bRuntimeStateExists = true;
+            break;
+        case EImportedRemoveObjectOwner::Trigger:
+            bRuntimeStateExists = TriggerAttachmentGeneration == GetImportedLevelGeneration();
             break;
         default:
             break;
@@ -34132,7 +34623,7 @@ bool ARedFactionImportedLevelActor::FinalizeImportedStartup()
     TGuardValue<bool> DispatchGuard(bDispatchingStartupTriggers, true);
     const auto StillCurrent = [this, Generation]()
     { return !IsActorBeingDestroyed() && GetImportedLevelGeneration() == Generation && StartupTriggerGeneration == Generation; };
-    for (int32 Index = 0; Index < ImportedLevel.Triggers.Num(); ++Index)
+    for (int32 Index = 0; !bOpensFromMemory && Index < ImportedLevel.Triggers.Num(); ++Index)
     {
         const FRedFactionLevelTrigger Trigger = ImportedLevel.Triggers[Index];
         if (!Trigger.bActivateOnLevelStart || !RuntimeTriggerStatePayload.States.IsValidIndex(Index) ||
@@ -34140,6 +34631,7 @@ bool ARedFactionImportedLevelActor::FinalizeImportedStartup()
         // RF commits directly with activating object -1. Spatial/use/key,
         // cooldown, inside-time and activation-limit eligibility do not run.
         bool bSupported = true;
+        TSet<int64> SkippedEventUids;
         int32 RemainingBudget = ImportedMissionEventMaxNodes;
         for (int32 RawUid : Trigger.LinkedIds)
         {
@@ -34149,9 +34641,9 @@ bool ARedFactionImportedLevelActor::FinalizeImportedStartup()
                 FString Error; int32 Nodes = 0;
                 if (!ValidateImportedMissionEventGraph(*EventIndex, Error, &Nodes) || Nodes > RemainingBudget)
                 {
-                    UE_LOG(LogRedFactionImportedLevelActor, Warning,
-                        TEXT("Startup trigger uid=%lld cannot dispatch event uid=%lld: %s"), Trigger.TriggerUid, Uid, *Error);
-                    bSupported = false; break;
+                    ReportUnsupportedTriggerLink(TEXT("Startup trigger"), Trigger.TriggerUid, Uid, *Error);
+                    SkippedEventUids.Add(Uid);
+                    continue;
                 }
                 RemainingBudget -= Nodes;
             }
@@ -34165,6 +34657,7 @@ bool ARedFactionImportedLevelActor::FinalizeImportedStartup()
         for (int32 RawUid : Trigger.LinkedIds)
         {
             const int64 Uid = static_cast<int64>(static_cast<uint32>(RawUid));
+            if (SkippedEventUids.Contains(Uid)) continue;
             if (ImportedLightingEventIndexByUid.Contains(Uid)) bSupported = ActivateImportedMissionEvent(Uid);
             else if (IsImportedMoverTargetAvailable(Uid)) bSupported = DispatchImportedMoverTarget(Uid, true);
             else if (const int32 ClutterIndex = FindImportedClutterIndexByUid(Uid); ClutterIndex != INDEX_NONE)
@@ -34256,9 +34749,58 @@ bool ARedFactionImportedLevelActor::QueueImportedEntityCommonObjectRemoval(
     return true;
 }
 
+bool ARedFactionImportedLevelActor::IsImportedEventRemoved(const int64 EventUid) const
+{
+    return RemovedImportedEventGeneration == GetImportedLevelGeneration() && RemovedImportedEventUids.Contains(EventUid);
+}
+
+void ARedFactionImportedLevelActor::QueueImportedEventRemoval(const int64 EventUid)
+{
+    if (RemovedImportedEventGeneration != GetImportedLevelGeneration())
+    {
+        RemovedImportedEventGeneration = GetImportedLevelGeneration();
+        RemovedImportedEventUids.Reset();
+        PendingRemovedImportedEventUids.Reset();
+    }
+    if (!RemovedImportedEventUids.Contains(EventUid)) PendingRemovedImportedEventUids.Add(EventUid);
+}
+
+bool ARedFactionImportedLevelActor::QueueImportedTriggerRemoval(const int32 TriggerIndex)
+{
+    if (!ImportedLevel.Triggers.IsValidIndex(TriggerIndex) ||
+        TriggerAttachmentGeneration != GetImportedLevelGeneration()) return false;
+    // A trigger without an attachment gets an owner-less record. It is never
+    // followed; it only carries the retirement.
+    ImportedTriggerAttachments.FindOrAdd(TriggerIndex).bPendingRemoval = true;
+    return true;
+}
+
+void ARedFactionImportedLevelActor::ReportUnsupportedTriggerLink(
+    const TCHAR* Source, const int64 TriggerUid, const int64 TargetUid, const FString& Reason)
+{
+    bool bAlreadyReported = false;
+    ReportedUnsupportedTriggerLinks.Add({TriggerUid, TargetUid}, &bAlreadyReported);
+    if (!bAlreadyReported)
+        UE_LOG(LogRedFactionImportedLevelActor, Warning, TEXT("%s uid=%lld skips event uid=%lld: %s"),
+            Source, static_cast<long long>(TriggerUid), static_cast<long long>(TargetUid), *Reason);
+}
+
 void ARedFactionImportedLevelActor::DrainImportedEntityCommonObjectRemovals(const float DeltaSeconds)
 {
     if (bImportedWorldPaused || !HasAuthority() || GetNetMode() != NM_Standalone) return;
+    if (!PendingRemovedImportedEventUids.IsEmpty())
+    {
+        if (RemovedImportedEventGeneration == GetImportedLevelGeneration())
+        {
+            for (const int64 Uid : PendingRemovedImportedEventUids)
+            {
+                RemovedImportedEventUids.Add(Uid);
+                ImportedLightingEventIndexByUid.Remove(Uid);
+                PendingImportedLightingEvents.RemoveAll([Uid](const auto& Pending) { return Pending.EventUid == Uid; });
+            }
+        }
+        PendingRemovedImportedEventUids.Reset();
+    }
     for (auto& Entry : ImportedClutterCommonObjects)
     {
         FImportedClutterCommonObject& Common = Entry.Value;
@@ -34317,16 +34859,18 @@ void ARedFactionImportedLevelActor::RegisterImportedClutterCommonObject(ARedFact
 {
     if (!IsValid(Actor) || Actor->GetOwner() != this || !HasAuthority() || GetNetMode() != NM_Standalone) return;
     const int32 Index = Actor->GetSourceClutterIndex();
-    if (!ImportedLevel.Clutters.IsValidIndex(Index) || !RuntimeClutterStates.IsValidIndex(Index) ||
+    // A security camera entity is damaged and removed like clutter.
+    const bool bSecurityCamera = Actor->IsLevelEntity();
+    if (!bSecurityCamera && (!ImportedLevel.Clutters.IsValidIndex(Index) || !RuntimeClutterStates.IsValidIndex(Index) ||
         ImportedLevel.Clutters[Index].ClutterUid != Actor->GetSourceClutterUid() ||
-        RuntimeClutterStates[Index].ClutterUid != Actor->GetSourceClutterUid()) return;
+        RuntimeClutterStates[Index].ClutterUid != Actor->GetSourceClutterUid())) return;
     FImportedClutterCommonObject& Common = ImportedClutterCommonObjects.FindOrAdd(Actor->GetSourceClutterUid());
     if (Common.LevelGeneration != GetImportedLevelGeneration()) Common = FImportedClutterCommonObject();
     Common.Actor = Actor;
     Common.LevelGeneration = GetImportedLevelGeneration();
     // Rebuilding presentation must not revive the former RF handle. The
     // independently allocated corpse receives a new handle (0x415190/0x4B7E00).
-    Common.bRetired |= RuntimeClutterStates[Index].bDestroyed && !Common.bPendingRemoval;
+    Common.bRetired |= !bSecurityCamera && RuntimeClutterStates[Index].bDestroyed && !Common.bPendingRemoval;
 }
 
 bool ARedFactionImportedLevelActor::ValidateImportedWhenDeadTargets(
@@ -34366,7 +34910,8 @@ bool ARedFactionImportedLevelActor::ValidateImportedWhenDeadTargets(
             RuntimeTriggerStatePayload.States[TriggerIndex].TriggerUid == Uid &&
             ResolveImportedTriggerActivationOwner(ImportedLevel.Triggers[TriggerIndex]) == ERedFactionImportedTriggerActivationOwner::SpatialScan;
         if (Uid == 0 || EntityCount + EventCount + ClutterCount + TriggerCount != 1 || bOtherOwner ||
-            (EntityCount == 1 && (!Entity || Entity->LevelGeneration != GetImportedLevelGeneration())) ||
+            (EntityCount == 1 && (!Entity || Entity->LevelGeneration != GetImportedLevelGeneration()) &&
+                (!Clutter || Clutter->LevelGeneration != GetImportedLevelGeneration())) || // A security camera.
             (ClutterCount == 1 && (!Clutter || Clutter->LevelGeneration != GetImportedLevelGeneration())) ||
             (TriggerCount == 1 && !bTriggerAvailable))
         {
@@ -34482,7 +35027,7 @@ void ARedFactionImportedLevelActor::UpdateImportedWhenDeadEvents()
             }
             const int32 TriggerIndex = ImportedLevel.Triggers.IndexOfByPredicate(
                 [Uid](const auto& Trigger) { return Trigger.TriggerUid == Uid; });
-            bAnyMissing |= IsImportedTriggerRetired(TriggerIndex);
+            bAnyMissing |= IsImportedTriggerRetired(TriggerIndex) || IsImportedEventRemoved(Uid);
             // Existing common type 5 triggers and type 6 events are nonblocking.
         }
         if (bAllNonblocking || (Event.RawBooleanParameter0 != 0 && bAnyMissing))
@@ -34522,6 +35067,7 @@ bool ARedFactionImportedLevelActor::ScheduleImportedMissionEvent(
             PendingEvent.bMissionGraphDispatch |= bMissionGraphDispatch;
             PendingEvent.TriggerUid = ActiveMissionTriggerUid;
             PendingEvent.bForward = bActiveMissionForward;
+            PendingEvent.Activator = ActiveMissionActivator;
             return true;
         }
     }
@@ -34546,6 +35092,7 @@ bool ARedFactionImportedLevelActor::ScheduleImportedMissionEvent(
     PendingEvent.bMissionGraphDispatch = bMissionGraphDispatch;
     PendingEvent.TriggerUid = ActiveMissionTriggerUid;
     PendingEvent.bForward = bActiveMissionForward;
+    PendingEvent.Activator = ActiveMissionActivator;
     return true;
 }
 
@@ -34719,6 +35266,7 @@ bool ARedFactionImportedLevelActor::DispatchImportedMissionEventNode(
             if (!IsDispatchCurrent()) return false;
             if (const int32* Nested = ImportedLightingEventIndexByUid.Find(Uid))
             {
+                if (!IsSupportedImportedMissionEventKind(ImportedLevel.Events[*Nested].Kind)) continue;
                 if (ImportedLevel.Events[*Nested].DelaySeconds > 0)
                 { if (!ScheduleImportedMissionEvent(*Nested, true)) return false; }
                 else if (!DispatchImportedMissionEventNode(*Nested, Depth + 1, InOutDispatchedNodeCount, bOutLightStateChanged)) return false;
@@ -34759,11 +35307,17 @@ bool ARedFactionImportedLevelActor::DispatchImportedMissionEventNode(
                     !MovingGeometryActor->SetMoverPausedForEvent(Uid, false, GetImportedLevelGeneration())) return false;
         if (Event.Kind == ERedFactionLevelEventKind::Switch || Event.Kind == ERedFactionLevelEventKind::RemoveObject ||
             Event.Kind == ERedFactionLevelEventKind::ReverseMover || Event.Kind == ERedFactionLevelEventKind::ModifyRotatingMover) return IsDispatchCurrent();
+        if (IsRedFactionMissionEffectKind(Event.Kind))
+        {
+            const bool bForwardsTargets = ApplyImportedMissionEffect(Event, false);
+            if (!bForwardsTargets || !IsDispatchCurrent()) return IsDispatchCurrent();
+        }
         for (int64 Uid : Event.TargetUids)
         {
             if (!IsDispatchCurrent()) return false;
             if (const int32* Nested = ImportedLightingEventIndexByUid.Find(Uid))
             {
+                if (!IsSupportedImportedMissionEventKind(ImportedLevel.Events[*Nested].Kind)) continue;
                 if (ImportedLevel.Events[*Nested].DelaySeconds > 0)
                 { if (!ScheduleImportedMissionEvent(*Nested, true)) return false; }
                 else if (!DispatchImportedMissionEventNode(*Nested, Depth + 1, InOutDispatchedNodeCount, bOutLightStateChanged)) return false;
@@ -34850,6 +35404,17 @@ bool ARedFactionImportedLevelActor::DispatchImportedMissionEventNode(
             case EImportedRemoveObjectOwner::Light:
                 bOutLightStateChanged |= SetRuntimeLightEnabledByIndex(Target.SourceIndex, false);
                 break;
+            case EImportedRemoveObjectOwner::Event:
+                QueueImportedEventRemoval(TargetUid);
+                break;
+            case EImportedRemoveObjectOwner::Trigger:
+                if (!QueueImportedTriggerRemoval(Target.SourceIndex)) return false;
+                break;
+            case EImportedRemoveObjectOwner::LevelEffect:
+                SetImportedLevelEffectEnabled(TargetUid, false);
+                break;
+            case EImportedRemoveObjectOwner::Absent:
+                break;
             default:
                 return false;
             }
@@ -34921,6 +35486,21 @@ bool ARedFactionImportedLevelActor::DispatchImportedMissionEventNode(
         int32 AppliedCharacterCount = 0;
         for (const int64 TargetUid : Event.TargetUids)
         {
+            if (ARedFactionSecurityCameraActor* Camera = FindImportedSecurityCamera(TargetUid))
+            {
+                Camera->SetFriendliness(Event.RawState);
+                continue;
+            }
+            if (ARedFactionVehicleActor* Vehicle = FindImportedVehicle(TargetUid))
+            {
+                Vehicle->SetFriendliness(Event.RawState);
+                continue;
+            }
+            if (ARedFactionCreatureActor* Creature = FindImportedCreature(TargetUid))
+            {
+                Creature->SetFriendliness(Event.RawState);
+                continue;
+            }
             ARedFactionBrowserCharacter* Character =
                 ResolveRuntimeCharacterForImportedEntity(TargetUid);
             if (!Character)
@@ -34961,6 +35541,24 @@ bool ARedFactionImportedLevelActor::DispatchImportedMissionEventNode(
         int32 AppliedCharacterCount = 0;
         for (const int64 TargetUid : Event.TargetUids)
         {
+            if (ARedFactionVehicleActor* Vehicle = FindImportedVehicle(TargetUid))
+            {
+                Vehicle->ClearOrder();
+                continue;
+            }
+            if (ARedFactionCreatureActor* Creature = FindImportedCreature(TargetUid))
+            {
+                Creature->SetMode(Event.RawState);
+                const auto* Entity = ImportedLevel.Entities.FindByPredicate(
+                    [TargetUid](const FRedFactionLevelEntity& Row) { return Row.EntityUid == TargetUid; });
+                FRedFactionMissionOrder Route;
+                if (Event.RawState == 2 && Entity && FillImportedWaypoints(Entity->WaypointListName, Entity->WaypointMethod, Route))
+                {
+                    Route.bRun = Entity->bRunsWaypoints;
+                    Creature->GiveOrder(MoveTemp(Route));
+                }
+                continue;
+            }
             ARedFactionBrowserCharacter* Character =
                 ResolveRuntimeCharacterForImportedEntity(TargetUid);
             if (!Character)
@@ -34971,6 +35569,9 @@ bool ARedFactionImportedLevelActor::DispatchImportedMissionEventNode(
             ++ResolvedCharacterCount;
             AppliedCharacterCount +=
                 Character->ApplyOriginalAISetMode(NumericMode) ? 1 : 0;
+            Character->ClearMissionOrder();
+            // Mode 4 takes the route from the level file up again (RF 4068E0).
+            if (NumericMode == 4) StartAuthoredRoute(TargetUid, *Character);
         }
         bForwardNestedTargets = false;
         UE_LOG(
@@ -34996,12 +35597,32 @@ bool ARedFactionImportedLevelActor::DispatchImportedMissionEventNode(
         for (const int64 TargetUid : Event.TargetUids)
         {
             if (!IsDispatchCurrent()) return false;
+            if (FindImportedVehicle(TargetUid))
+            {
+                FRedFactionMissionOrder Route;
+                Route.Kind = ERedFactionMissionOrder::Waypoints;
+                Route.bRun = Event.RawBooleanParameter0 != 0;
+                Route.Points.Add(GetActorTransform().TransformPosition(Event.Position));
+                OrderImportedVehicle(TargetUid, MoveTemp(Route));
+                continue;
+            }
+            if (ARedFactionCreatureActor* Creature = FindImportedCreature(TargetUid))
+            {
+                FRedFactionMissionOrder Route;
+                Route.Kind = ERedFactionMissionOrder::Waypoints;
+                Route.bRun = Event.RawBooleanParameter0 != 0;
+                Route.bIgnoresCombat = Event.RawBooleanParameter1 != 0;
+                Route.Points.Add(GetActorTransform().TransformPosition(Event.Position));
+                Creature->GiveOrder(MoveTemp(Route));
+                continue;
+            }
             const TWeakObjectPtr<ARedFactionBrowserCharacter> HeldCharacter =
                 ResolveRuntimeCharacterForImportedEntity(TargetUid);
             if (!IsDispatchCurrent()) return false;
             auto* Character = HeldCharacter.Get();
             if (!Character || Character->IsActorBeingDestroyed()) continue; //Native unresolved/non-entity skip.
             ++ResolvedCharacterCount;
+            Character->ClearMissionOrder();
             if (Character->GetAIPipeline() == ERedFactionAIPipeline::Original)
             {
                 FVector3f RawDestination;
@@ -35064,6 +35685,11 @@ bool ARedFactionImportedLevelActor::DispatchImportedMissionEventNode(
             if (ARedFactionBrowserCharacter* Character = ResolveRuntimeCharacterForImportedEntity(TargetUid))
             {
                 Character->ApplyImportedPlayAnimation(Event.RawStringParameter0, Event.RawBooleanParameter0 != 0,
+                    Event.RawStringParameter1, Event.RawBooleanParameter1 != 0);
+            }
+            else if (ARedFactionCreatureActor* Creature = FindImportedCreature(TargetUid))
+            {
+                Creature->PlayMissionAnimation(Event.RawStringParameter0, Event.RawBooleanParameter0 != 0,
                     Event.RawStringParameter1, Event.RawBooleanParameter1 != 0);
             }
         }
@@ -35404,7 +36030,10 @@ bool ARedFactionImportedLevelActor::DispatchImportedMissionEventNode(
     }
 
     default:
-        return false;
+        if (!IsRedFactionMissionEffectKind(Event.Kind)) return false;
+        bForwardNestedTargets = ApplyImportedMissionEffect(Event, true);
+        if (!IsDispatchCurrent()) return false;
+        break;
     }
 
     if (TargetAction == EDecodedLightTargetAction::Enable ||
@@ -35435,24 +36064,24 @@ bool ARedFactionImportedLevelActor::DispatchImportedMissionEventNode(
         const int32* NestedEventIndex = ImportedLightingEventIndexByUid.Find(TargetUid);
         if (!NestedEventIndex)
         {
+            const bool bEnableTarget = Event.Kind != ERedFactionLevelEventKind::Switch || TargetAction == EDecodedLightTargetAction::Enable;
             const bool bRoutesTriggerAndAmbient =
                 Event.Kind == ERedFactionLevelEventKind::WhenDead ||
                 Event.Kind == ERedFactionLevelEventKind::MoverPause ||
                 Event.Kind == ERedFactionLevelEventKind::MakeInvulnerable ||
                 Event.Kind == ERedFactionLevelEventKind::UnHide ||
                 Event.Kind == ERedFactionLevelEventKind::PushRegionState ||
-                Event.Kind == ERedFactionLevelEventKind::IgniteEntity || Event.Kind == ERedFactionLevelEventKind::Alarm;
+                Event.Kind == ERedFactionLevelEventKind::IgniteEntity || Event.Kind == ERedFactionLevelEventKind::Alarm ||
+                IsRedFactionMissionEffectKind(Event.Kind);
             // RF 0x4F73F0 tests the trigger owner before the mover owner.
-            if (bRoutesTriggerAndAmbient &&
-                ImportedLevel.Triggers.ContainsByPredicate([TargetUid](const auto& Trigger) { return Trigger.TriggerUid == TargetUid; }))
+            if (ImportedLevel.Triggers.ContainsByPredicate([TargetUid](const auto& Trigger) { return Trigger.TriggerUid == TargetUid; }))
             {
-                if (!EnableImportedTriggerByUid(TargetUid)) return false;
+                if (!EnableImportedTriggerByUid(TargetUid, bEnableTarget)) return false;
                 continue;
             }
             if (IsImportedMoverTargetAvailable(TargetUid))
             {
-                const bool bEnable = Event.Kind != ERedFactionLevelEventKind::Switch || TargetAction == EDecodedLightTargetAction::Enable;
-                if (!DispatchImportedMoverTarget(TargetUid, bEnable)) return false;
+                if (!DispatchImportedMoverTarget(TargetUid, bEnableTarget)) return false;
                 continue;
             }
             if (bRoutesTriggerAndAmbient)
@@ -35465,6 +36094,12 @@ bool ARedFactionImportedLevelActor::DispatchImportedMissionEventNode(
         TGuardValue<bool> DirectionGuard(bActiveMissionForward,
             Event.Kind != ERedFactionLevelEventKind::Switch || TargetAction == EDecodedLightTargetAction::Enable);
         const FRedFactionLevelEvent& NestedEvent = ImportedLevel.Events[*NestedEventIndex];
+        if (!IsSupportedImportedMissionEventKind(NestedEvent.Kind))
+        {
+            ReportUnsupportedTriggerLink(TEXT("Imported event"), Event.EventUid, TargetUid,
+                FString::Printf(TEXT("%s has no runtime."), *NestedEvent.TypeName));
+            continue;
+        }
         if (NestedEvent.DelaySeconds > 0.0f)
         {
             if (!ScheduleImportedMissionEvent(*NestedEventIndex, true))
@@ -35825,6 +36460,7 @@ void ARedFactionImportedLevelActor::UpdatePendingImportedLightingEvents(
             const bool bMissionGraphDispatch = PendingEvent.bMissionGraphDispatch;
             const int64 TriggerUid = PendingEvent.TriggerUid;
             const bool bForward = PendingEvent.bForward;
+            const TWeakObjectPtr<AActor> Activator = PendingEvent.Activator;
             TGuardValue<bool> ValidationDirectionGuard(bActiveMissionForward, bForward);
             int32 ExpandedNodeCount = 1;
             if (bMissionGraphDispatch)
@@ -35866,6 +36502,7 @@ void ARedFactionImportedLevelActor::UpdatePendingImportedLightingEvents(
                 // Revalidate from the resumed node so delayed chains retain
                 // the same cycle/depth/target admission boundary.
                 TGuardValue<int64> ContextGuard(ActiveMissionTriggerUid, TriggerUid);
+                TGuardValue<TWeakObjectPtr<AActor>> ActivatorGuard(ActiveMissionActivator, Activator);
                 TGuardValue<bool> DirectionGuard(bActiveMissionForward, bForward);
                 DispatchImportedMissionEvent(EventIndex);
             }
@@ -35965,6 +36602,9 @@ void ARedFactionImportedLevelActor::BeginPlay()
             OriginalGammaChangedHandle = GraphicsSubsystem->OnOriginalGammaChanged().AddUObject(
                 this,
                 &ARedFactionImportedLevelActor::HandleOriginalGammaChanged);
+            PBRChangedHandle = GraphicsSubsystem->OnPBRChanged().AddUObject(
+                this,
+                &ARedFactionImportedLevelActor::HandlePBRChanged);
         }
     }
 
@@ -36026,10 +36666,87 @@ void ARedFactionImportedLevelActor::BeginPlay()
     }
 }
 
+bool ARedFactionImportedLevelActor::IsInsideJumpPad(const FVector& WorldPosition) const
+{
+    return FindRedFactionJumpPadAtPoint(ImportedLevel.PushRegions,
+        GetActorTransform().InverseTransformPosition(WorldPosition)) != nullptr;
+}
+
+void ARedFactionImportedLevelActor::TickJumpPads()
+{
+    UWorld* World = GetWorld();
+    if (!World || bImportedWorldPaused || ImportedLevel.PushRegions.IsEmpty())
+    {
+        return;
+    }
+
+    for (TActorIterator<ACharacter> It(World); It; ++It)
+    {
+        ACharacter* Character = *It;
+        const ARedFactionBrowserCharacter* Body = Cast<ARedFactionBrowserCharacter>(Character);
+        const UCharacterMovementComponent* Movement = Character->GetCharacterMovement();
+        if (!Movement || Movement->MovementMode == MOVE_None ||
+            (Body && (Body->IsCombatDead() || Body->IsDeveloperNoClipEnabled())))
+        {
+            continue;
+        }
+
+        const FVector Point = GetActorTransform().InverseTransformPosition(Character->GetActorLocation());
+        const FRedFactionLevelPushRegion* Pad =
+            FindRedFactionJumpPadAtPoint(ImportedLevel.PushRegions, Point);
+        const FVector Velocity = Pad
+            ? ResolveRedFactionJumpPadVelocity(*Pad, Point, Character->IsPlayerControlled(), Movement->IsMovingOnGround())
+            : FVector::ZeroVector;
+        if (Velocity.IsNearlyZero())
+        {
+            if (!Pad)
+            {
+                JumpPadRiders.Remove(Character);
+            }
+            continue;
+        }
+
+        // The server moves everyone; an owning client predicts its own launch.
+        if (Character->HasAuthority() || Character->IsLocallyControlled())
+        {
+            // Retail overwrites the velocity for as long as the body is inside.
+            Character->LaunchCharacter(GetActorTransform().TransformVectorNoScale(Velocity), true, true);
+        }
+
+        bool bAlreadyRiding = false;
+        JumpPadRiders.Add(Character, &bAlreadyRiding);
+        if (bAlreadyRiding || World->GetNetMode() == NM_DedicatedServer)
+        {
+            continue;
+        }
+
+        USoundWaveProcedural* Wave = nullptr;
+        FString SoundError;
+        if (!FRedFactionGlobalSoundRuntime::CreateStreamedSoundWave(
+                this, TEXT("JumpPad.wav"), Wave, SoundError, false, nullptr))
+        {
+            UE_LOG(LogRedFactionImportedLevelActor, Verbose, TEXT("Unable to play the jump pad sound: %s"), *SoundError);
+            continue;
+        }
+        USoundAttenuation* Attenuation = NewObject<USoundAttenuation>(Wave);
+        // sounds.tbl: JumpPad.wav, minimum distance 10, volume 1.
+        Attenuation->Attenuation = FRedFactionGlobalSoundRuntime::BuildRetailPositionedAttenuation(10.0f, 1.0f);
+        UGameplayStatics::SpawnSoundAtLocation(this, Wave, Character->GetActorLocation(),
+            FRotator::ZeroRotator, 1.0f, 1.0f, 0.0f, Attenuation, nullptr, true);
+    }
+}
+
 void ARedFactionImportedLevelActor::Tick(const float DeltaSeconds)
 {
     Super::Tick(DeltaSeconds);
 
+    UpdateImportedLiquidMoves(DeltaSeconds);
+    UpdateLiquidCollision();
+    UpdateLiquidSwimming();
+    UpdateLiquidSounds();
+    UpdateUnrealLiquidSurfaces();
+    UpdateLevelOverlays();
+    RefreshShadowShape();
     UpdatePendingUnrealGeoLightingRefresh();
     UpdatePendingUnrealGeoNavigationRefresh(DeltaSeconds);
     CapturePersistentUnrealGeoDebrisStates(DeltaSeconds);
@@ -36043,16 +36760,21 @@ void ARedFactionImportedLevelActor::Tick(const float DeltaSeconds)
     UpdateImportedMissionProtection(0);
     UpdateImportedUnHide();
     UpdateImportedWhenDeadEvents();
+    UpdateImportedMissionEffects(DeltaSeconds);
     RefreshRuntimeLightSelection(DeltaSeconds);
+    UpdateRuntimeLightFades(DeltaSeconds);
+    UpdateRuntimeShadowSelection();
     UpdateImportedModernEnvironmentTransition(DeltaSeconds);
     RefreshOriginalTransientDynamicLightMesh();
     // Consume the same post-movement lights before terminal contact glow retires.
     FlushOriginalNonWorldLightingReceivers();
+    RelightOriginalNonWorldProps(DeltaSeconds);
     RetireDeferredOriginalTransientWorldPointLightsAfterProjectionFlush();
     UpdateRuntimeAmbientSounds(DeltaSeconds);
     AdvanceImportedTriggerClock(DeltaSeconds);
     UpdatePendingImportedTriggerActivations();
     UpdateAuthoredSky(DeltaSeconds);
+    TickJumpPads();
 
     if (bImportedWorldPaused || ActiveLadderCharacters.Num() == 0)
     {
@@ -36114,6 +36836,8 @@ void ARedFactionImportedLevelActor::Tick(const float DeltaSeconds)
 
 void ARedFactionImportedLevelActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+    StopImportedCutscene(false);
+    DestroyImportedLevelEffects();
     // Unlike retained source geometry, loose runtime drops must not remain
     // collectible after their owning level has left the world.
     ClearSpawnedDroppedWeaponPickups();
@@ -36154,6 +36878,18 @@ void ARedFactionImportedLevelActor::EndPlay(const EEndPlayReason::Type EndPlayRe
         }
         OriginalGammaChangedHandle.Reset();
     }
+    if (PBRChangedHandle.IsValid())
+    {
+        if (UGameInstance* GameInstance = GetGameInstance())
+        {
+            if (URedFactionGraphicsPipelineSubsystem* GraphicsSubsystem =
+                    GameInstance->GetSubsystem<URedFactionGraphicsPipelineSubsystem>())
+            {
+                GraphicsSubsystem->OnPBRChanged().Remove(PBRChangedHandle);
+            }
+        }
+        PBRChangedHandle.Reset();
+    }
 
     // A streamed-out actor can later re-enter with unchanged replicated
     // properties. Keep its baseline, overlays, save-game ledgers, and
@@ -36176,8 +36912,39 @@ void ARedFactionImportedLevelActor::Destroyed()
     Super::Destroyed();
 }
 
+void ARedFactionImportedLevelActor::UpdateUnrealLightPlacements()
+{
+    const float WallClearance = FRedFactionGraphicsPipelineProfile::ForPipeline(
+        ERedFactionGraphicsPipeline::Unreal).RuntimeLightWallClearanceCentimeters;
+    UnrealLightPlacements.Reset(ImportedLevel.Lights.Num());
+    for (const FRedFactionLevelLight& Light : ImportedLevel.Lights)
+    {
+        FVector Position = Light.Position;
+        float Length = 0.0f;
+        // A small lamp has to keep reaching the wall it belongs to.
+        const float Clearance = FMath::Min(WallClearance, Light.AttenuationRadius * 0.4f);
+        FVector First, Second;
+        if ((Light.bTubeLight || Light.RawProfileLightType == 3) && Light.TryGetNativeTubeEndpoints(First, Second))
+        {
+            Length = static_cast<float>(FVector::Dist(First, Second));
+            TrimUnrealTubeLight(ImportedLevel.Rooms, Clearance, Position, (Second - First).GetSafeNormal(), Length);
+        }
+        Position = ResolveUnrealLightPosition(ImportedLevel.Rooms, Position, Clearance);
+        UnrealLightPlacements.Emplace(Position, Length);
+    }
+    if (UWorld* World = GetWorld())
+        if (URedFactionLampHaloSubsystem* Halos = World->GetSubsystem<URedFactionLampHaloSubsystem>())
+            Halos->SetSurfaceLamps(*this, FRedFactionSurfaceLamp::Find(ImportedMeshSections, ImportedLevel.Lights, GetActorTransform()));
+}
+
 void ARedFactionImportedLevelActor::ReleaseImportedDiagnosticGeometry()
 {
+    // Lamp positions depend on the walls, which are gone after this.
+    if (ImportedLevel.Rooms.ContainsByPredicate(
+            [](const FRedFactionRoomGeometry& Room) { return !Room.SourcePolygons.IsEmpty(); }))
+    {
+        UpdateUnrealLightPlacements();
+    }
     if (bRetainImportedDiagnosticGeometry)
     {
         return;
@@ -36199,6 +36966,11 @@ void ARedFactionImportedLevelActor::ReleaseImportedDiagnosticGeometry()
 
 void ARedFactionImportedLevelActor::ClearAuthoredSkyMesh()
 {
+    ClearRealSky();
+    RealSkyKind = ERedFactionSkyKind::None;
+    SkyOpeningRooms.Reset();
+    OutdoorRooms.Reset();
+    PaintedLight.Reset();
     if (AuthoredSkyMeshComponent)
     {
         AuthoredSkyMeshComponent->SetCollisionEnabled(ECollisionEnabled::NoCollision);
@@ -36347,6 +37119,7 @@ bool ARedFactionImportedLevelActor::RebuildAuthoredSkyMesh(FString& OutError)
     AuthoredSkyMeshComponent->SetReceivesDecals(false);
     AuthoredSkyMeshComponent->SetVisibility(true, true);
     AuthoredSkyMeshComponent->SetHiddenInGame(false, true);
+    ResolveSkyOpenings();
     UpdateAuthoredSky(0.0f);
     UE_LOG(
         LogRedFactionImportedLevelActor,
@@ -36386,11 +37159,12 @@ void ARedFactionImportedLevelActor::UpdateAuthoredSky(const float DeltaSeconds)
                     .InverseTransformPosition(CameraLocation));
         }
     }
-    AuthoredSkyMeshComponent->SetRelativeRotation(
-        BuildRedFactionAuthoredSkyRotation(
-            RuntimeSkyboxRotationAxis,
-            RuntimeSkyboxRotationDegreesPerSecond,
-            RuntimeSkyboxRotationAngleDegrees));
+    const FQuat SkyRotation = BuildRedFactionAuthoredSkyRotation(
+        RuntimeSkyboxRotationAxis,
+        RuntimeSkyboxRotationDegreesPerSecond,
+        RuntimeSkyboxRotationAngleDegrees);
+    AuthoredSkyMeshComponent->SetRelativeRotation(SkyRotation);
+    UpdateRealSky(SkyRotation);
 }
 
 FRedFactionMoverOccupancyState ARedFactionImportedLevelActor::QueryImportedMoverOccupancy(
@@ -36722,6 +37496,7 @@ void ARedFactionImportedLevelActor::ReleaseRuntimeMemory()
     // the parsed RFL representation; Reset() on its arrays would retain their
     // capacity and defeat the immediate-RAM-release contract.
     ImportedLevel = FRedFactionLevelGeometry();
+    UnrealLightPlacements.Reset();
     ImportedLevelDescriptor = FRedFactionImportedLevelDescriptor();
     AppliedImportedLevelDescriptor = FRedFactionImportedLevelDescriptor();
     ImportedLevelContentByteCount = 0;
@@ -36806,6 +37581,7 @@ void ARedFactionImportedLevelActor::ReleaseRuntimeMemory()
     ImportedLightingEventIndexByUid.Empty();
     RuntimeCharacterByImportedEntityUid.Empty();
     ImportedEntityCommonObjects.Empty();
+    ClearPlacedBodies();
     ImportedClutterCommonObjects.Empty();
     ForwardEnabledTriggerScanIndices.Empty();
     ImportedEntityInitializationGeneration = INDEX_NONE;
@@ -36814,6 +37590,7 @@ void ARedFactionImportedLevelActor::ReleaseRuntimeMemory()
     TriggerAttachmentGeneration = INDEX_NONE;
     ResetImportedMissionVisibility();
     ResetImportedMissionProtection();
+    ResetImportedMissionEffects();
     WhenDeadMonitorGeneration = INDEX_NONE;
     FiredWhenDeadEventUids.Empty();
     ReportedUnsupportedWhenDeadEventUids.Empty();
@@ -37028,6 +37805,15 @@ FString ARedFactionImportedLevelActor::ResolveImpactTextureName(
         : FString();
 }
 
+bool ARedFactionImportedLevelActor::IsSkyImpact(
+    const FHitResult& ImpactResult) const
+{
+    int32 SectionIndex = INDEX_NONE;
+    return ResolveImpactMeshSectionIndex(ImpactResult, SectionIndex) &&
+        ImportedMeshSections.IsValidIndex(SectionIndex) &&
+        ImportedMeshSections[SectionIndex].bShowSky;
+}
+
 bool ARedFactionImportedLevelActor::BuildOriginalProjectedShadowReceiverMesh(
     const FVector& SourceEntityPosition,
     const FVector& SourceEntityRoot,
@@ -37186,13 +37972,15 @@ bool ARedFactionImportedLevelActor::ResolveImpactMeshSectionIndex(
     int32& OutSectionIndex) const
 {
     OutSectionIndex = INDEX_NONE;
-    if (!ProceduralMeshComponent ||
-        ImpactResult.GetComponent() != ProceduralMeshComponent)
+    UProceduralMeshComponent* const Mesh =
+        ImpactResult.GetComponent() == LiquidCollisionComponent
+            ? LiquidCollisionComponent : ProceduralMeshComponent;
+    if (!Mesh || ImpactResult.GetComponent() != Mesh)
     {
         return false;
     }
 
-    const auto ResolveCollisionFace = [this, &OutSectionIndex](
+    const auto ResolveCollisionFace = [this, Mesh, &OutSectionIndex](
         const int32 CollisionFaceIndex)
     {
         if (CollisionFaceIndex < 0)
@@ -37202,11 +37990,11 @@ bool ARedFactionImportedLevelActor::ResolveImpactMeshSectionIndex(
 
         int32 FirstCollisionFaceIndex = 0;
         for (int32 SectionIndex = 0;
-             SectionIndex < ProceduralMeshComponent->GetNumSections();
+             SectionIndex < Mesh->GetNumSections();
              ++SectionIndex)
         {
             const FProcMeshSection* ProceduralSection =
-                ProceduralMeshComponent->GetProcMeshSection(SectionIndex);
+                Mesh->GetProcMeshSection(SectionIndex);
             if (!ProceduralSection || !ProceduralSection->bEnableCollision)
             {
                 continue;
@@ -37244,7 +38032,7 @@ bool ARedFactionImportedLevelActor::ResolveImpactMeshSectionIndex(
     // triangle face. The blocking component and contact point are still
     // authoritative, so recover only an exact current procedural triangle.
     const FTransform MeshTransform =
-        ProceduralMeshComponent->GetComponentTransform();
+        Mesh->GetComponentTransform();
     const FVector AbsoluteScale = MeshTransform.GetScale3D().GetAbs();
     if (!IsFiniteVector(MeshTransform.GetLocation()) ||
         MeshTransform.GetRotation().ContainsNaN() ||
@@ -37282,7 +38070,7 @@ bool ARedFactionImportedLevelActor::ResolveImpactMeshSectionIndex(
          ++SectionIndex)
     {
         const FProcMeshSection* ProceduralSection =
-            ProceduralMeshComponent->GetProcMeshSection(SectionIndex);
+            Mesh->GetProcMeshSection(SectionIndex);
         if (!ProceduralSection ||
             !ProceduralSection->bEnableCollision ||
             ProceduralSection->ProcIndexBuffer.Num() < 3 ||
@@ -37628,9 +38416,11 @@ bool ARedFactionImportedLevelActor::ImportNow(FString& OutError)
     RuntimeSkyboxRotationAxis = 'x';
     RuntimeSkyboxRotationDegreesPerSecond = 0.0f;
     ImportedLevel = FRedFactionLevelGeometry();
+    UnrealLightPlacements.Reset();
     ImportedLightingEventIndexByUid.Reset();
     RuntimeCharacterByImportedEntityUid.Reset();
     ImportedEntityCommonObjects.Reset();
+    ClearPlacedBodies();
     ImportedClutterCommonObjects.Reset();
     ForwardEnabledTriggerScanIndices.Reset();
     ImportedEntityInitializationGeneration = INDEX_NONE;
@@ -37639,6 +38429,7 @@ bool ARedFactionImportedLevelActor::ImportNow(FString& OutError)
     TriggerAttachmentGeneration = INDEX_NONE;
     ResetImportedMissionVisibility();
     ResetImportedMissionProtection();
+    ResetImportedMissionEffects();
     WhenDeadMonitorGeneration = INDEX_NONE;
     FiredWhenDeadEventUids.Reset();
     ReportedUnsupportedWhenDeadEventUids.Reset();
@@ -37705,6 +38496,7 @@ bool ARedFactionImportedLevelActor::ImportNow(FString& OutError)
     }
 
     ImportedLevel = MoveTemp(ParsedLevel);
+    UnrealLightPlacements.Reset();
     if (!ResolveImportedLevelContentIdentity(
             this,
             ImportedLevel.LogicalFileName,
@@ -41346,6 +42138,10 @@ bool ARedFactionImportedLevelActor::ApplyGeomodDamageInternal(
             this,
             AdjustedWorldOrigins,
             MaximumChildRadius);
+    if (URedFactionBloodSubsystem* Blood = URedFactionBloodSubsystem::Find(this))
+    {
+        Blood->ClearInside(AdjustedWorldOrigins, MaximumChildRadius);
+    }
     if (InvalidatedImpactDecalCount > 0)
     {
         UE_LOG(
@@ -41711,6 +42507,24 @@ bool ARedFactionImportedLevelActor::ResolveUnrealGeoCutterAdmission(
         // Unreal's expansive policy treats GeoRegions as optional authoring
         // overlays, not terrain-only eligibility. Every resident world section,
         // including architecture and walls, receives the requested cutter.
+        // Kept to the GeoRegions, it is let in where the original would let it
+        // in, but still at its full size.
+        if (bDamageKeptToGeoRegions)
+        {
+            const int32 LevelHardness = ImportedLevel.LevelProperties.bIsValid && ImportedLevel.LevelProperties.Hardness != 0
+                ? ImportedLevel.LevelProperties.Hardness : 55;
+            const FVector LocalOrigin = ProceduralMeshComponent
+                ? ProceduralMeshComponent->GetComponentTransform().InverseTransformPosition(WorldOrigin) : WorldOrigin;
+            int32 Hardness = INDEX_NONE;
+            for (const FRedFactionGeomodRegion& Region : ImportedLevel.GeomodRegions)
+                if (IsPointInsideRfGeomodRegion(Region, LocalOrigin)) Hardness = FMath::Max(Hardness, Region.Hardness);
+            if (Hardness == INDEX_NONE) Hardness = ImportedLevel.GeomodRegions.IsEmpty() ? LevelHardness : 100;
+            if (Hardness >= 100)
+            {
+                OutError = TEXT("Level damage is kept to the GeoRegions.");
+                return false;
+            }
+        }
         OutAdmission.Hardness = 0;
         OutAdmission.EffectiveRadius = RequestedRadius;
         OutError.Reset();
@@ -43142,6 +43956,10 @@ void ARedFactionImportedLevelActor::ClearSpawnedWeaponPickups()
     SpawnedWeaponPickups.Reset();
     for (ARedFactionWeaponPickupActor* Pickup : Retiring)
         if (IsValid(Pickup)) Pickup->Destroy();
+    const auto Banners = MoveTemp(SpawnedTeamBanners);
+    SpawnedTeamBanners.Reset();
+    for (ARedFactionVfxItemActor* Banner : Banners)
+        if (IsValid(Banner)) Banner->Destroy();
 }
 
 bool ARedFactionImportedLevelActor::IsCurrentNativeImportedPickup(
@@ -43605,6 +44423,95 @@ void ARedFactionImportedLevelActor::FlushOriginalNonWorldLightingReceivers()
     }
 }
 
+void ARedFactionImportedLevelActor::ApplyNonWorldVertexColors(
+    UProceduralMeshComponent* Component,
+    const TArray<FRedFactionMeshSection>& Sections,
+    const ARedFactionImportedLevelActor* OriginalLighting)
+{
+    if (!Component) return;
+    const FTransform ComponentTransform = Component->GetComponentTransform();
+    const double RenderTimeTicks = FApp::GetCurrentTime() * 15.0;
+    for (int32 SectionIndex = 0; SectionIndex < Sections.Num(); ++SectionIndex)
+    {
+        const FRedFactionMeshSection& Source = Sections[SectionIndex];
+        if (!Source.bOriginalNonWorldVertexLighting) continue;
+        const FProcMeshSection* Live = Component->GetProcMeshSection(SectionIndex);
+        if (!Live || Live->ProcVertexBuffer.IsEmpty()) continue;
+
+        const int32 Count = Live->ProcVertexBuffer.Num();
+        TArray<FVector> LocalPositions;
+        TArray<FVector> Positions;
+        TArray<FVector> Normals;
+        TArray<FLinearColor> Colors;
+        LocalPositions.Reserve(Count);
+        Positions.Reserve(Count);
+        Normals.Reserve(Count);
+        Colors.Reserve(Count);
+        for (int32 Index = 0; Index < Count; ++Index)
+        {
+            const FProcMeshVertex& Vertex = Live->ProcVertexBuffer[Index];
+            LocalPositions.Add(Vertex.Position);
+            Positions.Add(ComponentTransform.TransformPosition(Vertex.Position));
+            Normals.Add(ComponentTransform.TransformVectorNoScale(Vertex.Normal).GetSafeNormal());
+            Colors.Add(Source.VertexColors.Num() == Count
+                ? Source.VertexColors[Index] : FLinearColor::White);
+        }
+        if (OriginalLighting)
+        {
+            TArray<FLinearColor> Lit;
+            if (!OriginalLighting->BuildOriginalNonWorldVertexColors(
+                    Positions, Normals, Colors,
+                    URedFactionImportLibrary::ResolveRetailMaterialSelfIlluminationForSection(
+                        Source, RenderTimeTicks),
+                    Lit) || Lit.Num() != Count)
+            {
+                continue;
+            }
+            Colors = MoveTemp(Lit);
+        }
+
+        // Most props sit still under steady light, so skip the upload then.
+        bool bChanged = false;
+        for (int32 Index = 0; Index < Count && !bChanged; ++Index)
+        {
+            bChanged = Live->ProcVertexBuffer[Index].Color != Colors[Index].ToFColor(false);
+        }
+        if (bChanged)
+        {
+            const TArray<FVector> NoVectors;
+            const TArray<FVector2D> NoUVs;
+            const TArray<FProcMeshTangent> NoTangents;
+            // The engine ignores an update without one position per vertex.
+            Component->UpdateMeshSection_LinearColor(SectionIndex, LocalPositions, NoVectors,
+                NoUVs, NoUVs, NoUVs, NoUVs, Colors, NoTangents, false);
+        }
+    }
+}
+
+void ARedFactionImportedLevelActor::RelightOriginalNonWorldProps(const float DeltaSeconds)
+{
+    OriginalPropRelightSeconds -= DeltaSeconds;
+    UWorld* World = GetWorld();
+    if (OriginalPropRelightSeconds > 0.0f || !World || World->GetNetMode() == NM_DedicatedServer ||
+        !IsOriginalNonWorldLightingReceiverOwnerCurrent(GetImportedLevelGeneration()))
+    {
+        return;
+    }
+    OriginalPropRelightSeconds = 0.1f;
+    for (TActorIterator<ARedFactionImportedMeshActor> It(World); It; ++It)
+    {
+        if (!It->IsHidden()) It->ApplyNonWorldLighting(this);
+    }
+    for (TActorIterator<ARedFactionWeaponPickupActor> It(World); It; ++It)
+    {
+        if (!It->IsHidden()) It->ApplyNonWorldLighting(this);
+    }
+    for (TActorIterator<ARedFactionVfxItemActor> It(World); It; ++It)
+    {
+        if (!It->IsHidden()) It->ApplyNonWorldLighting(this);
+    }
+}
+
 bool ARedFactionImportedLevelActor::CaptureOriginalNonWorldPointLights(
     TArray<FRedFactionOriginalNonWorldPointLight>& OutLights) const
 {
@@ -43695,6 +44602,10 @@ int32 ARedFactionImportedLevelActor::CountEligibleOriginalTransientWorldPointLig
 
 void ARedFactionImportedLevelActor::ClearSpawnedLevelLights()
 {
+    // Light indices are level-local; never carry hysteresis across a clear.
+    PreviousSelectedRuntimeLightIndices.Reset();
+    PreviousShadowedRuntimeLightIndices.Reset();
+    RuntimeLightFadesByIndex.Reset();
     for (AActor* SpawnedLevelLight : SpawnedLevelLights)
     {
         if (SpawnedLevelLight)
@@ -43721,6 +44632,7 @@ void ARedFactionImportedLevelActor::ClearSpawnedLevelLights()
     LastRuntimeLightSelectionViewRoomIndex = INDEX_NONE;
     ActiveRuntimeLightCount = 0;
     ViewRelevantRuntimeLightCount = 0;
+    bAllRuntimeLightsActive = false;
     bHasAppliedRuntimeLightConfiguration = false;
     LastAppliedRuntimeLightStateGeneration = MAX_uint64;
     LastAppliedOriginalTransientWorldLightRegistryGeneration = MAX_uint64;
@@ -44112,9 +45024,13 @@ void ARedFactionImportedLevelActor::
 void ARedFactionImportedLevelActor::SetOriginalWorldLightOverlayOwnership(
     const bool bOverlayOwnsWorldLighting)
 {
+    // Walls with baked light never need the compatibility lights, which turn
+    // them white while the camera's room is unknown (inside a closing door).
     const bool bUseDedicatedOriginalChannel =
-        bOverlayOwnsWorldLighting &&
-        GraphicsPipeline == ERedFactionGraphicsPipeline::Original;
+        GraphicsPipeline == ERedFactionGraphicsPipeline::Original &&
+        (bOverlayOwnsWorldLighting ||
+            ARedFactionMovingGeometryActor::IsShieldedFromCompatibilityLights(
+                ImportedMeshSections, GraphicsPipeline));
     if (ProceduralMeshComponent)
     {
         ProceduralMeshComponent->SetLightingChannels(
@@ -44434,6 +45350,7 @@ void ARedFactionImportedLevelActor::ApplyImportedModernEnvironmentPresentationSt
                 State.SkylightLeakingTint);
         }
     }
+    ApplyRealSkyToLevelLight();
 }
 
 void ARedFactionImportedLevelActor::UpdateImportedModernEnvironmentTransition(
@@ -44497,6 +45414,7 @@ void ARedFactionImportedLevelActor::ClearImportedEnvironmentLighting()
         ImportedEnvironmentPostProcessVolume = nullptr;
     }
 
+    ClearRealSky();
     if (ImportedEnvironmentSkyAtmosphere)
     {
         ImportedEnvironmentSkyAtmosphere->Destroy();
@@ -44603,6 +45521,14 @@ void ARedFactionImportedLevelActor::RefreshImportedEnvironmentLighting()
         LastOriginalFogViewRoomIndex = INDEX_NONE;
         bLastOriginalFogViewUsesLiquid = false;
     }
+    const FRfOriginalViewFogSettings UnrealLiquidFog =
+        bUseUnrealGraphicsPipeline && bHasEnvironmentViewLocation
+            ? ResolveUnrealViewLiquidFog(
+                LevelProperties,
+                ImportedLevel.Rooms,
+                EnvironmentViewLocation)
+            : FRfOriginalViewFogSettings();
+    bUnrealFogViewSubmerged = UnrealLiquidFog.bUsesLiquidRoom;
     const FLinearColor AmbientLightColor =
         ResolveModernEnvironmentAmbientColor(
             ImportedLevel.Rooms,
@@ -44624,7 +45550,11 @@ void ARedFactionImportedLevelActor::RefreshImportedEnvironmentLighting()
         ImportedLevel.Lights,
         RuntimeLightStates);
     const bool bHasRuntimeLevelLights = ViewRelevantRuntimeLightCount > 0;
-    const float EnvironmentSkyExposure = bUseUnrealGraphicsPipeline
+    // RF's sky room touches no other room, so its links never say who is
+    // outside; the openings do. The sun itself shines whoever looks.
+    const bool bViewUnderSky = bUseUnrealGraphicsPipeline && HasRealSky() &&
+        SkyOpeningRooms.Contains(EnvironmentViewRoomIndex);
+    const float EnvironmentSkyExposure = bViewUnderSky ? 1.0f : bUseUnrealGraphicsPipeline
         ? ResolveModernEnvironmentSkyExposure(
             ImportedLevel.Rooms,
             EnvironmentViewRoomIndex,
@@ -44662,13 +45592,16 @@ void ARedFactionImportedLevelActor::RefreshImportedEnvironmentLighting()
     const bool bEnableSkyAtmosphere = bUseUnrealGraphicsPipeline &&
         PipelineProfile.bUseSkyAtmosphere &&
         bSpawnSkyAtmosphereForImportedLevels;
+    // Space has no air to scatter light, but the sky still needs the actor.
+    const bool bShowSkyAtmosphere = bEnableSkyAtmosphere &&
+        !(HasRealSky() && RealSkyKind == ERedFactionSkyKind::Space);
     const bool bEnableVolumetricFog = bUseUnrealGraphicsPipeline &&
         PipelineProfile.bUseVolumetricFog &&
         bUseVolumetricFogForImportedLevels;
     const bool bEnableRealTimeSkyCapture = bUseUnrealGraphicsPipeline &&
         PipelineProfile.bUseRealTimeSkyCapture &&
         bUseRealTimeSkyCapture &&
-        !bHasRuntimeLevelLights;
+        (!bHasRuntimeLevelLights || (HasRealSky() && RealSkyKind != ERedFactionSkyKind::Space));
     const float RuntimeLightDensity = bHasRuntimeLevelLights
         ? FMath::Clamp(static_cast<float>(ViewRelevantRuntimeLightCount) / 8.0f, 0.0f, 1.0f)
         : 0.0f;
@@ -44690,7 +45623,7 @@ void ARedFactionImportedLevelActor::RefreshImportedEnvironmentLighting()
             ? FMath::Lerp(
                 PipelineProfile.ModernEnvironmentInteriorDirectionalScale,
                 1.0f,
-                EnvironmentSkyExposure)
+                HasRealSky() ? 1.0f : EnvironmentSkyExposure)
             : 1.0f);
     const float SkyLightScale = BaseSkyLightScale *
         (bUseUnrealGraphicsPipeline
@@ -44710,9 +45643,11 @@ void ARedFactionImportedLevelActor::RefreshImportedEnvironmentLighting()
             : FMath::Min(ImportedLumenSkylightLeaking, 0.0005f))
         : ImportedLumenSkylightLeaking;
     const float EffectiveExposureCompensation = bUseUnrealGraphicsPipeline
-        ? (ImportedExposureCompensation + (bHasRuntimeLevelLights
-            ? FMath::Lerp(0.15f, 0.05f, InteriorFillPressure)
-            : 0.10f))
+        // Without the film curve, mid grey sits higher; this brings the
+        // stock levels back to Original's brightness.
+        ? (ImportedExposureCompensation - 1.1f + (bHasRuntimeLevelLights
+            ? FMath::Lerp(0.05f, -0.05f, InteriorFillPressure)
+            : 0.0f))
         : ImportedExposureCompensation;
     const IConsoleVariable* ExtendedAutoExposureRangeVariable =
         IConsoleManager::Get().FindConsoleVariable(
@@ -44750,7 +45685,9 @@ void ARedFactionImportedLevelActor::RefreshImportedEnvironmentLighting()
     }
 
     bool bSkyLightWasCreatedThisRefresh = false;
-    const float DirectionalLightIntensity = bUseUnrealGraphicsPipeline
+    // A level with no sky room gets no sun; the 0.35 floor below would otherwise
+    // keep it lit underground.
+    const float DirectionalLightIntensity = bUseUnrealGraphicsPipeline && (HasRealSky() || EnvironmentSkyExposure > 0.0f)
         ? FMath::Clamp(
             (3.8f + (AmbientLuminance * 2.6f)) * DirectionalLightScale,
             0.35f,
@@ -44775,10 +45712,21 @@ void ARedFactionImportedLevelActor::RefreshImportedEnvironmentLighting()
         bEnableModernIndirectLighting
             ? (bHasRuntimeLevelLights ? 0.04f : 0.42f)
             : 1.0f;
+    const float FogRange = FMath::Max(
+        FogEndDistance - FogStartDistance,
+        1.0f);
+    // RF fog is linear from the near to the far plane. UE's exponential fog
+    // transmits 2^-(density * distance / 1000), so this density is half fogged
+    // at the middle of the authored range and three quarters at its far plane.
+    const float FogDensity = FMath::Clamp(
+        2000.0f / FogRange,
+        0.002f,
+        2.0f);
     FRedFactionModernEnvironmentPresentationState
         ModernEnvironmentPresentationTarget;
     ModernEnvironmentPresentationTarget.DirectionalIntensity =
-        DirectionalLightIntensity;
+        DirectionalLightIntensity *
+        (bEnableFog ? ResolveSunTransmissionThroughFog(FogDensity) : 1.0f);
     ModernEnvironmentPresentationTarget.SkyIntensity = SkyLightIntensity;
     ModernEnvironmentPresentationTarget.SkyColor =
         ClampedAmbientLightColor;
@@ -44806,13 +45754,6 @@ void ARedFactionImportedLevelActor::RefreshImportedEnvironmentLighting()
     const FRedFactionModernEnvironmentPresentationState&
         ModernEnvironmentPresentation =
             ImportedModernEnvironmentPresentationState;
-    const float FogRange = FMath::Max(
-        FogEndDistance - FogStartDistance,
-        1.0f);
-    const float FogDensity = FMath::Clamp(
-        800.0f / FogRange,
-        0.0015f,
-        0.03f);
     bool bRecapturedSky = false;
 
     if (bEnableSkyAtmosphere)
@@ -44839,7 +45780,7 @@ void ARedFactionImportedLevelActor::RefreshImportedEnvironmentLighting()
                 ImportedEnvironmentSkyAtmosphere->GetComponent())
         {
             SkyAtmosphereComponent->SetVisibility(
-                bEnableSkyAtmosphere,
+                bShowSkyAtmosphere,
                 true);
         }
 
@@ -44848,7 +45789,10 @@ void ARedFactionImportedLevelActor::RefreshImportedEnvironmentLighting()
             SetActorRootMobility(
                 ImportedEnvironmentSkyAtmosphere,
                 EComponentMobility::Movable);
-            ImportedEnvironmentSkyAtmosphere->SetActorLocation(Center);
+            if (!HasRealSky())
+            {
+                ImportedEnvironmentSkyAtmosphere->SetActorLocation(Center);
+            }
 
             if (USkyAtmosphereComponent* SkyAtmosphereComponent =
                     ImportedEnvironmentSkyAtmosphere->GetComponent())
@@ -45164,12 +46108,18 @@ void ARedFactionImportedLevelActor::RefreshImportedEnvironmentLighting()
                 ImportedScreenSpaceReflectionQuality;
             Settings.bOverride_ScreenSpaceReflectionMaxRoughness =
                 bEnableScreenSpaceReflections;
-            Settings.ScreenSpaceReflectionMaxRoughness = 0.65f;
+            // Rougher surfaces blur a reflection away but cost as much to trace.
+            Settings.ScreenSpaceReflectionMaxRoughness = 0.5f;
             ConfigureUnrealModernExposure(
                 Settings,
                 ModernEnvironmentPresentation.ExposureBias,
                 bUseExtendedAutoExposureRange,
                 PipelineProfile);
+            ConfigureUnrealSourceColorGrade(Settings);
+            // Blur of the turning world leaves a speckled halo around the gun,
+            // which stands still on the screen. RF never blurs either.
+            Settings.bOverride_MotionBlurAmount = true;
+            Settings.MotionBlurAmount = 0.0f;
             Settings.bOverride_AmbientOcclusionIntensity = true;
             Settings.AmbientOcclusionIntensity =
                 PipelineProfile.ModernAmbientOcclusionIntensity;
@@ -45185,7 +46135,11 @@ void ARedFactionImportedLevelActor::RefreshImportedEnvironmentLighting()
     }
 
     const bool bUseUnrealExponentialFog = bEnableFog && bUseUnrealGraphicsPipeline;
-    if (bUseUnrealExponentialFog)
+    // Liquid fog is applied to the fog component only: the sky capture inputs
+    // keep describing the level above the surface.
+    const bool bShowUnrealFog =
+        bUseUnrealExponentialFog || bUnrealFogViewSubmerged;
+    if (bShowUnrealFog)
     {
         if (!ImportedEnvironmentFog)
         {
@@ -45204,14 +46158,14 @@ void ARedFactionImportedLevelActor::RefreshImportedEnvironmentLighting()
     if (AExponentialHeightFog* FogActor =
             Cast<AExponentialHeightFog>(ImportedEnvironmentFog))
     {
-        FogActor->SetActorHiddenInGame(!bUseUnrealExponentialFog);
+        FogActor->SetActorHiddenInGame(!bShowUnrealFog);
         if (UExponentialHeightFogComponent* FogComponent =
                 FogActor->GetComponent())
         {
-            FogComponent->SetVisibility(bUseUnrealExponentialFog, true);
+            FogComponent->SetVisibility(bShowUnrealFog, true);
         }
 
-        if (bUseUnrealExponentialFog)
+        if (bShowUnrealFog)
         {
             SetActorRootMobility(FogActor, EComponentMobility::Movable);
             FogActor->SetActorLocation(Center);
@@ -45219,25 +46173,59 @@ void ARedFactionImportedLevelActor::RefreshImportedEnvironmentLighting()
             if (UExponentialHeightFogComponent* FogComponent = FogActor->GetComponent())
             {
                 FogComponent->SetMobility(EComponentMobility::Movable);
-                FogComponent->SetFogInscatteringColor(FogLightColor);
-                FogComponent->SetDirectionalInscatteringColor(FLinearColor::LerpUsingHSV(ClampedFogLightColor, AtmosphereSunLightColor, 0.35f));
+                // Show the stored fog colour as Original's fog does.
+                const bool bSubmerged = bUnrealFogViewSubmerged;
+                const FLinearColor FogInscatteringColor = ResolveGradeCompensatedFogColor(bSubmerged
+                    ? UnrealLiquidFog.Color
+                    : ClampedFogLightColor);
+                // A liquid hides everything at its visibility distance, so it
+                // is twice as dense as air fog over the same range.
+                const float ViewStartDistance =
+                    bSubmerged ? 0.0f : FogStartDistance;
+                const float ViewEndDistance = bSubmerged
+                    ? UnrealLiquidFog.EndDistanceCentimeters
+                    : FogEndDistance;
+                const float ViewDensity = bSubmerged
+                    ? FMath::Clamp(
+                        4000.0f / FMath::Max(ViewEndDistance, 1.0f),
+                        0.002f,
+                        20.0f)
+                    : FogDensity;
+                FogComponent->SetFogInscatteringColor(FogInscatteringColor);
+                FogComponent->SetDirectionalInscatteringColor(FLinearColor::LerpUsingHSV(FogInscatteringColor, AtmosphereSunLightColor, bSubmerged ? 0.0f : 0.35f));
                 FogComponent->SetDirectionalInscatteringExponent(12.0f);
-                FogComponent->SetDirectionalInscatteringStartDistance(FogStartDistance);
-                FogComponent->SetStartDistance(FogStartDistance);
-                FogComponent->SetFogCutoffDistance(FogEndDistance);
+                FogComponent->SetDirectionalInscatteringStartDistance(ViewStartDistance);
+                FogComponent->SetStartDistance(ViewStartDistance);
+                // Geometry past the far plane stays fogged, as in retail; the
+                // cutoff only keeps the distant sky clear.
+                FogComponent->SetFogCutoffDistance(bSubmerged
+                    ? 0.0f
+                    : FMath::Max(FogEndDistance * 3.0f, FogEndDistance + 10000.0f));
+                // RF fog does not thin with height, and these levels span many
+                // floors above and below the fog actor.
+                FogComponent->SetFogHeightFalloff(0.001f);
 
-                FogComponent->SetFogDensity(FogDensity);
-                FogComponent->SetFogMaxOpacity(0.85f);
+                FogComponent->SetFogDensity(ViewDensity);
+                FogComponent->SetFogMaxOpacity(bSubmerged ? 1.0f : 0.85f);
                 FogComponent->SetVolumetricFog(bEnableVolumetricFog);
 
                 if (bEnableVolumetricFog)
                 {
-                    FogComponent->SetVolumetricFogAlbedo(ClampedFogLightColor.ToFColor(true));
-                    FogComponent->SetVolumetricFogDistance(FogEndDistance);
-                    FogComponent->SetVolumetricFogStartDistance(FogStartDistance);
-                    FogComponent->SetVolumetricFogNearFadeInDistance(FMath::Clamp(FogStartDistance * 0.5f, 0.0f, 500.0f));
+                    // Volumetric fog replaces the analytic fog color inside its
+                    // range, so it has to emit that color itself. The medium
+                    // extinguishes density / 2000 per cm and the engine scales
+                    // emissive by 1 / 10000 without weighting it by density, so
+                    // color * density * 5 integrates back to the fog color.
+                    // Albedo only adds the light shafts and is kept low.
+                    FogComponent->SetVolumetricFogEmissive(
+                        FogInscatteringColor * (ViewDensity * 5.0f));
+                    FogComponent->SetVolumetricFogAlbedo(
+                        (FogInscatteringColor * 0.25f).ToFColor(true));
+                    FogComponent->SetVolumetricFogDistance(ViewEndDistance);
+                    FogComponent->SetVolumetricFogStartDistance(ViewStartDistance);
+                    FogComponent->SetVolumetricFogNearFadeInDistance(FMath::Clamp(ViewStartDistance * 0.5f, 0.0f, 500.0f));
                     FogComponent->SetVolumetricFogScatteringDistribution(0.2f);
-                    FogComponent->SetVolumetricFogExtinctionScale(FMath::Clamp(FogDensity * 65.0f, 0.1f, 2.5f));
+                    FogComponent->SetVolumetricFogExtinctionScale(1.0f);
                     FogComponent->SetSkyAtmosphereAmbientContributionColorScale(
                         ModernEnvironmentPresentation
                             .SkylightLeakingTint);
@@ -45323,6 +46311,7 @@ void ARedFactionImportedLevelActor::RefreshImportedEnvironmentLighting()
                 ? TEXT("screen-space")
                 : TEXT("none"));
 
+    ApplyRealSkyToLevelLight();
     RefreshUnrealGeoApertureLights();
     UE_LOG(
         LogRedFactionImportedLevelActor,
@@ -45523,6 +46512,11 @@ void ARedFactionImportedLevelActor::RequestGraphicsPipelineTemporalHistoryReset(
         TEXT("Requested a graphics-pipeline temporal reset for %d local camera(s) on %s."),
         ResetLocalCameraCount,
         *GetNameSafe(this));
+}
+
+void ARedFactionImportedLevelActor::HandlePBRChanged()
+{
+    RefreshGraphicsPipelineState(true);
 }
 
 void ARedFactionImportedLevelActor::HandleOriginalGammaChanged(const float NewGamma)
@@ -45751,6 +46745,7 @@ void ARedFactionImportedLevelActor::SetImportedWorldPaused(const bool bPaused)
 void ARedFactionImportedLevelActor::ApplyImportedWorldPausedState()
 {
     if (MovingGeometryActor) MovingGeometryActor->SetImportedWorldPaused(bImportedWorldPaused);
+    SetImportedMissionSoundsPaused(bImportedWorldPaused);
 
     for (ARedFactionWeaponPickupActor* WeaponPickupActor : SpawnedWeaponPickups)
     {
@@ -46290,6 +47285,12 @@ bool ARedFactionImportedLevelActor::ActivateImportedTriggerMissionLinks(
     int32 ResolvedClutterCount = 0;
     int32 ResolvedMoverCount = 0;
     int32 RemainingExpandedNodeBudget = ImportedMissionEventMaxNodes;
+    TSet<int64> SkippedEventUids;
+    if (const double* Retry = UnsupportedTriggerRetryTimes.Find(Interaction.SourceTriggerIndex))
+    {
+        if (GetWorld() && GetWorld()->GetTimeSeconds() < *Retry && !bExplicitUse) return false;
+        UnsupportedTriggerRetryTimes.Remove(Interaction.SourceTriggerIndex);
+    }
     for (const FImportedTriggerLinkedAction& Action : LinkedActions)
     {
         if (Action.Kind == EImportedTriggerLinkedActionKind::Clutter)
@@ -46315,14 +47316,12 @@ bool ARedFactionImportedLevelActor::ActivateImportedTriggerMissionLinks(
                 ValidationError,
                 &ExpandedNodeCount))
         {
-            UE_LOG(
-                LogRedFactionImportedLevelActor,
-                Warning,
-                TEXT("Imported trigger uid=%lld rejected linked event uid=%lld: %s"),
-                static_cast<long long>(SourceUid),
-                static_cast<long long>(Action.TargetUid),
-                *ValidationError);
-            return false;
+            // One link without a runtime must not take the door, the enemies
+            // and the messages of the same trigger with it.
+            ReportUnsupportedTriggerLink(TEXT("Imported trigger"), SourceUid, Action.TargetUid, ValidationError);
+            SkippedEventUids.Add(Action.TargetUid);
+            --ResolvedEventCount;
+            continue;
         }
         ExpandedNodeCount = FMath::Max(ExpandedNodeCount, 1);
         if (ExpandedNodeCount > RemainingExpandedNodeBudget)
@@ -46339,9 +47338,19 @@ bool ARedFactionImportedLevelActor::ActivateImportedTriggerMissionLinks(
         RemainingExpandedNodeBudget -= ExpandedNodeCount;
     }
 
+    if (!SkippedEventUids.IsEmpty() && !LinkedActions.ContainsByPredicate([&](const FImportedTriggerLinkedAction& Action)
+        { return Action.Kind != EImportedTriggerLinkedActionKind::MissionEvent || !SkippedEventUids.Contains(Action.TargetUid); }))
+    {
+        // Nothing here can run yet. Keep the activation, since the reason can
+        // pass, but do not look into it every frame.
+        if (GetWorld()) UnsupportedTriggerRetryTimes.Add(Interaction.SourceTriggerIndex, GetWorld()->GetTimeSeconds() + 1.0);
+        return false;
+    }
+
     // Validate the complete heterogeneous action list before the first world
     // mutation, then preserve RF's authored target order during dispatch.
     TGuardValue<int64> ContextGuard(ActiveMissionTriggerUid, SourceUid);
+    TGuardValue<TWeakObjectPtr<AActor>> ActivatorGuard(ActiveMissionActivator, Activator);
     TGuardValue<bool> DirectionGuard(bActiveMissionForward, true);
     ActiveImportedTriggerMissionDispatchIndices.Add(InteractionIndex);
     int32 AcceptedEventCount = 0;
@@ -46354,6 +47363,7 @@ bool ARedFactionImportedLevelActor::ActivateImportedTriggerMissionLinks(
         if (Action.Kind == EImportedTriggerLinkedActionKind::Ambient) { SetRuntimeAmbientSoundEnabledByUid(Action.TargetUid, true); continue; }
         if (Action.Kind == EImportedTriggerLinkedActionKind::MissionEvent)
         {
+            if (SkippedEventUids.Contains(Action.TargetUid)) continue;
             if (!ActivateImportedMissionEvent(Action.TargetUid))
             {
                 bDispatchSucceeded = false;
@@ -46902,6 +47912,22 @@ void ARedFactionImportedLevelActor::RefreshNavMeshBoundsVolume()
     }
 }
 
+void ARedFactionImportedLevelActor::SpawnImportedTeamBanner(const FRedFactionLevelItem& Item)
+{
+    if (GetNetMode() == NM_DedicatedServer) return;
+    FActorSpawnParameters Spawn;
+    Spawn.Owner = this;
+    Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+    auto* Banner = GetWorld()->SpawnActor<ARedFactionVfxItemActor>(ARedFactionVfxItemActor::StaticClass(),
+        FTransform(Item.Orientation.Rotation, Item.Position) * GetActorTransform(), Spawn);
+    if (!Banner) return;
+    SpawnedTeamBanners.Add(Banner);
+    FString Error;
+    if (!Banner->ShowModel(Item.ClassName.EndsWith(TEXT("Red"), ESearchCase::IgnoreCase)
+            ? TEXT("CTFbanner-red.vfx") : TEXT("CTFbanner-blue.vfx"), Error))
+        UE_LOG(LogRedFactionImportedLevelActor, Warning, TEXT("Banner uid=%lld has no model: %s"), Item.ItemUid, *Error);
+}
+
 void ARedFactionImportedLevelActor::RebuildSpawnedWeaponPickups()
 {
     UWorld* World = GetWorld();
@@ -46924,6 +47950,9 @@ void ARedFactionImportedLevelActor::RebuildSpawnedWeaponPickups()
     const auto* Instance = World->GetGameInstance();
     const auto* Game = World->GetGameState<ARedFactionMultiplayerGameState>();
     const bool bNativeMultiplayer = Game && Game->IsLocalMultiplayerSession();
+    // Bots share a multiplayer level with the player outside a match as well:
+    // its items come back there too, or the level would soon be empty.
+    const bool bMatchItems = bNativeMultiplayer || ImportedLevel.LevelInfo.bMultiplayerLevel;
     if ((Instance && Instance->GetLocalPlayers().Num() > 1) ||
         (!bNativeMultiplayer && GetNetMode() != NM_Standalone))
     {
@@ -46953,6 +47982,14 @@ void ARedFactionImportedLevelActor::RebuildSpawnedWeaponPickups()
     {
         if (!CurrentSource()) return;
         const auto& Source = SourceItems[ItemIndex];
+        // The match places the flags. Banners only wave.
+        if (Source.ClassName.StartsWith(TEXT("flag_"), ESearchCase::IgnoreCase)) continue;
+        if (Source.ClassName.StartsWith(TEXT("CTF Banner"), ESearchCase::IgnoreCase))
+        {
+            SpawnImportedTeamBanner(Source);
+            if (!CurrentSource()) return;
+            continue;
+        }
         std::string ClassBytes;
         if (!RedFactionNativeItemStringToBytes(Source.ClassName, ClassBytes))
         {
@@ -46970,7 +48007,7 @@ void ARedFactionImportedLevelActor::RebuildSpawnedWeaponPickups()
         int32 RespawnMilliseconds = -1;
         if (Source.RespawnTimeSeconds != 0)
         {
-            if (Source.RespawnTimeSeconds == -1 && bNativeMultiplayer)
+            if (Source.RespawnTimeSeconds == -1 && bMatchItems)
                 RespawnMilliseconds = Definition.RespawnMilliseconds;
             else
             {
@@ -46978,7 +48015,7 @@ void ARedFactionImportedLevelActor::RebuildSpawnedWeaponPickups()
                 FMemory::Memcpy(&RespawnMilliseconds, &Bits, sizeof(Bits));
             }
         }
-        const int32 Quantity = bNativeMultiplayer ? Definition.CountMultiplayer : Source.Count;
+        const int32 Quantity = bMatchItems ? Definition.CountMultiplayer : Source.Count;
         if (!IsFiniteVector(Source.Position) || !IsFiniteRotator(Source.Orientation.Rotation))
         {
             UE_LOG(LogRedFactionImportedLevelActor, Warning, TEXT("Native item uid=%lld has an invalid source pose."), Source.ItemUid);
@@ -47376,8 +48413,10 @@ bool ARedFactionImportedLevelActor::TryAdmitDecodedClutterExplosion(
         !(ClutterActor->CurrentClutterLife <= 0.0f) ||
         ClutterActor->GetOwner() != this ||
         !SpawnedClutterActors.Contains(ClutterActor) ||
-        !RuntimeClutterStates.IsValidIndex(Index) ||
-        RuntimeClutterStates[Index].ClutterUid != ClutterActor->GetSourceClutterUid() ||
+        // Security cameras are entities and have no clutter state.
+        (!ClutterActor->IsLevelEntity() &&
+            (!RuntimeClutterStates.IsValidIndex(Index) ||
+                RuntimeClutterStates[Index].ClutterUid != ClutterActor->GetSourceClutterUid())) ||
         ClutterExplosionClockGeneration != GetImportedLevelGeneration() ||
         !ClutterExplosionClock.TryEmit(ClutterActor->SourceClutterClassName)) return false;
     MulticastDecodedClutterExplosion(GetImportedLevelGeneration(),
@@ -47604,7 +48643,7 @@ bool ARedFactionImportedLevelActor::IsImportedTriggerActivationEligible(
             NowSeconds) > KINDA_SMALL_NUMBER ||
         (Trigger.bUseKeyRequired && !bExplicitUse) ||
         !Trigger.KeyName.IsEmpty() ||
-        Trigger.bWeaponActivates || Trigger.bVehicleActivates)
+        Trigger.bWeaponActivates || (Trigger.bVehicleActivates && !Activator))
     {
         return false;
     }
@@ -47616,12 +48655,13 @@ bool ARedFactionImportedLevelActor::IsImportedTriggerActivationEligible(
         {
             return false;
         }
-        const bool bPlayer = ActivatingPawn->IsPlayerControlled();
+        // A match has players only. Bots stand in for them.
+        const bool bPlayer = ActivatingPawn->IsPlayerControlled() || GetNetMode() != NM_Standalone;
         const auto* Character = Cast<ARedFactionBrowserCharacter>(Activator);
         const int64 SourceUid = Character ? Character->GetOriginalAISourceEntityUid() : 0;
-        // Current browser characters represent direct players/NPCs. Player-
-        // associated vehicle common owners and attached-vehicle use are pending.
-        if (!AllowsImportedTriggerCharacter(Trigger,bPlayer,SourceUid,bPlayer,false)) return false;
+        const bool bDriving = Character && Character->GetVehicle();
+        if (Trigger.bVehicleActivates && !bDriving) return false;
+        if (!AllowsImportedTriggerCharacter(Trigger,bPlayer,SourceUid,bPlayer,bDriving)) return false;
     }
     return true;
 }
@@ -47750,6 +48790,9 @@ void ARedFactionImportedLevelActor::RebuildSpawnedClutterActors()
     UWorld* World = GetWorld();
     if (!World || ImportedLevel.Clutters.Num() == 0)
     {
+        SpawnImportedSecurityCameras();
+        SpawnImportedVehicles();
+        SpawnImportedCreatures();
         return;
     }
 
@@ -47869,7 +48912,9 @@ void ARedFactionImportedLevelActor::RebuildSpawnedClutterActors()
             MeshAsset = &MeshAssetsByFilename.Add(MeshKey, MoveTemp(DecodedMesh));
         }
 
-        const FTransform SpawnTransform(Clutter.Orientation.Rotation, Clutter.Position);
+        // Placements face +X, converted models face -Y.
+        const FTransform SpawnTransform(
+            Clutter.Orientation.Rotation.Quaternion() * FRotator(0.0, 90.0, 0.0).Quaternion(), Clutter.Position);
         ARedFactionImportedMeshActor* ClutterActor = World->SpawnActorDeferred<ARedFactionImportedMeshActor>(
             ARedFactionImportedMeshActor::StaticClass(),
             SpawnTransform,
@@ -47948,6 +48993,15 @@ void ARedFactionImportedLevelActor::RebuildSpawnedClutterActors()
         }
 
         SpawnedClutterActors.Add(ClutterActor);
+        if (MeshAsset)
+            if (URedFactionLampHaloSubsystem* Halos = World->GetSubsystem<URedFactionLampHaloSubsystem>())
+            {
+                Halos->AddLamp(*ClutterActor, Clutter.ClassName, *MeshAsset);
+                Halos->AddModelSurfaceLamps(*ClutterActor, Clutter.ClassName, *MeshAsset, ImportedLevel.Lights);
+            }
+        if (Definition.bIsScreen)
+            URedFactionSecurityMonitorComponent::Attach(*ClutterActor, Definition.ScreenWidth, Definition.ScreenHeight)
+                ->SetUsable(Definition.bUsableMonitor);
         if (const bool* Protected = MissionCommonProtectionOverrides.Find(ClutterActor->GetSourceClutterUid()))
             SetImportedActorProtection(ClutterActor, *Protected);
         RegisterImportedClutterCommonObject(ClutterActor);
@@ -47956,6 +49010,9 @@ void ARedFactionImportedLevelActor::RebuildSpawnedClutterActors()
         ++SpawnedCount;
     }
 
+    SpawnImportedSecurityCameras();
+    SpawnImportedVehicles();
+    SpawnImportedCreatures();
     RebuildRetailHUDTargetRegistry(DefinitionsByClass);
 
     UE_LOG(
@@ -48281,10 +49338,49 @@ void ARedFactionImportedLevelActor::ApplyRuntimeLightIntensityPresentation(
         const float IntensityMultiplier = FMath::Max(
             GetRuntimeLightIntensityMultiplierByIndex(LightIndex),
             0.0f);
+        // Scripted and flickering lights own their intensity from here on.
+        RuntimeLightFadesByIndex.Remove(LightIndex);
         LightComponent->SetIntensity(FMath::Clamp(
             IntensityMultiplier * Binding->IntensityPerMultiplier,
             0.0f,
             Binding->MaximumIntensity));
+        if (ImportedLevel.Lights.IsValidIndex(LightIndex))
+        {
+            const FRedFactionLevelLight& Light = ImportedLevel.Lights[LightIndex];
+            GrowRuntimeLightReach(*LightComponent, Light.Color, Light.AttenuationRadius,
+                FRedFactionGraphicsPipelineProfile::ForPipeline(GraphicsPipeline));
+        }
+    }
+}
+
+void ARedFactionImportedLevelActor::UpdateRuntimeLightFades(
+    const float DeltaSeconds)
+{
+    static constexpr float FadeSeconds = 0.25f;
+    if (bImportedWorldPaused || !FMath::IsFinite(DeltaSeconds) || DeltaSeconds <= 0.0f)
+    {
+        return;
+    }
+    for (auto It = RuntimeLightFadesByIndex.CreateIterator(); It; ++It)
+    {
+        FRuntimeLightFade& Fade = It.Value();
+        Fade.ElapsedSeconds += DeltaSeconds;
+        const float Alpha = FMath::Clamp(Fade.ElapsedSeconds / FadeSeconds, 0.0f, 1.0f);
+        const FRuntimeLightPresentationBinding* Binding =
+            RuntimeLightPresentationByIndex.Find(It.Key());
+        AActor* LightActor = Binding ? Binding->LightActor.Get() : nullptr;
+        ULightComponent* LightComponent = LightActor
+            ? LightActor->FindComponentByClass<ULightComponent>()
+            : nullptr;
+        if (LightComponent)
+        {
+            LightComponent->SetIntensity(
+                FMath::Lerp(Fade.StartIntensity, Fade.TargetIntensity, Alpha));
+        }
+        if (!LightComponent || Alpha >= 1.0f)
+        {
+            It.RemoveCurrent();
+        }
     }
 }
 
@@ -48367,6 +49463,29 @@ void ARedFactionImportedLevelActor::RefreshRuntimeLightSelection(const float Del
     {
         RuntimeLightSelectionRefreshAccumulator = 0.0f;
         return;
+    }
+
+    // Crossing a liquid surface must change the fog on the same frame, with or
+    // without runtime lights.
+    if (GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal &&
+        bApplyImportedEnvironmentLighting && !bImportedWorldPaused)
+    {
+        if (const APlayerCameraManager* Camera =
+                UGameplayStatics::GetPlayerCameraManager(this, 0))
+        {
+            const bool bSubmerged = ResolveUnrealViewLiquidFog(
+                ImportedLevel.LevelProperties,
+                ImportedLevel.Rooms,
+                ResolveImportedLightQueryPosition(
+                    Camera->GetCameraLocation(),
+                    true,
+                    ProceduralMeshComponent)).bUsesLiquidRoom;
+            if (bSubmerged != bUnrealFogViewSubmerged)
+            {
+                bUnrealFogViewSubmerged = bSubmerged;
+                RefreshImportedEnvironmentLighting();
+            }
+        }
     }
 
     if (!bSpawnLevelLights)
@@ -48465,7 +49584,10 @@ void ARedFactionImportedLevelActor::RefreshRuntimeLightSelection(const float Del
 
     const int32 PreviousViewRelevantRuntimeLightCount = ViewRelevantRuntimeLightCount;
     const int32 PreviousViewRoomIndex = LastRuntimeLightSelectionViewRoomIndex;
-    RebuildSpawnedLevelLights();
+    if (!KeepRuntimeLightsForView(ViewLocation, ViewRoomIndex))
+    {
+        RebuildSpawnedLevelLights();
+    }
     // The aperture pool is view-prioritized independently of authored light
     // admission, so movement must also retarget it when no room count changes.
     RefreshUnrealGeoApertureLights();
@@ -48477,8 +49599,53 @@ void ARedFactionImportedLevelActor::RefreshRuntimeLightSelection(const float Del
     }
 }
 
+// The Unreal look keeps every light of the level on, so walking around only
+// changes which of them reach the camera. Setting them all up again would stall
+// the frame for nothing.
+bool ARedFactionImportedLevelActor::KeepRuntimeLightsForView(
+    const FVector& ViewLocation, const int32 ViewRoomIndex)
+{
+    if (GraphicsPipeline != ERedFactionGraphicsPipeline::Unreal ||
+        !bAllRuntimeLightsActive || !IsFiniteVector(ViewLocation) ||
+        !FMath::IsNearlyEqual(LastRuntimeLightFillPressure,
+            ResolveUnrealLightFillPressure(ViewRoomIndex, ActiveRuntimeLightCount), 0.001f))
+    {
+        return false;
+    }
+    int32 ViewRelevantLights = 0;
+    for (const auto& Pair : RuntimeLightPresentationByIndex)
+    {
+        if (!Pair.Value.LightActor.IsValid() || !ImportedLevel.Lights.IsValidIndex(Pair.Key))
+        {
+            return false;
+        }
+        ViewRelevantLights += EvaluateRuntimeLightPointInfluence(
+            ImportedLevel.Lights[Pair.Key], ViewLocation).bInsideFiniteVolume ? 1 : 0;
+    }
+    ViewRelevantRuntimeLightCount = ViewRelevantLights;
+    LastRuntimeLightSelectionViewLocation = ViewLocation;
+    bHasRuntimeLightSelectionViewLocation = true;
+    LastRuntimeLightSelectionViewRoomIndex = ViewRoomIndex;
+    return true;
+}
+
+float ARedFactionImportedLevelActor::ResolveUnrealLightFillPressure(
+    const int32 ViewRoomIndex, const int32 LightCount) const
+{
+    const float AmbientLuminance = ResolveModernEnvironmentAmbientColor(
+        ImportedLevel.Rooms,
+        ViewRoomIndex,
+        ImportedLevel.LevelProperties.bIsValid
+            ? ImportedLevel.LevelProperties.AmbientColor.ReinterpretAsLinear()
+            : FLinearColor(0.20f, 0.20f, 0.20f)).GetLuminance();
+    const float LightDensity = FMath::Clamp(static_cast<float>(LightCount) / 96.0f, 0.0f, 1.0f);
+    return FMath::Clamp(
+        (FMath::Clamp(AmbientLuminance, 0.0f, 1.0f) * 0.45f) + (LightDensity * 0.90f), 0.0f, 1.0f);
+}
+
 void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
 {
+    bAllRuntimeLightsActive = false;
     // Pipeline changes and explicit refreshes can reach this path before the
     // client's RFL import. Preserve the replicated overlay until ImportNow()
     // validates it against the authored light topology.
@@ -48520,6 +49687,24 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
 
     const bool bUseUnrealGraphicsPipeline =
         GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal;
+    // Remember what each light currently shows so the new selection can ease
+    // from it. Empty on the first build, which therefore applies immediately.
+    TMap<int32, float> PreviousLightIntensities;
+    if (bUseUnrealGraphicsPipeline)
+    {
+        for (const auto& Pair : RuntimeLightPresentationByIndex)
+        {
+            const AActor* LightActor = Pair.Value.LightActor.Get();
+            const ULightComponent* LightComponent = LightActor
+                ? LightActor->FindComponentByClass<ULightComponent>()
+                : nullptr;
+            if (LightComponent)
+            {
+                PreviousLightIntensities.Add(Pair.Key, LightComponent->Intensity);
+            }
+        }
+    }
+    RuntimeLightFadesByIndex.Reset();
     RuntimeLightPresentationByIndex.Reset();
     OriginalRuntimeLightIndicesByMaskBit.Reset();
     OriginalRuntimeSectionLightMasks.Reset();
@@ -48692,14 +49877,6 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
         BuildRfOriginalWorldReceiverBounds(
             SelectionReceiverBounds,
             OriginalWorldReceiverBounds);
-    const FLinearColor RuntimeLevelAmbientColor =
-        ImportedLevel.LevelProperties.bIsValid
-            ? ImportedLevel.LevelProperties.AmbientColor.ReinterpretAsLinear()
-            : FLinearColor(0.20f, 0.20f, 0.20f);
-    const float AmbientLuminance = ResolveModernEnvironmentAmbientColor(
-        ImportedLevel.Rooms,
-        SelectionViewRoomIndex,
-        RuntimeLevelAmbientColor).GetLuminance();
     float LevelRadius = 3500.0f;
     if (ProceduralMeshComponent)
     {
@@ -48716,14 +49893,17 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
         : CountEligibleOriginalTransientWorldPointLights();
     const int32 EligibleOriginalRendererLightCount =
         EligibleImportedLightCount + EligibleOriginalTransientLightCount;
-    const float RuntimeLightDensity = EligibleImportedLightCount > 0
-        ? FMath::Clamp(static_cast<float>(EligibleImportedLightCount) / 96.0f, 0.0f, 1.0f)
-        : 0.0f;
     const float InteriorFillPressure = bUseUnrealGraphicsPipeline
-        ? FMath::Clamp((FMath::Clamp(AmbientLuminance, 0.0f, 1.0f) * 0.45f) + (RuntimeLightDensity * 0.90f), 0.0f, 1.0f)
+        ? ResolveUnrealLightFillPressure(SelectionViewRoomIndex, EligibleImportedLightCount)
         : 0.0f;
+    // Unreal keeps every authored light of a 2001-era level resident, so lights
+    // never appear as the player approaches. MaxRuntimeLights still limits it
+    // when set below its default.
+    static constexpr int32 DefaultMaxRuntimeLights = 48;
     const int32 EffectiveMaxRuntimeLights = bUseUnrealGraphicsPipeline
-        ? FMath::Clamp(FMath::Min(MaxRuntimeLights, FMath::RoundToInt(FMath::Lerp(14.0f, 10.0f, InteriorFillPressure))), 0, MaxRuntimeLights)
+        ? (MaxRuntimeLights >= DefaultMaxRuntimeLights
+            ? EligibleImportedLightCount
+            : FMath::Max(MaxRuntimeLights, 0))
         : ResolveRfOriginalWorldDynamicLightLimit(
             EligibleOriginalRendererLightCount,
             MaxRuntimeLights);
@@ -48739,10 +49919,10 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
     }
 
     const float EffectiveRuntimeLightMaxDrawDistance = bUseUnrealGraphicsPipeline
-        ? FMath::Min(RuntimeLightMaxDrawDistance, FMath::Clamp(LevelRadius * 1.15f, 3000.0f, 6500.0f))
+        ? FMath::Min(RuntimeLightMaxDrawDistance, FMath::Clamp(LevelRadius * 1.15f, 6000.0f, 9000.0f))
         : RuntimeLightMaxDrawDistance;
     const float RuntimeLightIntensityScale = bUseUnrealGraphicsPipeline
-        ? FMath::Lerp(0.54f, 0.36f, InteriorFillPressure)
+        ? FMath::Lerp(4.6f, 3.2f, InteriorFillPressure)
         : 1.0f;
     const float CoverageCellSize = bUseUnrealGraphicsPipeline
         ? FMath::Clamp(LevelRadius * FMath::Lerp(0.20f, 0.16f, InteriorFillPressure), 900.0f, 2100.0f)
@@ -48882,6 +50062,18 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
             ShadowRangePreference *
             (Light.bSpotLight ? 1.2f : 1.0f) *
             (Candidate.bTubeLight ? 1.35f : 1.0f);
+        if (bUseUnrealGraphicsPipeline)
+        {
+            // Hysteresis: incumbents keep their slot unless clearly outranked.
+            if (PreviousSelectedRuntimeLightIndices.Contains(Candidate.LightIndex))
+            {
+                Candidate.Importance *= 1.35f;
+            }
+            if (PreviousShadowedRuntimeLightIndices.Contains(Candidate.LightIndex))
+            {
+                Candidate.ShadowImportance *= 1.35f;
+            }
+        }
     }
 
     if (bUseUnrealGraphicsPipeline)
@@ -49242,6 +50434,16 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
         }
     }
 
+    if (bUseUnrealGraphicsPipeline)
+    {
+        PreviousSelectedRuntimeLightIndices.Reset();
+        for (const FRuntimeLightCandidate& SelectedCandidate : SelectedLightCandidates)
+        {
+            PreviousSelectedRuntimeLightIndices.Add(SelectedCandidate.LightIndex);
+        }
+        PreviousShadowedRuntimeLightIndices = ShadowedLightIndices;
+    }
+
     TMap<int32, int32> FinalSelectedLightsPerRoom;
     TMap<FIntVector, int32> FinalSelectedLightsPerCell;
     TSet<int32> SelectedCoverageRooms;
@@ -49285,9 +50487,18 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
             const FVector Segment = Second - First;
             TubePresentationLength = static_cast<float>(Segment.Size());
             if (!FMath::IsFinite(TubePresentationLength)) continue;
-            // UE's elongated source is centered; its X axis follows the RF
-            // RIGHT-row segment. Projection separately uses native endpoint A.
-            if (!Segment.IsNearlyZero()) LightRotation = Segment.Rotation();
+            // UE's elongated source is centered and lies along its Z axis, which
+            // follows the RF RIGHT-row segment. Projection separately uses
+            // native endpoint A.
+            if (!Segment.IsNearlyZero()) LightRotation = FRotationMatrix::MakeFromZ(Segment).Rotator();
+        }
+        FVector UnrealLightPosition = Light.Position;
+        if (bUseUnrealGraphicsPipeline)
+        {
+            if (UnrealLightPlacements.Num() != ImportedLevel.Lights.Num()) UpdateUnrealLightPlacements();
+            const FVector4& Placement = UnrealLightPlacements[LightIndex];
+            UnrealLightPosition = FVector(Placement);
+            TubePresentationLength = static_cast<float>(Placement.W);
         }
         const bool bCastShadowsForThisLight = bUseUnrealGraphicsPipeline
             ? ShadowedLightIndices.Contains(LightIndex)
@@ -49298,30 +50509,42 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
         const float CoverageIntensityScale = bUseUnrealGraphicsPipeline
             ? FMath::Clamp(1.0f / (1.0f + (static_cast<float>(FMath::Max(CoverageOccupancy - 1, 0)) * 0.12f)), 0.72f, 1.0f)
             : 1.0f;
-        const float ShadowFocusIntensityScale = bUseUnrealGraphicsPipeline
-            ? (bCastShadowsForThisLight
-                ? (Candidate.bSpotLight ? 1.18f : (Candidate.bTubeLight ? 1.14f : 1.08f))
-                : 0.72f)
-            : 1.0f;
         const float TubeSourceIntensityScale = bUseUnrealGraphicsPipeline && Candidate.bTubeLight
             ? (bCastShadowsForThisLight ? 1.10f : 0.92f)
             : 1.0f;
+        // The lightmap already holds the bright patch around a wall lamp.
+        const float WallLightIntensityScale = FMath::Lerp(
+            1.0f,
+            PipelineProfile.RuntimeWallLightIntensityScale,
+            FMath::Clamp(
+                static_cast<float>(FVector::Dist(UnrealLightPosition, Light.Position)) /
+                    FMath::Max(PipelineProfile.RuntimeLightWallClearanceCentimeters, 1.0f),
+                0.0f,
+                1.0f));
+        // The original's light falls off evenly over its reach; a physical one
+        // concentrates near the source, so short reaches need less power.
+        const float ReachIntensityScale = PipelineProfile.RuntimeLightFullPowerReachCentimeters > 0.0f
+            ? FMath::Clamp(FMath::Square(
+                Light.AttenuationRadius / PipelineProfile.RuntimeLightFullPowerReachCentimeters), 0.02f, 1.0f)
+            : 1.0f;
         const float EffectivePerLightIntensityScale = RuntimeLightIntensityScale *
+            ReachIntensityScale *
             CoverageIntensityScale *
-            ShadowFocusIntensityScale *
+            WallLightIntensityScale *
             TubeSourceIntensityScale;
         const float IntensityPerMultiplier =
             (Light.bSpotLight ? 4200.0f : 3600.0f) *
             EffectivePerLightIntensityScale;
-        const float MaximumIntensity = Light.bSpotLight ? 50000.0f : 45000.0f;
-        const float SourceDrawDistanceScale = bUseUnrealGraphicsPipeline
-            ? (Candidate.bTubeLight ? 1.05f : 1.0f)
-            : 1.0f;
+        const float MaximumIntensity = (Light.bSpotLight ? 50000.0f : 45000.0f) *
+            (bUseUnrealGraphicsPipeline ? 10.0f : 1.0f);
+        const float VisibleReach = ResolveRuntimeLightVisibleReach(
+            Light.AttenuationRadius,
+            FMath::Clamp(Candidate.Brightness * IntensityPerMultiplier, 0.0f, MaximumIntensity),
+            Light.Color,
+            PipelineProfile);
+        // Zero disables UE's draw-distance cull for modern lights.
         const float PerLightMaxDrawDistance = bUseUnrealGraphicsPipeline
-            ? FMath::Clamp(
-                EffectiveRuntimeLightMaxDrawDistance * SourceDrawDistanceScale * (bCastShadowsForThisLight ? 1.08f : 0.78f),
-                2400.0f,
-                EffectiveRuntimeLightMaxDrawDistance * 1.15f)
+            ? 0.0f
             : EffectiveRuntimeLightMaxDrawDistance;
         const FRuntimeLightSourceShape SourceShape =
             ResolveRuntimeLightSourceShape(Light, PipelineProfile);
@@ -49360,7 +50583,7 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
                 {
                     SpotLightComponent->SetMobility(EComponentMobility::Movable);
                     ApplyImportedRuntimeLightTransform(
-                        *SpotLight, ProceduralMeshComponent, Light, bUseUnrealGraphicsPipeline, LightRotation);
+                        *SpotLight, ProceduralMeshComponent, Light, bUseUnrealGraphicsPipeline, LightRotation, UnrealLightPosition);
                     SpotLightComponent->SetVisibility(true, true);
                     SpotLightComponent->SetLightingChannels(true, false, false);
 #if PLATFORM_MAC
@@ -49371,8 +50594,10 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
                         Candidate.Brightness * IntensityPerMultiplier,
                         0.0f,
                         MaximumIntensity));
-                    SpotLightComponent->SetAttenuationRadius(FMath::Max(Light.AttenuationRadius, 1.0f));
+                    SpotLightComponent->SetAttenuationRadius(VisibleReach);
                     SpotLightComponent->SetLightColor(Light.Color.ReinterpretAsLinear(), true);
+                    SpotLightComponent->SetSpecularScale(
+                        PipelineProfile.RuntimeLightSpecularScale);
                     SpotLightComponent->SetSourceRadius(
                         SourceShape.SourceRadiusCentimeters);
                     SpotLightComponent->SetSoftSourceRadius(
@@ -49424,7 +50649,7 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
                 {
                     PointLightComponent->SetMobility(EComponentMobility::Movable);
                     ApplyImportedRuntimeLightTransform(
-                        *PointLight, ProceduralMeshComponent, Light, bUseUnrealGraphicsPipeline, LightRotation);
+                        *PointLight, ProceduralMeshComponent, Light, bUseUnrealGraphicsPipeline, LightRotation, UnrealLightPosition);
                     PointLightComponent->SetVisibility(true, true);
                     PointLightComponent->SetLightingChannels(true, false, false);
 #if PLATFORM_MAC
@@ -49435,8 +50660,10 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
                         Candidate.Brightness * IntensityPerMultiplier,
                         0.0f,
                         MaximumIntensity));
-                    PointLightComponent->SetAttenuationRadius(FMath::Max(Light.AttenuationRadius, 1.0f));
+                    PointLightComponent->SetAttenuationRadius(VisibleReach);
                     PointLightComponent->SetLightColor(Light.Color.ReinterpretAsLinear(), true);
+                    PointLightComponent->SetSpecularScale(
+                        PipelineProfile.RuntimeLightSpecularScale);
                     PointLightComponent->SetSourceRadius(
                         SourceShape.SourceRadiusCentimeters);
                     PointLightComponent->SetSoftSourceRadius(
@@ -49513,6 +50740,31 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
 
     ActiveRuntimeLightCount = SpawnedLightCount;
     ViewRelevantRuntimeLightCount = ViewRelevantLightCount;
+    LastRuntimeLightFillPressure = InteriorFillPressure;
+    bAllRuntimeLightsActive = bUseUnrealGraphicsPipeline &&
+        SpawnedLightCount > 0 && SpawnedLightCount == EligibleImportedLightCount;
+
+    if (!PreviousLightIntensities.IsEmpty())
+    {
+        for (const auto& Pair : RuntimeLightPresentationByIndex)
+        {
+            AActor* LightActor = Pair.Value.LightActor.Get();
+            ULightComponent* LightComponent = LightActor
+                ? LightActor->FindComponentByClass<ULightComponent>()
+                : nullptr;
+            if (!LightComponent)
+            {
+                continue;
+            }
+            const float StartIntensity = PreviousLightIntensities.FindRef(Pair.Key);
+            const float TargetIntensity = LightComponent->Intensity;
+            if (!FMath::IsNearlyEqual(StartIntensity, TargetIntensity, 1.0f))
+            {
+                RuntimeLightFadesByIndex.Add(Pair.Key, {StartIntensity, TargetIntensity, 0.0f});
+                LightComponent->SetIntensity(StartIntensity);
+            }
+        }
+    }
 
     if (SpawnedLightCount > 0)
     {

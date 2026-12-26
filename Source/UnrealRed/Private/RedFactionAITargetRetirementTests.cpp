@@ -1,6 +1,7 @@
 #include "RedFactionAIController.h"
 #include "RedFactionBrowserCharacter.h"
 #include "RedFactionImportedLevelActor.h"
+#include "RedFactionRealLevelTestFixture.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Components/CapsuleComponent.h"
@@ -66,6 +67,10 @@ bool FRedFactionAltAITargetRetirementRuntimeTest::RunTest(const FString& Paramet
     World->InitializeActorsForPlay(FURL());
     World->BeginPlay();
     World->GetWorldSettings()->NotifyBeginPlay();
+    // COMMON body identities need an imported level with published geometry.
+    FString DisplacedLevelError;
+    if (!TestNotNull(TEXT("A displaced retail level publishes COMMON ownership"),
+        RedFactionRealLevelTest::SpawnDisplacedRetailLevel(World, DisplacedLevelError))) { AddError(DisplacedLevelError); return false; }
     // Only the observation/fire-admission clock advances in this fixture.
     // Every tested sense sample is delivered through the real component queue.
     World->TimeSeconds = 100.0;

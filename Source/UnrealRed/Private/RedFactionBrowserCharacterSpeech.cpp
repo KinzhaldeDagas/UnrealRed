@@ -1,5 +1,7 @@
 #include "RedFactionBrowserCharacter.h"
 
+#include "RedFactionGameSettings.h"
+#include "Sound/SoundClass.h"
 #include "AudioDevice.h"
 #include "Components/AudioComponent.h"
 #include "Engine/GameInstance.h"
@@ -66,6 +68,7 @@ struct FRedFactionCharacterPhysicalSphereOwner
     uint64 CommonIdentity=0;
     uint64 Revision=0;
     bool bStanceUnavailable=false;
+    bool bCoverCrouched=false;
     bool bReady=false;
     bool bActiveSprings=false;
     TSharedPtr<FRedFactionCharacterClassPose> Class;
@@ -575,6 +578,7 @@ struct ARedFactionBrowserCharacter::FDecodedEntitySpeechBackend final : IRedFact
             return ERedFactionSpeechAccess::Unavailable;
         }
         TStrongObjectPtr<USoundWaveProcedural> Candidate(FiniteWave);
+        if (FiniteWave) FiniteWave->SoundClassObject = FRedFactionGameSettings::GetSoundClass(ERedFactionSoundGroup::Messages);
         if (!Current()) return ERedFactionSpeechAccess::Unavailable;
         if (!Candidate.IsValid()) return ERedFactionSpeechAccess::Ready;
         if (!State->Audio.IsValid())
@@ -756,6 +760,7 @@ struct ARedFactionBrowserCharacter::FDecodedEntitySpeechBackend final : IRedFact
             return ERedFactionSpeechAccess::Unavailable;
         }
         TStrongObjectPtr<USoundWaveProcedural> Candidate(FiniteWave);
+        if (FiniteWave) FiniteWave->SoundClassObject = FRedFactionGameSettings::GetSoundClass(ERedFactionSoundGroup::Messages);
         if (!Current()) return ERedFactionSpeechAccess::Unavailable;
         if (!Candidate.IsValid()) return ERedFactionSpeechAccess::Ready;
         TStrongObjectPtr<USoundAttenuation> Attenuation(NewObject<USoundAttenuation>(Candidate.Get()));
@@ -1798,5 +1803,42 @@ bool ARedFactionBrowserCharacter::RefreshDecodedEntitySpeechReferencePoint(
     State->RetainedReferencePointRF=NextPointRF;
     State->bReferencePointAvailable=true;
     OutError.Reset();
+    return true;
+}
+
+bool ARedFactionBrowserCharacter::ResolveOriginalCoverStance(bool Apply, bool& HasRecords,
+    float& LowerBy, bool& Crouched, FString& Error)
+{
+    using namespace RedFactionOriginalPhysicalSpheres;
+    TArray<FBodySphere> Body;
+    TSharedPtr<FRedFactionCharacterPhysicalSphereOwner> Held;
+    uint64 Revision = 0;
+    if (!CaptureDecodedPhysicalSphereBodyFrame(Body, Held, Revision, Error) || !Held || !Held->Class)
+        return false;
+    const auto Prepared = Held->Class;
+    if (!Prepared->bPhysicalInputsReady || !IsDecodedCharacterClassPoseCurrent(Prepared) ||
+        !IsDecodedPhysicalSphereBodyValueCurrent(Held, Revision)) return false;
+    // 4354D0 uses active slots 9/8. The first pose cache may outlive animation rebinding.
+    HasRecords = StateAnimations.FindRef(TEXT("attack_crouch")).IsValid() ||
+        StateAnimations.FindRef(TEXT("crouch")).IsValid();
+    Crouched = Held->bCoverCrouched;
+    if (!HasRecords) return !Apply;
+    const auto& Cache = Prepared->Physical;
+    if (!PhysicalGameplayClassName.Equals(Prepared->NativeClass, ESearchCase::IgnoreCase) ||
+        !Cache.bHasCrouch || !Cache.bCrouchReady || !Cache.bStandClearanceKnown ||
+        !FMath::IsFinite(Cache.StandClearanceRF))
+    {
+        Error = TEXT("Mode12 requires matching gameplay/model F74 and a prepared crouch pose.");
+        return false;
+    }
+    LowerBy = Cache.StandClearanceRF;
+    if (!Apply) return true;
+    if (!UpdateBodyCenters(Cache, true, Body, Error) ||
+        !IsDecodedPhysicalSphereBodyValueCurrent(Held, Revision)) return false;
+    // 436100 physical24 prefix. Keep standing radii, spring values and the birth copy.
+    Held->bCoverCrouched = true;
+    Held->Body = MoveTemp(Body);
+    if (++Held->Revision == 0) ++Held->Revision;
+    Crouched = true;
     return true;
 }

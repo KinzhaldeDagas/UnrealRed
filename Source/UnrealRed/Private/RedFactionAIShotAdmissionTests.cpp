@@ -3,6 +3,7 @@
 #include "RedFactionBrowserCharacter.h"
 #include "RedFactionCombatMath.h"
 #include "RedFactionImportedLevelActor.h"
+#include "RedFactionRealLevelTestFixture.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Components/BoxComponent.h"
@@ -65,6 +66,10 @@ bool FRedFactionAIShotAdmissionRuntimeTest::RunTest(const FString& Parameters)
     World->CreateAISystem();
     World->InitializeActorsForPlay(FURL());
     World->BeginPlay();
+    // COMMON body identities need an imported level with published geometry.
+    FString DisplacedLevelError;
+    if (!TestNotNull(TEXT("A displaced retail level publishes COMMON ownership"),
+        RedFactionRealLevelTest::SpawnDisplacedRetailLevel(World, DisplacedLevelError))) { AddError(DisplacedLevelError); return false; }
     auto* Shooter = World->SpawnActor<ARedFactionBrowserCharacter>();
     auto* Target = World->SpawnActor<ARedFactionBrowserCharacter>();
     auto* Ally = World->SpawnActor<ARedFactionBrowserCharacter>();
@@ -77,6 +82,8 @@ bool FRedFactionAIShotAdmissionRuntimeTest::RunTest(const FString& Parameters)
         return false;
     }
     Level->bEnableGeomod = false;
+    // Only a body that began play is registered as a damage recipient.
+    Target->DispatchBeginPlay();
     for (auto* Character : {Shooter, Target, Ally})
     {
         Character->bLifeInitialized = true;

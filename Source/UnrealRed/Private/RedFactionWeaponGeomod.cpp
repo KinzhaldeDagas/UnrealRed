@@ -87,7 +87,7 @@ ERedFactionWeaponGeomodApplyResult RedFactionWeaponGeomod::ApplyImpact(
     }
     if (!ImpactIdentity || !ImpactIdentity->IsValid())
     {
-        OutError = TEXT("Weapon GeoMod requires an authoritative pre-mutation impact room.");
+        OutError = FString::Printf(TEXT("Weapon GeoMod requires an authoritative pre-mutation impact room at %s."), *WorldOrigin.ToCompactString());
         return ERedFactionWeaponGeomodApplyResult::Rejected;
     }
 

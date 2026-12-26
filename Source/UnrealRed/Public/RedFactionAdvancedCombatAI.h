@@ -57,6 +57,7 @@ struct UNREALRED_API FRedFactionAltAIWeaponCandidate
     float ExpectedDamagePerSecond = 0.0f;
     float AmmoFraction = 1.0f;
     float ReloadTimeSeconds = 0.0f;
+    float Preference = 0.0f;
     bool bUsable = false;
     bool bCanFireNow = true;
     bool bCanReload = false;
@@ -122,6 +123,76 @@ struct UNREALRED_API FRedFactionAltAIScavengeSelection
         float MaximumObservationAgeSeconds);
 };
 
+// Places to check after a target was lost. Values describe the searcher's own
+// view, route and squad; none may come from the target's live position.
+struct UNREALRED_API FRedFactionAltAISearchCandidate
+{
+    int32 StableIdentifier = INDEX_NONE;
+    float PathLengthCentimeters = 0.0f;
+    float HeadingDot = 0.0f;
+    float NearestSearchedDistanceCentimeters = TNumericLimits<float>::Max();
+    float NearestPeerDistanceCentimeters = TNumericLimits<float>::Max();
+    bool bAlreadyInView = false;
+};
+
+struct UNREALRED_API FRedFactionAltAISearchSelection
+{
+    int32 StableIdentifier = INDEX_NONE;
+    float UtilityCost = TNumericLimits<float>::Max();
+
+    static FRedFactionAltAISearchSelection Select(
+        TConstArrayView<FRedFactionAltAISearchCandidate> Candidates,
+        float MaximumPathLengthCentimeters);
+};
+
+// Places to run to when a live explosive is close by.
+struct UNREALRED_API FRedFactionAltAIEvasionCandidate
+{
+    int32 StableIdentifier = INDEX_NONE;
+    float PathLengthCentimeters = 0.0f;
+    // Distance beyond the blast, or a large value behind solid cover.
+    float BlastClearanceCentimeters = 0.0f;
+    // How much closer to the explosive the way there leads.
+    float ApproachCentimeters = 0.0f;
+    float NearestPeerDistanceCentimeters = TNumericLimits<float>::Max();
+};
+
+struct UNREALRED_API FRedFactionAltAIEvasionSelection
+{
+    int32 StableIdentifier = INDEX_NONE;
+    float UtilityCost = TNumericLimits<float>::Max();
+
+    static FRedFactionAltAIEvasionSelection Select(
+        TConstArrayView<FRedFactionAltAIEvasionCandidate> Candidates,
+        float MaximumPathLengthCentimeters,
+        float CurrentClearanceCentimeters);
+};
+
+// Places of the path grid to walk to while nothing else is going on.
+struct UNREALRED_API FRedFactionAltAIPatrolCandidate
+{
+    int32 StableIdentifier = INDEX_NONE;
+    float PathLengthCentimeters = 0.0f;
+    float SecondsSinceVisit = TNumericLimits<float>::Max();
+    float HeadingDot = 0.0f;
+    float NearestPeerDistanceCentimeters = TNumericLimits<float>::Max();
+    // 1 in the open, 0 in a corner.
+    float Openness = 1.0f;
+    // A small personal preference, so that not everybody walks the same way.
+    float Bias = 0.0f;
+};
+
+struct UNREALRED_API FRedFactionAltAIPatrolSelection
+{
+    int32 StableIdentifier = INDEX_NONE;
+    float UtilityCost = TNumericLimits<float>::Max();
+
+    static FRedFactionAltAIPatrolSelection Select(
+        TConstArrayView<FRedFactionAltAIPatrolCandidate> Candidates,
+        float PreferredPathLengthCentimeters,
+        float MaximumPathLengthCentimeters);
+};
+
 struct UNREALRED_API FRedFactionAltAICombatContext
 {
     float DistanceToTargetCentimeters = 0.0f;
@@ -152,6 +223,10 @@ struct UNREALRED_API FRedFactionAltAICombatDecision
 
     static FRedFactionAltAICombatDecision Evaluate(
         const FRedFactionAltAICombatContext& Context);
+
+    // Where to move when the decision found no reachable position.
+    static FRedFactionAltAICombatDecision WithoutPosition(
+        const FRedFactionAltAICombatDecision& Decision);
 };
 
 struct UNREALRED_API FRedFactionAltAIFireContext

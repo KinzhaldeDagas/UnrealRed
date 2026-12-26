@@ -1,4 +1,6 @@
 #include "RedFactionWeaponParticleFxActor.h"
+#include "RedFactionCombatLight.h"
+#include "Components/PointLightComponent.h"
 
 #include "Camera/PlayerCameraManager.h"
 #include "Engine/GameInstance.h"
@@ -3064,6 +3066,110 @@ bool ARedFactionWeaponParticleFxActor::ConfigureTrail(
     return true;
 }
 
+FRedFactionWeaponParticleEmitterDefinition ARedFactionWeaponParticleFxActor::MakeLevelEmitterDefinition(
+    const FRedFactionLevelParticleEmitter& Emitter)
+{
+    FRedFactionWeaponParticleEmitterDefinition Out;
+    const auto Spread = [](const FVector2f& Pair, float& Low, float& High)
+    {
+        Low = FMath::Max(Pair.X - Pair.Y, 0.0f);
+        High = FMath::Max(Pair.X + Pair.Y, Low);
+    };
+    const auto Source = [](const FVector& V) { return FVector(V.X, V.Z, -V.Y); };
+    const auto Shade = [](const FColor& C) { return FLinearColor(C.R / 255.0f, C.G / 255.0f, C.B / 255.0f, C.A / 255.0f); };
+    const uint32 Kind = Emitter.EmitterFlags, Flags = Emitter.ParticleFlags;
+    Out.Name = FString::Printf(TEXT("level_%lld"), static_cast<long long>(Emitter.Uid));
+    Out.BitmapName = Emitter.TextureName;
+    Out.SourcePosition = Source(Emitter.Position) / RetailUnitsToUnrealCentimeters;
+    Out.SourceDirection = Source(Emitter.Direction);
+    Out.DirectionRandomness = FMath::Cos(FMath::DegreesToRadians(FMath::Clamp(Emitter.RandomDirectionDegrees, 0.0f, 180.0f)));
+    Out.SpawnRadius = Emitter.SpawnRadius;
+    Spread(Emitter.Velocity, Out.MinimumVelocity, Out.MaximumVelocity);
+    Spread(Emitter.SpawnDelay, Out.MinimumSpawnDelay, Out.MaximumSpawnDelay);
+    Spread(Emitter.Life, Out.MinimumLifeSeconds, Out.MaximumLifeSeconds);
+    Spread(Emitter.ParticleRadius, Out.MinimumParticleRadius, Out.MaximumParticleRadius);
+    Out.GrowthRate = Emitter.Growth;
+    Out.Acceleration = Emitter.Acceleration;
+    Out.GravityScale = Emitter.GravityScale;
+    Out.StartColor = Shade(Emitter.Color);
+    Out.DestinationColor = Shade(Emitter.DestinationColor);
+    Out.OnTimeSeconds = Emitter.OnTime.X;
+    Out.OnTimeVarianceSeconds = Emitter.OnTime.Y;
+    Out.OffTimeSeconds = Emitter.OffTime.X;
+    Out.OffTimeVarianceSeconds = Emitter.OffTime.Y;
+    Out.bAlternateStates = !Emitter.OnTime.IsZero() || !Emitter.OffTime.IsZero();
+    Out.bImmediate = (Kind & 0x2) != 0;
+    Out.bContinuous = (Kind & 0x4) != 0;
+    Out.bDirectionDependent = (Kind & 0x8) != 0;
+    Out.bInitiallyOn = Emitter.bInitiallyOn;
+    Out.bGlow = (Flags & 0x2) != 0;
+    Out.bColorChange = (Flags & 0x4) != 0;
+    Out.bGravity = (Flags & 0x8) != 0;
+    Out.bCollide = (Flags & (0x10 | 0x400 | 0x800)) != 0;
+    Out.bAccelerate = (Flags & 0x40) != 0;
+    Out.bExplodeOnCollision = (Flags & 0x80) != 0;
+    Out.bLoopBitmap = (Flags & 0x100) != 0;
+    Out.bRandomOrientation = (Flags & 0x200) != 0;
+    Out.bCollideLiquid = (Flags & 0x400) != 0;
+    Out.bCollideAndDie = (Flags & 0x800) != 0;
+    Out.bNoDepthCheck = (Flags & 0x2000) != 0;
+    Out.bVelocityStretch = (Flags & 0x4000) != 0;
+    Out.Bounciness = (Flags >> 16) & 0xF;
+    Out.Stickiness = (Flags >> 20) & 0xF;
+    Out.Swirliness = (Flags >> 24) & 0xF;
+    Out.bWind = (Flags >> 28) != 0;
+    return Out;
+}
+
+bool ARedFactionWeaponParticleFxActor::ConfigureLevelEmitter(
+    ARedFactionImportedLevelActor* InLevelActor,
+    const FRedFactionLevelParticleEmitter& Emitter,
+    const bool bEnabled,
+    FString& OutError)
+{
+    if (++EmitterConfigurationSerial == 0) ++EmitterConfigurationSerial;
+    if (!IsValid(InLevelActor) || Emitter.TextureName.IsEmpty() || !ParticleMeshComponent)
+    {
+        OutError = TEXT("The level emitter has no level or no picture.");
+        return false;
+    }
+    LevelActor = InLevelActor;
+    WindLevelGeneration = InLevelActor->GetImportedLevelGeneration();
+    EmitterStates.Reset();
+    Particles.Reset();
+    bLevelEmitter = true;
+    EffectAgeSeconds = 0.0f;
+    RandomStream.Initialize(HashCombine(GetTypeHash(Emitter.Uid), GetTypeHash(Emitter.TextureName)));
+
+    FRedFactionWeaponParticleEmitterState State;
+    State.Definition = MakeLevelEmitterDefinition(Emitter);
+    State.SectionIndex = EnsureRenderSection(State.Definition, State.BitmapFrameCount, &State.BitmapMetadata);
+    State.bCanEmit = false;
+    EmitterStates.Add(MoveTemp(State));
+    bConfigured = true;
+    if (!SetLevelEmitterEnabled(bEnabled)) { OutError = EmitterClockDiagnostic; return false; }
+    OutError.Reset();
+    return true;
+}
+
+bool ARedFactionWeaponParticleFxActor::SetLevelEmitterEnabled(const bool bEnabled)
+{
+    if (!bLevelEmitter || EmitterStates.Num() != 1) return false;
+    if (!bEnabled)
+    {
+        // What is in the air stays there until its time is over.
+        EmitterStates[0].bCanEmit = false;
+        EmitterStates[0].bProcessPerFrame = false;
+        return true;
+    }
+    if (EmitterStates[0].bProcessPerFrame && EmitterStates[0].bCanEmit) return true;
+    EmitterStates[0].bProcessPerFrame = true;
+    EmitterStates[0].Definition.bInitiallyOn = true; // Arms the first particle.
+    const auto Result = InitializeEmitterState(0, true);
+    EmitterClockDiagnostic = Result.Diagnostic;
+    return Result.bPhaseCompleted;
+}
+
 bool ARedFactionWeaponParticleFxActor::ConfigureImpact(
     ARedFactionImportedLevelActor* InLevelActor,
     const TArray<FString>& ImpactVclipNames,
@@ -3430,7 +3536,8 @@ bool ARedFactionWeaponParticleFxActor::SpawnOneShotParticle(
     const float RadiusCentimeters,
     const float LifeSeconds,
     const FLinearColor& Color,
-    FString& OutError)
+    FString& OutError,
+    const bool bGlow)
 {
     UWorld* World = WorldContextObject ? WorldContextObject->GetWorld() : nullptr;
     if (!World || World->GetNetMode() == NM_DedicatedServer)
@@ -3462,7 +3569,8 @@ bool ARedFactionWeaponParticleFxActor::SpawnOneShotParticle(
             RadiusCentimeters,
             LifeSeconds,
             Color,
-            OutError))
+            OutError,
+            bGlow))
     {
         ParticleFx->Destroy();
         return false;
@@ -3478,7 +3586,8 @@ bool ARedFactionWeaponParticleFxActor::ConfigureOneShotParticle(
     const float RadiusCentimeters,
     const float LifeSeconds,
     const FLinearColor& Color,
-    FString& OutError)
+    FString& OutError,
+    const bool bGlow)
 {
     if (++EmitterConfigurationSerial == 0) ++EmitterConfigurationSerial;
     const uint64 Configuration = EmitterConfigurationSerial;
@@ -3518,6 +3627,7 @@ bool ARedFactionWeaponParticleFxActor::ConfigureOneShotParticle(
     State.Definition.MaximumParticleRadius = State.Definition.MinimumParticleRadius;
     State.Definition.StartColor = Color;
     State.Definition.DestinationColor = Color;
+    State.Definition.bGlow = bGlow;
     State.SectionIndex = EnsureRenderSection(
         State.Definition, State.BitmapFrameCount, &State.BitmapMetadata);
     State.bCanEmit = false;
@@ -3641,7 +3751,7 @@ void ARedFactionWeaponParticleFxActor::Tick(const float DeltaSeconds)
     RebuildParticleMesh();
     if (!IsEmitterConfigurationCurrent(Configuration, ConfigurationWorld)) return;
 
-    if (!HasPendingEmission() && Particles.Num() == 0)
+    if (!bLevelEmitter && !HasPendingEmission() && Particles.Num() == 0)
     {
         Destroy();
     }
@@ -4423,12 +4533,49 @@ void ARedFactionWeaponParticleFxActor::UpdateParticles(const float DeltaSeconds)
     }
 }
 
+void ARedFactionWeaponParticleFxActor::RequestGlowLight()
+{
+    URedFactionCombatLightSubsystem* Lights = URedFactionCombatLightSubsystem::Find(this);
+    if (!Lights || Particles.IsEmpty()) return;
+    // Rockets bring their own light.
+    if (const AActor* Source = bTrailEffect ? SourceActor.Get() : nullptr)
+        if (const UPointLightComponent* Own = Source->FindComponentByClass<UPointLightComponent>(); Own && Own->IsVisible()) return;
+
+    FLinearColor Color = FLinearColor::Black;
+    FVector Center = FVector::ZeroVector;
+    float Energy = 0.0f;
+    for (const FRedFactionWeaponParticle& Particle : Particles)
+    {
+        if (!RenderSections.IsValidIndex(Particle.SectionIndex) || !RenderSections[Particle.SectionIndex].bAdditive) continue;
+        FLinearColor Glow = Lights->GetGlow(RenderSections[Particle.SectionIndex].TextureName) * Particle.CurrentColor;
+        const float Area = FMath::Square(FMath::Clamp(Particle.Radius, 0.0f, 600.0f) / 100.0f) * FMath::Clamp(Particle.CurrentColor.A, 0.0f, 1.0f);
+        const float Strength = Area * FMath::Max3(Glow.R, Glow.G, Glow.B);
+        if (!(Strength > 0.0f) || !FMath::IsFinite(Strength)) continue;
+        Color += Glow * Area;
+        Center += Particle.Position * Strength;
+        Energy += Strength;
+    }
+    if (Energy < 0.004f) return;
+    FRedFactionCombatLightRequest Light;
+    Light.Location = Center / Energy;
+    // Keep an explosion on the floor from lighting the floor from inside.
+    if (!bTrailEffect && !bManualBurnPresentation) Light.Location += EffectUp * FMath::Min(40.0f, 60.0f * FMath::Sqrt(Energy));
+    Light.Color = Color / FMath::Max3(Color.R, Color.G, Color.B);
+    const float Size = FMath::Sqrt(Energy);
+    Light.RadiusCentimeters = FMath::Clamp(900.0f * FMath::Sqrt(Size), 60.0f, 1200.0f);
+    Light.Intensity = FMath::Min(9.0f * Size, 9.0f);
+    Light.Fog = 0.15f;
+    Lights->Request(Light);
+}
+
 void ARedFactionWeaponParticleFxActor::RebuildParticleMesh()
 {
     if (!ParticleMeshComponent || RenderSections.Num() == 0)
     {
         return;
     }
+
+    RequestGlowLight();
 
     for (FRedFactionMeshSection& Section : RenderSections)
     {
@@ -4458,6 +4605,8 @@ void ARedFactionWeaponParticleFxActor::RebuildParticleMesh()
         }
     }
 
+    const bool bPullToEye =
+        URedFactionGraphicsPipelineSubsystem::ResolveGraphicsPipeline(this) == ERedFactionGraphicsPipeline::Unreal;
     const FVector ActorOrigin = GetActorLocation();
     for (const FRedFactionWeaponParticle& Particle : Particles)
     {
@@ -4511,7 +4660,14 @@ void ARedFactionWeaponParticleFxActor::RebuildParticleMesh()
             UpAxis = RotatedUp;
         }
 
-        const FVector LocalCenter = Particle.Position - ActorOrigin;
+        FVector Center = Particle.Position;
+        if (bPullToEye)
+        {
+            const double Scale = FRedFactionGlowQuads::PullToEye(Center, CameraLocation, FMath::Max(HalfWidth, HalfHeight));
+            RightAxis *= Scale;
+            UpAxis *= Scale;
+        }
+        const FVector LocalCenter = Center - ActorOrigin;
         const FVector RightExtent = RightAxis * HalfWidth;
         const FVector UpExtent = UpAxis * HalfHeight;
         const int32 BaseVertex = Section.Positions.Num();

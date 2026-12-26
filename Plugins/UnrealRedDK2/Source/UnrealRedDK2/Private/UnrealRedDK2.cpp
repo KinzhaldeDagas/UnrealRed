@@ -10,6 +10,8 @@
 #include "DefaultXRCamera.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/Pawn.h"
+#include "LegacyScreenPercentageDriver.h"
+#include "StereoRendering.h"
 
 namespace
 {
@@ -17,7 +19,9 @@ namespace
     FQuat Pose = FQuat::Identity, Base = FQuat::Identity;
     uint64 LastSequence = 0, LastPacketCycles = 0;
     uint64 SessionGeneration = 0;
-    bool bSession = false, bStereo = false;
+    bool bSession = false, bStereo = false, bFlat = false;
+    FVector2f EyeField = FVector2f::ZeroVector;
+    float PictureWindow = 0.0f, PictureScale = 0.0f, PictureMaxScale = 0.0f; // game thread
     float WorldScale = 100.0f, IPD = 0.064f;
     constexpr float HorizontalFov = 85.0f;
     bool Fresh()
@@ -66,7 +70,7 @@ namespace
             return false;
         }
         virtual bool IsHMDConnected() override { FScopeLock Lock(&PoseMutex); return bSession && Fresh(); }
-        virtual bool IsHMDEnabled() const override { FScopeLock Lock(&PoseMutex); return bSession && bStereo; }
+        virtual bool IsHMDEnabled() const override { FScopeLock Lock(&PoseMutex); return bSession && bStereo && !bFlat; }
         virtual void EnableHMD(bool Allow = true) override { if (!Allow) { FScopeLock Lock(&PoseMutex); bStereo = false; } }
         virtual bool IsStereoEnabled() const override { return IsHMDEnabled(); }
         virtual bool EnableStereo(bool Allow = true) override
@@ -99,7 +103,18 @@ namespace
         virtual bool GetHMDMonitorInfo(MonitorInfo& Info) override
         { Info.MonitorName = TEXT("DK2VR external compositor"); Info.MonitorId = 0; Info.DesktopX = Info.DesktopY = 0; Info.ResolutionX = Info.ResolutionY = 0; return false; }
         virtual void GetFieldOfView(float& Horizontal, float& Vertical) const override
-        { Horizontal = HorizontalFov; Vertical = FMath::RadiansToDegrees(2.0f * FMath::Atan(FMath::Tan(FMath::DegreesToRadians(HorizontalFov / 2)) * 1080.0f / 960.0f)); }
+        {
+            {
+                FScopeLock Lock(&PoseMutex);
+                if (!EyeField.IsZero())
+                {
+                    Horizontal = FMath::RadiansToDegrees(2.0f * FMath::Atan(EyeField.X));
+                    Vertical = FMath::RadiansToDegrees(2.0f * FMath::Atan(EyeField.Y));
+                    return;
+                }
+            }
+            Horizontal = HorizontalFov; Vertical = FMath::RadiansToDegrees(2.0f * FMath::Atan(FMath::Tan(FMath::DegreesToRadians(HorizontalFov / 2)) * 1080.0f / 960.0f));
+        }
         virtual bool IsChromaAbCorrectionEnabled() const override { return false; }
         virtual bool GetHMDDistortionEnabled(EShadingPath) const override { return false; }
         virtual void DrawDistortionMesh_RenderThread(FHeadMountedDisplayPassContext&, const FIntPoint&) override { checkNoEntry(); }
@@ -112,8 +127,9 @@ namespace
         }
         virtual FMatrix GetStereoProjectionMatrix(int32) const override
         {
-            const float X = 1.0f / FMath::Tan(FMath::DegreesToRadians(HorizontalFov / 2));
-            const float Y = X * 960.0f / 1080.0f;
+            float X = 1.0f / FMath::Tan(FMath::DegreesToRadians(HorizontalFov / 2));
+            float Y = X * 960.0f / 1080.0f;
+            { FScopeLock Lock(&PoseMutex); if (!EyeField.IsZero()) { X = 1.0f / EyeField.X; Y = 1.0f / EyeField.Y; } }
             return FMatrix(FPlane(X,0,0,0), FPlane(0,Y,0,0), FPlane(0,0,0,1), FPlane(0,0,FMath::Max(GNearClippingPlane,0.001f),0));
         }
         virtual void GetEyeRenderParams_RenderThread(const FHeadMountedDisplayPassContext&, FVector2D& Scale, FVector2D& Offset) const override
@@ -124,11 +140,19 @@ namespace
             Family.EngineShowFlags.MotionBlur = false;
             Family.EngineShowFlags.HMDDistortion = false;
             Family.EngineShowFlags.StereoRendering = true;
+            // The engine leaves both limits of the picture size out in stereo.
+            if (PictureWindow > 0.0f && Family.SupportsScreenPercentage()) Family.SecondaryViewFraction = PictureWindow;
             if (GWorld) { FScopeLock Lock(&PoseMutex); WorldScale = GWorld->GetWorldSettings()->WorldToMeters; }
         }
         // The XR camera supplies BaseHmdOrientation. Do not overwrite it with
         // identity: that would apply the entire tracked rotation again later.
-        virtual void SetupView(FSceneViewFamily&, FSceneView&) override {}
+        virtual void SetupView(FSceneViewFamily& Family, FSceneView& View) override
+        {
+            // Mirrors and scopes bring their own size.
+            if (PictureScale > 0.0f && IStereoRendering::IsStereoEyeView(View) && !Family.GetScreenPercentageInterface() &&
+                Family.SupportsScreenPercentage() && Family.EngineShowFlags.ScreenPercentage)
+                Family.SetScreenPercentageInterface(new FLegacyScreenPercentageDriver(Family, PictureScale, PictureMaxScale));
+        }
     protected:
         virtual float GetWorldToMetersScale() const override { FScopeLock Lock(&PoseMutex); return WorldScale; }
     };
@@ -155,7 +179,7 @@ bool UnrealRedDK2::SubmitPose(uint64 Sequence, uint64 PacketCycles, double X, do
     return true;
 }
 bool UnrealRedDK2::HasFreshPose() { FScopeLock Lock(&PoseMutex); return Fresh(); }
-bool UnrealRedDK2::IsStereoActive() { FScopeLock Lock(&PoseMutex); return bSession && bStereo; }
+bool UnrealRedDK2::IsStereoActive() { FScopeLock Lock(&PoseMutex); return bSession && bStereo && !bFlat; }
 bool UnrealRedDK2::IsAvailable()
 {
     return GEngine && GEngine->XRSystem && GEngine->StereoRenderingDevice &&
@@ -178,11 +202,25 @@ bool UnrealRedDK2::EnableStereo(bool Enable)
 void UnrealRedDK2::RetireSession()
 {
     EnableStereo(false);
-    FScopeLock Lock(&PoseMutex); bSession = bStereo = false;
+    SetPictureScale(0.0f, 0.0f, 0.0f);
+    FScopeLock Lock(&PoseMutex); bSession = bStereo = bFlat = false; EyeField = FVector2f::ZeroVector;
     LastSequence = LastPacketCycles = 0; Pose = Base = FQuat::Identity;
 }
 void UnrealRedDK2::Recenter()
 {
     if (GEngine && GEngine->XRSystem && GEngine->XRSystem->GetSystemName() == FName(TEXT("UnrealRedDK2")))
         GEngine->XRSystem->ResetOrientationAndPosition();
+}
+void UnrealRedDK2::SetFlat(const bool bNewFlat) { FScopeLock Lock(&PoseMutex); bFlat = bNewFlat; }
+void UnrealRedDK2::SetEyeField(const float TanHalfWidth, const float TanHalfHeight)
+{
+    FScopeLock Lock(&PoseMutex);
+    const bool bValid = TanHalfWidth > 0.2f && TanHalfWidth < 4.0f && TanHalfHeight > 0.2f && TanHalfHeight < 4.0f;
+    EyeField = bValid ? FVector2f(TanHalfWidth, TanHalfHeight) : FVector2f::ZeroVector;
+}
+void UnrealRedDK2::SetPictureScale(const float Window, const float Scale, const float MaxScale)
+{
+    PictureWindow = Window > 0.0f ? FMath::Clamp(Window, 0.2f, 1.0f) : 0.0f;
+    PictureMaxScale = MaxScale > 0.0f ? FMath::Clamp(MaxScale, 0.25f, 1.0f) : 0.0f;
+    PictureScale = Scale > 0.0f && PictureMaxScale > 0.0f ? FMath::Clamp(Scale, 0.25f, PictureMaxScale) : 0.0f;
 }

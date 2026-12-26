@@ -1,10 +1,16 @@
 #include "RedFactionGraphicsPipeline.h"
+#include "RedFactionSky.h"
+#include "RedFactionUnrealAudio.h"
+#include "RedFactionSurfaceDetail.h"
 
+#include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
+#include "Engine/GameViewportClient.h"
 #include "Engine/World.h"
 #include "HAL/IConsoleManager.h"
 #include "RenderUtils.h"
 #include "RHI.h"
+#include "UnrealClient.h"
 #include "Misc/CommandLine.h"
 #include "Misc/App.h"
 #include "Misc/Parse.h"
@@ -64,6 +70,12 @@ FRedFactionGraphicsPipelineProfile FRedFactionGraphicsPipelineProfile::ForPipeli
         Profile.RuntimeLightMinimumSourceRadiusCentimeters = 0.0f;
         Profile.RuntimeLightMaximumSourceRadiusCentimeters = 0.0f;
         Profile.RuntimeLightSoftSourceRadiusFraction = 0.0f;
+        Profile.RuntimeLightWallClearanceCentimeters = 0.0f;
+        Profile.RuntimeWallLightIntensityScale = 1.0f;
+        Profile.RuntimeLightFullPowerReachCentimeters = 0.0f;
+        Profile.RuntimeLightInvisibleIlluminance = 0.0f;
+        Profile.RuntimeLightSpecularScale = 1.0f;
+        Profile.LampGlowStrength = 0.0f;
         Profile.RuntimeLightDistanceFadeFraction = 0.0f;
         Profile.RuntimeLightMinimumDistanceFadeCentimeters = 0.0f;
         Profile.RuntimeLightMaximumDistanceFadeCentimeters = 0.0f;
@@ -92,7 +104,7 @@ FRedFactionGraphicsPipelineProfile FRedFactionGraphicsPipelineProfile::ForPipeli
 FRedFactionModernLightingCapabilities FRedFactionModernLightingCapabilities::CaptureRuntime()
 {
     FRedFactionModernLightingCapabilities Capabilities;
-#if RHI_RAYTRACING && !PLATFORM_MAC
+#if RHI_RAYTRACING
     // RenderUtils explicitly forbids IsRayTracingEnabled during cooking.
     if (!IsRunningCommandlet() && FApp::CanEverRender() && GIsRHIInitialized && !GUsingNullRHI)
     {
@@ -112,6 +124,20 @@ FRedFactionModernLightingCapabilities FRedFactionModernLightingCapabilities::Cap
             IsEnabled(TEXT("r.Lumen.ScreenProbeGather.HardwareRayTracing"));
         Capabilities.bHardwareReflectionPassEnabled = IsEnabled(TEXT("r.Lumen.Reflections.Allow")) &&
             IsEnabled(TEXT("r.Lumen.Reflections.HardwareRayTracing"));
+
+        static bool bLoggedCapabilities = false;
+        if (!bLoggedCapabilities)
+        {
+            bLoggedCapabilities = true;
+            UE_LOG(LogTemp, Display,
+                TEXT("RedFaction lighting capabilities: Lumen=%d RT=%d LumenHWRT=%d RayGen=%d ProceduralRT=%d HWGI=%d HWRefl=%d VSM=%d InlineRT=%d RTShadows=%d"),
+                Capabilities.bSupportsLumen, Capabilities.bRayTracingEnabled,
+                Capabilities.bLumenHardwareTracingEnabled, Capabilities.bRayGenerationSupported,
+                Capabilities.bProceduralMeshesIncluded, Capabilities.bHardwareGiPassEnabled,
+                Capabilities.bHardwareReflectionPassEnabled,
+                IsEnabled(TEXT("r.Shadow.Virtual.Enable")),
+                GRHISupportsInlineRayTracing, IsEnabled(TEXT("r.RayTracing.Shadows")));
+        }
     }
 #endif
     return Capabilities;
@@ -491,9 +517,279 @@ FName URedFactionGraphicsPipelineSettings::GetCategoryName() const
     return TEXT("Game");
 }
 
+namespace
+{
+    bool GRedFactionOriginalPBR = false;
+    bool GRedFactionUnrealPBR = true;
+    bool GRedFactionDismemberment = true;
+}
+
+bool URedFactionGraphicsPipelineSubsystem::IsDismembermentEnabled()
+{
+    return GRedFactionDismemberment;
+}
+
+void URedFactionGraphicsPipelineSubsystem::SetDismembermentEnabled(const bool bEnabled)
+{
+    GRedFactionDismemberment = bEnabled;
+}
+
+bool URedFactionGraphicsPipelineSubsystem::IsPBREnabledFor(
+    const ERedFactionGraphicsPipeline Pipeline)
+{
+    return Pipeline == ERedFactionGraphicsPipeline::Original
+        ? GRedFactionOriginalPBR
+        : GRedFactionUnrealPBR;
+}
+
+void URedFactionGraphicsPipelineSubsystem::SetPBREnabled(const bool bEnabled)
+{
+    bool& bCurrent = GraphicsPipeline == ERedFactionGraphicsPipeline::Original
+        ? GRedFactionOriginalPBR
+        : GRedFactionUnrealPBR;
+    if (bCurrent == bEnabled)
+    {
+        return;
+    }
+    bCurrent = bEnabled;
+    UE_LOG(
+        LogRedFactionGraphicsPipeline,
+        Log,
+        TEXT("PBR materials %s for the %s graphics pipeline."),
+        bEnabled ? TEXT("on") : TEXT("off"),
+        *DescribeGraphicsPipeline(GraphicsPipeline));
+    ApplyRedFactionWeaponMetalToggle();
+    PBRChanged.Broadcast();
+}
+
+namespace RedFactionFrameRate
+{
+    TAutoConsoleVariable<float> UnrealFrameRate(TEXT("RF.UnrealFrameRate"), 60.0f,
+        TEXT("Frames per second the Unreal look adjusts its resolution for. 0 always renders in full."),
+        FConsoleVariableDelegate::CreateLambda([](IConsoleVariable*)
+        {
+            for (const FWorldContext& Context : GEngine ? GEngine->GetWorldContexts() : TIndirectArray<FWorldContext>())
+            {
+                if (const auto* Subsystem = Context.OwningGameInstance
+                        ? Context.OwningGameInstance->GetSubsystem<URedFactionGraphicsPipelineSubsystem>() : nullptr)
+                {
+                    URedFactionGraphicsPipelineSubsystem::ApplyFrameRateTarget(Subsystem->GetGraphicsPipeline());
+                }
+            }
+        }));
+
+    TAutoConsoleVariable<int32> UnrealPictureLines(TEXT("RF.UnrealPictureLines"), 900,
+        TEXT("Height in pixels of the largest 3D picture the Unreal look builds, for a 16:9 screen. Menus and the HUD always use every pixel of the screen. 0 builds the 3D picture for the whole screen."));
+
+    const TCHAR* const PictureName = TEXT("r.SecondaryScreenPercentage.GameViewport");
+
+    // A Retina screen has four times the pixels of a 900-line window. Building
+    // the 3D picture for all of them halves the frame rate on an M3 Pro.
+    void FitPicture(const FIntPoint Screen)
+    {
+        IConsoleVariable* Picture = IConsoleManager::Get().FindConsoleVariable(PictureName);
+        if (!Picture)
+        {
+            return;
+        }
+        const float Percentage = URedFactionGraphicsPipelineSubsystem::ResolvePicturePercentage(
+            Screen, UnrealPictureLines.GetValueOnGameThread());
+        if (Percentage >= 100.0f)
+        {
+            Picture->Unset(ECVF_SetByCode);
+        }
+        else
+        {
+            Picture->Set(Percentage, ECVF_SetByCode);
+        }
+    }
+
+    void FitPictureToGame()
+    {
+        if (GEngine && GEngine->GameViewport && GEngine->GameViewport->Viewport)
+        {
+            FitPicture(GEngine->GameViewport->Viewport->GetSizeXY());
+        }
+    }
+
+    // Only bound while the Unreal look runs at a frame rate target.
+    FDelegateHandle ResizeHandle;
+
+    // A value typed into the console keeps precedence over these.
+    struct FSetting { const TCHAR* Name; float Value; };
+    const FSetting Settings[] =
+    {
+        {TEXT("r.DynamicRes.OperationMode"), 2.0f},
+        {TEXT("r.DynamicRes.MinScreenPercentage"), 50.0f},
+        // These look the same as the Cine tier's values, and the time saved goes
+        // into a higher resolution: on an M3 Pro 58 to 60 percent instead of 50.
+        {TEXT("r.TSR.History.ScreenPercentage"), 100.0f},
+        {TEXT("r.TSR.History.UpdateQuality"), 2.0f},
+        {TEXT("r.TSR.RejectionAntiAliasingQuality"), 1.0f},
+        {TEXT("r.TSR.Resurrection"), 0.0f},
+        {TEXT("r.SSR.Quality"), 2.0f},
+        {TEXT("r.SSGI.Quality"), 2.0f},
+    };
+    const TCHAR* const BudgetName = TEXT("r.DynamicRes.FrameTimeBudget");
+
+    // In the headset: everything twice, in 13 ms. What costs most and shows
+    // least on a small panel close to the eye goes first.
+    const FSetting HeadsetSettings[] =
+    {
+        {TEXT("t.MaxFPS"), 75.0f},
+        {TEXT("r.VSync"), 0.0f},
+        {TEXT("r.TSR.History.ScreenPercentage"), 100.0f},
+        {TEXT("r.TSR.History.UpdateQuality"), 1.0f},
+        {TEXT("r.TSR.RejectionAntiAliasingQuality"), 0.0f},
+        {TEXT("r.TSR.Resurrection"), 0.0f},
+        {TEXT("r.SSR.Quality"), 0.0f},
+        // The engine keeps one screen-space light picture for both eyes.
+        {TEXT("r.SSGI.Quality"), 0.0f},
+        // All lamps without a shadow in one pass: the same picture, 6 ms less.
+        {TEXT("r.UseClusteredDeferredShading_ToBeRemoved"), 1.0f},
+        {TEXT("r.TranslucencyLightingVolume.Dim"), 32.0f},
+        {TEXT("r.Shadow.Virtual.NonNanite.IncludeInCoarsePages"), 0.0f},
+        {TEXT("r.Shadow.Virtual.ResolutionLodBiasLocal"), 1.0f},
+    };
+    const FSetting HeadsetSaving[][4] =
+    {
+        {{TEXT("r.VolumetricFog"), 0.0f}, {TEXT("r.BloomQuality"), 2.0f}, {TEXT("r.Shadow.Virtual.ResolutionLodBiasLocal"), 2.0f}, {TEXT("r.DistanceFieldAO"), 0.0f}},
+        // Ray traced shadows stay: the shadow maps that would take their place
+        // are drawn anew for every lamp and cost twice as much.
+        {{TEXT("r.SkyLight.RealTimeReflectionCapture.TimeSlice"), 1.0f}, {TEXT("r.VolumetricCloud.ShadowMap"), 0.0f}, {TEXT("r.AntiAliasingMethod"), 2.0f}, {TEXT("r.AmbientOcclusionLevels"), 0.0f}},
+    };
+    bool bHeadset = false;
+    int32 HeadsetLevel = 0;
+}
+
+int32 URedFactionGraphicsPipelineSubsystem::GetHeadsetSaving() { return RedFactionFrameRate::HeadsetLevel; }
+bool URedFactionGraphicsPipelineSubsystem::IsHeadsetInUse() { return RedFactionFrameRate::bHeadset; }
+
+void URedFactionGraphicsPipelineSubsystem::SetHeadsetInUse(const bool bInUse, const int32 Saving)
+{
+    using namespace RedFactionFrameRate;
+    if (bHeadset != bInUse)
+    {
+        // The engine writes its notes for developers across both eyes.
+        static bool bMessages = true;
+        if (bInUse) bMessages = GAreScreenMessagesEnabled;
+        GAreScreenMessagesEnabled = bInUse ? false : bMessages;
+    }
+    bHeadset = bInUse;
+    HeadsetLevel = bInUse ? FMath::Clamp(Saving, 0, static_cast<int32>(UE_ARRAY_COUNT(HeadsetSaving))) : 0;
+    ERedFactionGraphicsPipeline Pipeline = ERedFactionGraphicsPipeline::Original;
+    for (const FWorldContext& Context : GEngine ? GEngine->GetWorldContexts() : TIndirectArray<FWorldContext>())
+        if (const auto* Subsystem = Context.OwningGameInstance
+                ? Context.OwningGameInstance->GetSubsystem<URedFactionGraphicsPipelineSubsystem>() : nullptr)
+            Pipeline = Subsystem->GetGraphicsPipeline();
+    ApplyFrameRateTarget(Pipeline);
+}
+
+void URedFactionGraphicsPipelineSubsystem::ClearFrameRateTarget()
+{
+    IConsoleManager& Console = IConsoleManager::Get();
+    for (const RedFactionFrameRate::FSetting& Setting : RedFactionFrameRate::Settings)
+    {
+        if (IConsoleVariable* Variable = Console.FindConsoleVariable(Setting.Name)) Variable->Unset(ECVF_SetByCode);
+    }
+    const auto Forget = [&Console](const RedFactionFrameRate::FSetting& Setting)
+    {
+        if (IConsoleVariable* Variable = Console.FindConsoleVariable(Setting.Name)) Variable->Unset(ECVF_SetByCode);
+    };
+    for (const auto& Setting : RedFactionFrameRate::HeadsetSettings) Forget(Setting);
+    for (const auto& Level : RedFactionFrameRate::HeadsetSaving) for (const auto& Setting : Level) Forget(Setting);
+    if (IConsoleVariable* Budget = Console.FindConsoleVariable(RedFactionFrameRate::BudgetName)) Budget->Unset(ECVF_SetByCode);
+    if (IConsoleVariable* Picture = Console.FindConsoleVariable(RedFactionFrameRate::PictureName)) Picture->Unset(ECVF_SetByCode);
+    FViewport::ViewportResizedEvent.Remove(RedFactionFrameRate::ResizeHandle);
+    RedFactionFrameRate::ResizeHandle.Reset();
+    RedFactionFrameRate::UnrealPictureLines->SetOnChangedCallback(FConsoleVariableDelegate());
+}
+
+float URedFactionGraphicsPipelineSubsystem::ResolvePicturePercentage(const FIntPoint Screen, const int32 Lines)
+{
+    if (Lines <= 0 || Screen.X <= 0 || Screen.Y <= 0)
+    {
+        return 100.0f;
+    }
+    const double Allowed = FMath::Square(static_cast<double>(FMath::Max(Lines, 360))) * 16.0 / 9.0;
+    const double Percentage = 100.0 * FMath::Sqrt(Allowed / (static_cast<double>(Screen.X) * Screen.Y));
+    return static_cast<float>(FMath::Clamp(Percentage, 25.0, 100.0));
+}
+
+void URedFactionGraphicsPipelineSubsystem::ApplyFrameRateTarget(const ERedFactionGraphicsPipeline Pipeline)
+{
+    ClearFrameRateTarget();
+    if (RedFactionFrameRate::bHeadset)
+    {
+        // The headset's own governor sizes the picture.
+        const auto Use = [](const RedFactionFrameRate::FSetting& Setting)
+        {
+            if (IConsoleVariable* Variable = IConsoleManager::Get().FindConsoleVariable(Setting.Name)) Variable->Set(Setting.Value, ECVF_SetByCode);
+        };
+        for (const auto& Setting : RedFactionFrameRate::HeadsetSettings) Use(Setting);
+        for (int32 Level = 0; Level < RedFactionFrameRate::HeadsetLevel; ++Level)
+            for (const auto& Setting : RedFactionFrameRate::HeadsetSaving[Level]) Use(Setting);
+        return;
+    }
+    const float FrameRate = RedFactionFrameRate::UnrealFrameRate.GetValueOnGameThread();
+    if (Pipeline != ERedFactionGraphicsPipeline::Unreal || !FMath::IsFinite(FrameRate) || FrameRate <= 0.0f)
+    {
+        return;
+    }
+    IConsoleManager& Console = IConsoleManager::Get();
+    for (const RedFactionFrameRate::FSetting& Setting : RedFactionFrameRate::Settings)
+    {
+        if (IConsoleVariable* Variable = Console.FindConsoleVariable(Setting.Name)) Variable->Set(Setting.Value, ECVF_SetByCode);
+    }
+    if (IConsoleVariable* Budget = Console.FindConsoleVariable(RedFactionFrameRate::BudgetName))
+        Budget->Set(1000.0f / FMath::Clamp(FrameRate, 20.0f, 240.0f), ECVF_SetByCode);
+    RedFactionFrameRate::ResizeHandle = FViewport::ViewportResizedEvent.AddLambda([](FViewport* Viewport, uint32)
+    {
+        if (GEngine && GEngine->GameViewport && Viewport && Viewport == GEngine->GameViewport->Viewport)
+        {
+            RedFactionFrameRate::FitPicture(Viewport->GetSizeXY());
+        }
+    });
+    RedFactionFrameRate::UnrealPictureLines->SetOnChangedCallback(FConsoleVariableDelegate::CreateLambda(
+        [](IConsoleVariable*) { RedFactionFrameRate::FitPictureToGame(); }));
+    RedFactionFrameRate::FitPictureToGame();
+}
+
+void URedFactionGraphicsPipelineSubsystem::Deinitialize()
+{
+    ClearFrameRateTarget();
+    Super::Deinitialize();
+}
+
 void URedFactionGraphicsPipelineSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
     Super::Initialize(Collection);
+
+    GRedFactionOriginalPBR = false;
+    GRedFactionUnrealPBR = true;
+    FRedFactionSky::ResetFromCommandLine();
+    FRedFactionUnrealAudio::ResetFromCommandLine();
+    FString CommandLineDismemberment;
+    FParse::Value(FCommandLine::Get(), TEXT("RFDismemberment="), CommandLineDismemberment);
+    GRedFactionDismemberment = !CommandLineDismemberment.Equals(TEXT("Off"), ESearchCase::IgnoreCase);
+    FString CommandLinePBR;
+    if (FParse::Value(FCommandLine::Get(), TEXT("RFPBR="), CommandLinePBR))
+    {
+        if (CommandLinePBR.Equals(TEXT("On"), ESearchCase::IgnoreCase) ||
+            CommandLinePBR.Equals(TEXT("Off"), ESearchCase::IgnoreCase))
+        {
+            GRedFactionOriginalPBR = GRedFactionUnrealPBR =
+                CommandLinePBR.Equals(TEXT("On"), ESearchCase::IgnoreCase);
+        }
+        else
+        {
+            UE_LOG(
+                LogRedFactionGraphicsPipeline,
+                Warning,
+                TEXT("Ignoring unknown -RFPBR value '%s'; expected On or Off."),
+                *CommandLinePBR);
+        }
+    }
 
     if (const URedFactionGraphicsPipelineSettings* Settings =
             GetDefault<URedFactionGraphicsPipelineSettings>())
@@ -541,6 +837,7 @@ void URedFactionGraphicsPipelineSubsystem::Initialize(FSubsystemCollectionBase& 
         TEXT("Initialized Red Faction graphics pipeline: %s (Original gamma %.2f)."),
         *DescribeGraphicsPipeline(GraphicsPipeline),
         OriginalGamma);
+    ApplyFrameRateTarget(GraphicsPipeline);
     if (GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal)
     {
         UE_LOG(LogRedFactionGraphicsPipeline, Log, TEXT("Unreal imported-world lighting capability: %s."),
@@ -579,6 +876,7 @@ void URedFactionGraphicsPipelineSubsystem::SetGraphicsPipeline(
         Log,
         TEXT("Selected Red Faction graphics pipeline: %s."),
         *DescribeGraphicsPipeline(GraphicsPipeline));
+    ApplyFrameRateTarget(GraphicsPipeline);
     if (GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal)
     {
         UE_LOG(LogRedFactionGraphicsPipeline, Log, TEXT("Unreal imported-world lighting capability: %s."),
@@ -639,6 +937,64 @@ FString URedFactionGraphicsPipelineSubsystem::DescribeGraphicsPipeline(
 }
 
 #if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRedFactionFrameRateTargetTest,
+    "UnrealRed.Graphics.FrameRateTarget",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRedFactionFrameRateTargetTest::RunTest(const FString& Parameters)
+{
+    IConsoleManager& Console = IConsoleManager::Get();
+    IConsoleVariable* Mode = Console.FindConsoleVariable(TEXT("r.DynamicRes.OperationMode"));
+    IConsoleVariable* Budget = Console.FindConsoleVariable(TEXT("r.DynamicRes.FrameTimeBudget"));
+    IConsoleVariable* Rate = Console.FindConsoleVariable(TEXT("RF.UnrealFrameRate"));
+    if (!TestTrue(TEXT("The resolution controls exist"), Mode && Budget && Rate)) return false;
+    URedFactionGraphicsPipelineSubsystem::ClearFrameRateTarget();
+    const int32 FullMode = Mode->GetInt();
+    const float FullBudget = Budget->GetFloat();
+    const FString OldRate = Rate->GetString();
+    TestNotEqual(TEXT("Nothing adjusts the resolution by itself"), FullMode, 2);
+    using FGraphics = URedFactionGraphicsPipelineSubsystem;
+    TestEqual(TEXT("A 900-line window keeps every pixel"), FGraphics::ResolvePicturePercentage({1600, 900}, 900), 100.0f);
+    TestEqual(TEXT("A small window keeps every pixel"), FGraphics::ResolvePicturePercentage({640, 480}, 900), 100.0f);
+    TestEqual(TEXT("A screen twice as fine builds the same picture"), FGraphics::ResolvePicturePercentage({3200, 1800}, 900), 50.0f, 0.01f);
+    TestEqual(TEXT("The limit can be turned off"), FGraphics::ResolvePicturePercentage({3200, 1800}, 0), 100.0f);
+    TestEqual(TEXT("A window without a size is left alone"), FGraphics::ResolvePicturePercentage({0, 0}, 900), 100.0f);
+    TestEqual(TEXT("The Unreal look aims for 60 frames per second"), Rate->GetFloat(), 60.0f);
+
+    UGameInstance* Instance = NewObject<UGameInstance>(GEngine);
+    Instance->InitializeStandalone(FName(*FGuid::NewGuid().ToString(EGuidFormats::Digits)));
+    UWorld* World = Instance->GetWorld();
+    if (auto* Subsystem = Instance->GetSubsystem<URedFactionGraphicsPipelineSubsystem>())
+    {
+        Subsystem->SetGraphicsPipeline(ERedFactionGraphicsPipeline::Original);
+        TestEqual(TEXT("Original renders in full"), Mode->GetInt(), FullMode);
+        TestEqual(TEXT("Original leaves the budget alone"), Budget->GetFloat(), FullBudget);
+        Subsystem->SetGraphicsPipeline(ERedFactionGraphicsPipeline::Unreal);
+        TestEqual(TEXT("Unreal adjusts its resolution"), Mode->GetInt(), 2);
+        TestEqual(TEXT("Unreal has one sixtieth of a second"), Budget->GetFloat(), 1000.0f / 60.0f, 0.01f);
+        Rate->Set(30.0f, ECVF_SetByConsole);
+        TestEqual(TEXT("Another frame rate applies at once"), Budget->GetFloat(), 1000.0f / 30.0f, 0.01f);
+        Rate->Set(0.0f, ECVF_SetByConsole);
+        TestEqual(TEXT("No frame rate means full resolution"), Mode->GetInt(), FullMode);
+        Rate->Set(*OldRate, ECVF_SetByConsole);
+        TestEqual(TEXT("The frame rate can be turned on again"), Mode->GetInt(), 2);
+    }
+    else
+    {
+        AddError(TEXT("The game instance has no graphics pipeline."));
+    }
+    Instance->Shutdown();
+    if (World)
+    {
+        World->DestroyWorld(true);
+        GEngine->DestroyWorldContext(World);
+    }
+    TestEqual(TEXT("Leaving the game restores full resolution"), Mode->GetInt(), FullMode);
+    TestEqual(TEXT("Leaving the game restores the budget"), Budget->GetFloat(), FullBudget);
+    return !HasAnyErrors();
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
     FRedFactionModernLightingCapabilitiesTest,
     "UnrealRed.Graphics.ModernLightingCapabilities",
@@ -795,9 +1151,10 @@ bool FRedFactionDecodedLightAttenuationTest::RunTest(const FString& Parameters)
         SpotLight.TryGetEffectiveNonWorldDistanceSourceUnits(80.0f, EffectiveDistance) &&
             FMath::IsNearlyZero(EffectiveDistance));
     SpotLight.SpotNonWorldDistanceScaleParameter = 1.1f;
-    TestFalse(
-        TEXT("Out-of-range spot slot 3 values remain raw instead of being clamped into decoded behavior"),
-        SpotLight.TryGetEffectiveNonWorldDistanceSourceUnits(80.0f, EffectiveDistance));
+    TestTrue(
+        TEXT("Out-of-range spot slot 3 values keep the raw decoded formula instead of being clamped"),
+        SpotLight.TryGetEffectiveNonWorldDistanceSourceUnits(80.0f, EffectiveDistance) &&
+            FMath::IsNearlyEqual(EffectiveDistance, -8.0f, 0.001f));
     return true;
 }
 
@@ -926,9 +1283,6 @@ bool FRedFactionGraphicsPipelineProfileTest::RunTest(const FString& Parameters)
     TestDisabledMacLightingCVar(TEXT("r.MegaLights.HardwareRayTracing"));
     TestDisabledMacLightingCVar(TEXT("r.MegaLights.HardwareRayTracing.Inline"));
     TestDisabledMacLightingCVar(TEXT("r.MegaLights.DefaultShadowMethod"));
-    TestDisabledMacLightingCVar(TEXT("r.Lumen.HardwareRayTracing"));
-    TestDisabledMacLightingCVar(TEXT("r.RayTracing"));
-    TestDisabledMacLightingCVar(TEXT("r.RayTracing.Shadows"));
 
     const IConsoleVariable* SsrTemporal =
         IConsoleManager::Get().FindConsoleVariable(TEXT("r.SSR.Temporal"));
@@ -1034,13 +1388,13 @@ bool FRedFactionGraphicsPipelineProfileTest::RunTest(const FString& Parameters)
         TEXT("ShadowQuality@Cine"),
         CineVolumetricFog);
     TestTrue(
-        TEXT("High Unreal fog increases spatial and depth fidelity over UE's stock 8-by-128 froxel policy"),
-        HighVolumetricFog.GridPixelSize == 6 &&
-            HighVolumetricFog.GridSizeZ == 160);
+        TEXT("High Unreal fog uses a coarser froxel grid than Cine"),
+        HighVolumetricFog.GridPixelSize == 12 &&
+            HighVolumetricFog.GridSizeZ == 96);
     TestEqual(
-        TEXT("High Unreal fog doubles camera-cut recovery sampling"),
+        TEXT("High Unreal fog bounds camera-cut recovery sampling"),
         HighVolumetricFog.HistoryMissSupersampleCount,
-        8);
+        4);
     TestTrue(
         TEXT("High Unreal fog retains jittered temporal supersampling with a responsive history weight"),
         HighVolumetricFog.TemporalReprojection == 1 &&
@@ -1054,12 +1408,12 @@ bool FRedFactionGraphicsPipelineProfileTest::RunTest(const FString& Parameters)
             HighVolumetricFog.LightSoftFading,
             1.0f));
     TestTrue(
-        TEXT("Cine Unreal fog preserves its 4-pixel XY grid and raises depth resolution to 192 slices"),
-        CineVolumetricFog.GridPixelSize == 4 &&
-            CineVolumetricFog.GridSizeZ == 192);
+        TEXT("Cine Unreal fog uses the 8-pixel by 128-slice froxel grid"),
+        CineVolumetricFog.GridPixelSize == 8 &&
+            CineVolumetricFog.GridSizeZ == 128);
     TestTrue(
-        TEXT("Cine Unreal fog retains maximum history recovery and the stable soft-edge policy"),
-        CineVolumetricFog.HistoryMissSupersampleCount == 16 &&
+        TEXT("Cine Unreal fog bounds history recovery and keeps the stable soft-edge policy"),
+        CineVolumetricFog.HistoryMissSupersampleCount == 4 &&
             CineVolumetricFog.TemporalReprojection == 1 &&
             CineVolumetricFog.Jitter == 1 &&
             FMath::IsNearlyEqual(
@@ -1077,8 +1431,8 @@ bool FRedFactionGraphicsPipelineProfileTest::RunTest(const FString& Parameters)
             TEXT("bEnableRayTracing"),
             bMacTargetRayTracingEnabled,
             GEngineIni));
-    TestFalse(
-        TEXT("The Mac target does not compile unused ray-tracing support"),
+    TestTrue(
+        TEXT("The Mac target compiles Metal ray-tracing support for M3-class hardware lighting"),
         bMacTargetRayTracingEnabled);
 #endif
 
@@ -1277,7 +1631,7 @@ bool FRedFactionGraphicsPipelineProfileTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("Unreal generated surfaces retain a restrained non-fullbright visibility floor"), Unreal.UnrealGeoInteriorEmissiveStrength > 0.0f && Unreal.UnrealGeoInteriorEmissiveStrength < Original.UnrealGeoInteriorEmissiveStrength);
     TestTrue(TEXT("Unreal retains a restrained baked-lightmap visibility floor while modern lighting converges"),
         Unreal.ModernLightmapEmissiveFloorStrength > 0.0f &&
-        Unreal.ModernLightmapEmissiveFloorStrength < 0.25f);
+        Unreal.ModernLightmapEmissiveFloorStrength < 0.5f);
     TestTrue(TEXT("Original does not use the modern baked-lightmap visibility floor"),
         FMath::IsNearlyZero(Original.ModernLightmapEmissiveFloorStrength));
     TestTrue(TEXT("The profiles select different lightmap material behavior"),

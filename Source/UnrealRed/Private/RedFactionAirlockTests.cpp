@@ -229,6 +229,8 @@ bool FRedFactionAirlockRetailTest::RunTest(const FString& Parameters)
         FRedFactionLevelGeometry L;
         if (!URedFactionImportLibrary::LoadVirtualLevel(W.Instance,Name,L,Error)) { AddError(Name+TEXT(": ")+Error); return false; }
         RoomCount+=L.Rooms.Num(); PortalCount+=L.RoomPortals.Num();
+        TSet<int32> RoomIds; for (const auto& R:L.Rooms) RoomIds.Add(R.RoomId);
+        if (!TestTrue(*FString::Printf(TEXT("%s: every room has an ID of its own"),*Name),RoomIds.Num()==L.Rooms.Num() && !RoomIds.Contains(INDEX_NONE))) return false;
         for (const auto& P:L.RoomPortals)
             if (!TestTrue(TEXT("Retained portal room indices resolve"),L.Rooms.IsValidIndex(P.RoomA)&&L.Rooms.IsValidIndex(P.RoomB))) return false;
         TArray<bool> Pressure; InitializeRedFactionRoomPressure(L,Pressure);

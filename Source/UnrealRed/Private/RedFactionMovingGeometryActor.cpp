@@ -169,7 +169,7 @@ bool ARedFactionMovingGeometryActor::QueryNativePickupSegmentObstruction(
     const FVector3f RawEnd = RedFactionMovingNativePickupPrivate::RawPoint(Frame.InverseTransformPosition(End));
     if (RawStart.ContainsNaN() || RawEnd.ContainsNaN() || (RawEnd - RawStart).ContainsNaN())
     { OutError = TEXT("Native type9 query coordinates overflow the RF float domain."); return false; }
-    return QueryNativeSegmentObstructionRF(RawStart, RawEnd, ExpectedGeneration, false,
+    return QueryNativeSegmentObstructionRF(RawStart, RawEnd, ExpectedGeneration, ESegmentQuery::Pickup,
         OutObstructed, OutError);
 }
 
@@ -177,7 +177,7 @@ bool ARedFactionMovingGeometryActor::QueryNativeAISightSegmentObstructionRF(
     const FVector3f& RawStart, const FVector3f& RawEnd, const int64 ExpectedGeneration,
     bool& OutObstructed, FString& OutError) const
 {
-    return QueryNativeSegmentObstructionRF(RawStart, RawEnd, ExpectedGeneration, true,
+    return QueryNativeSegmentObstructionRF(RawStart, RawEnd, ExpectedGeneration, ESegmentQuery::Sight,
         OutObstructed, OutError);
 }
 
@@ -282,9 +282,15 @@ bool ARedFactionMovingGeometryActor::CaptureNativeShapeSweepFramesRF(
     OutFrames = MoveTemp(Pending); OutError.Reset(); return true;
 }
 
+bool ARedFactionMovingGeometryActor::QueryNativeMode12CoverRF(
+    const FVector3f& Start, const FVector3f& End, int64 Generation, bool& Blocked, FString& Error, uint32 Mask) const
+{
+    return QueryNativeSegmentObstructionRF(Start, End, Generation, ESegmentQuery::Cover, Blocked, Error, Mask);
+}
+
 bool ARedFactionMovingGeometryActor::QueryNativeSegmentObstructionRF(
     const FVector3f& RawStart, const FVector3f& RawEnd, const int64 ExpectedGeneration,
-    const bool bSight, bool& OutObstructed, FString& OutError) const
+    const ESegmentQuery Query, bool& OutObstructed, FString& OutError, uint32 Mask) const
 {
     OutObstructed = false;
     const uint64 Revision = RuntimeRevision;
@@ -313,7 +319,12 @@ bool ARedFactionMovingGeometryActor::QueryNativeSegmentObstructionRF(
         FVector3f LocalStart, LocalEnd;
         if (!RedFactionMovingNativePickupPrivate::ToSolidLocal(Pose, RawStart, RawEnd, LocalStart, LocalEnd))
         { OutError = TEXT("A native type9 solid has an unsupported current rigid pose."); return false; }
-        const bool bHit = bSight ?
+        bool bHit = false;
+        if (Query == ESegmentQuery::Cover)
+        {
+            if (!QueryRedFactionMode12Cover(Scene, LocalStart, LocalEnd, bHit, OutError, Mask)) return false;
+        }
+        else bHit = Query == ESegmentQuery::Sight ?
             IsRedFactionNativeGeometrySightSegmentObstructed(*Scene, LocalStart, LocalEnd) :
             IsRedFactionNativeGeometryPickupSegmentObstructed(*Scene, LocalStart, LocalEnd);
         if (RuntimeRevision != Revision || LevelGeneration != ExpectedGeneration || IsActorBeingDestroyed() ||
@@ -380,6 +391,24 @@ ARedFactionMovingGeometryActor::ARedFactionMovingGeometryActor()
     auto* Root = CreateDefaultSubobject<USceneComponent>(TEXT("MovingGeometryRoot"));
     Root->SetMobility(EComponentMobility::Movable);
     SetRootComponent(Root);
+}
+
+bool ARedFactionMovingGeometryActor::IsShieldedFromCompatibilityLights(
+    const TArray<FRedFactionMeshSection>& Sections, const ERedFactionGraphicsPipeline Pipeline)
+{
+    return Pipeline == ERedFactionGraphicsPipeline::Original &&
+        Sections.ContainsByPredicate([](const FRedFactionMeshSection& Section)
+        {
+            return Section.SourceLightmapTexture != nullptr ||
+                (Section.Positions.Num() > 0 && Section.VertexColors.Num() == Section.Positions.Num());
+        });
+}
+
+static void ApplySolidLightingChannels(FRedFactionMovingSolidRuntime& Solid, const ERedFactionGraphicsPipeline Pipeline)
+{
+    // Same dedicated channel as the walls in SetOriginalWorldLightOverlayOwnership.
+    const bool bShielded = ARedFactionMovingGeometryActor::IsShieldedFromCompatibilityLights(Solid.Sections, Pipeline);
+    if (Solid.Mesh) Solid.Mesh->SetLightingChannels(!bShielded, bShielded, false);
 }
 
 bool ARedFactionMovingGeometryActor::Initialize(const FRedFactionLevelGeometry& Level,
@@ -525,6 +554,7 @@ bool ARedFactionMovingGeometryActor::Initialize(const FRedFactionLevelGeometry& 
         if (!Solid.Sections.IsEmpty() && !URedFactionImportLibrary::BuildProceduralMeshFromSections(
             this, Solid.Mesh, Solid.Sections, bCreateCollision, OutError, Pipeline, Current)) return Fail();
         if (!Current()) { OutError = TEXT("The moving-solid render preparation was superseded."); return Fail(); }
+        ApplySolidLightingChannels(Solid, Pipeline);
         Solid.Mesh->SetMobility(EComponentMobility::Movable);
         Solid.Mesh->SetRelativeTransform(Pose);
         Solid.NativePickupPose = Pose;
@@ -938,8 +968,11 @@ void ARedFactionMovingGeometryActor::Tick(float DeltaSeconds)
 bool ARedFactionMovingGeometryActor::RefreshMaterials(ERedFactionGraphicsPipeline Pipeline, FString& OutError)
 {
     for (auto& Solid : Solids)
+    {
         if (!Solid.Sections.IsEmpty() && !URedFactionImportLibrary::RefreshProceduralMeshMaterials(
             this, Solid.Mesh, Solid.Sections, OutError, Pipeline)) return false;
+        ApplySolidLightingChannels(Solid, Pipeline);
+    }
     OutError.Reset(); return true;
 }
 
@@ -959,4 +992,20 @@ void ARedFactionMovingGeometryActor::EndPlay(const EEndPlayReason::Type Reason)
 void ARedFactionMovingGeometryActor::Destroyed()
 {
     ClearRuntime(); Super::Destroyed();
+}
+
+bool ARedFactionMovingGeometryActor::CarriesObject(const int64 Uid) const
+{
+    return !SolidIndexByUid.Contains(Uid) && Movers.ContainsByPredicate([Uid](const FRedFactionMoverRuntime& Mover)
+        { return Mover.GetSource().LinkedObjectUids1.Contains(Uid) || Mover.GetSource().LinkedObjectUids0.Contains(Uid); });
+}
+
+bool ARedFactionMovingGeometryActor::ComposeRiderPose(const int64 Uid, const FTransform& AuthoredPose, FTransform& OutPose) const
+{
+    TArray<const FRedFactionMoverRuntime*> Contributors;
+    for (const FRedFactionMoverRuntime& Mover : Movers)
+        for (const auto* Links : {&Mover.GetSource().LinkedObjectUids1, &Mover.GetSource().LinkedObjectUids0})
+            if (Links->Contains(Uid)) Contributors.Add(&Mover);
+    FString Error;
+    return bChildrenBound && !Contributors.IsEmpty() && FRedFactionMoverRuntime::ComposeChildPose(AuthoredPose, Contributors, OutPose, Error);
 }

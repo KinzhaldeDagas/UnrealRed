@@ -4,7 +4,12 @@
 #include "HAL/ThreadSafeBool.h"
 #include "RedFactionMainMenuRuntime.h"
 #include "RedFactionMultiplayerBotSkill.h"
+#include "RedFactionRetailPlayerLimits.h"
+#include "RedFactionGameSettings.h"
+#include "RedFactionMenuLevels.h"
 #include "RedFactionVfFont.h"
+#include "SRedFactionMenuPage.h"
+#include "RedFactionCampaign.h"
 #include "Sound/SoundWaveProcedural.h"
 #include "Styling/SlateBrush.h"
 #include "UObject/StrongObjectPtr.h"
@@ -57,20 +62,50 @@ public:
     void SetMovieTexture(UTexture* MovieTexture);
     void ShowLegalLoading();
     void ShowMainMenu();
+    void ShowCreditsPanel();
     void ShowLocalMultiplayerReturnToMenu(const FString& Error);
     void ResumeActiveMenuPanel();
     void StopMainMenuMusic();
     void RefreshSessionState();
+    bool IsMenuReady() const { return bStartupScreenInitialized && LargeFont.IsValid() && !PanelBrushes.IsEmpty(); }
     const FString& GetFirstLevelFilename() const { return FirstLevelFilename; }
     const FString& GetIntroMovieFilename() const { return IntroMovieFilename; }
 
     virtual bool SupportsKeyboardFocus() const override { return true; }
     virtual FReply OnPreviewKeyDown(const FGeometry& MyGeometry, const FKeyEvent& InKeyEvent) override;
     virtual FReply OnKeyDown(const FGeometry& MyGeometry, const FKeyEvent& InKeyEvent) override;
+    virtual FReply OnKeyChar(const FGeometry& MyGeometry, const FCharacterEvent& InCharacterEvent) override;
     virtual void Tick(const FGeometry& AllottedGeometry, double InCurrentTime, float InDeltaTime) override;
 
 private:
     friend class FRedFactionMenuAudioOwnershipTest;
+    // The option pages (SRedFactionMainMenuPages.cpp).
+    bool LoadPageArt(FString& OutError);
+    void ShowPage(const FString& TextureName);
+    void ClosePage();
+    TArray<FRedFactionPageRow> BuildGamePage();
+    TArray<FRedFactionPageRow> BuildVideoPage();
+    TArray<FRedFactionPageRow> BuildAudioPage();
+    TArray<FRedFactionPageRow> BuildControlsPage();
+    TArray<FRedFactionPageRow> BuildPlayerPage();
+    void ShowSavePage(bool bSave);
+    int32 ChosenSaveLine() const;
+    void LoadChosenSave();
+    void SaveInto(const FString& Slot, const FString& Name);
+    void AskToDeleteSave(bool bSave);
+    void MoveWeaponPriority(int32 Way);
+    void LoadCredits();
+    int32 PaintCredits(const FGeometry& Geometry, FSlateWindowElementList& Out, int32 Layer) const;
+    TArray<FRedFactionPageRow> BuildHostPage();
+    TArray<FRedFactionPageRow> BuildHostAdvancedPage();
+    void ShowHostPage(bool bAdvanced);
+    void ChooseGameMode(ERedFactionMultiplayerHUDMode Mode);
+    void RefreshSuitableLevels();
+    bool ProcessPageEvent(uint16 Event);
+    bool IsPageEditing() const;
+    FText GetPageHint() const;
+    float SettingOf(ERedFactionSetting Setting) const;
+    void ChangeSetting(ERedFactionSetting Setting, float Value);
     void ReleaseLoadedRuntimeResources();
     bool LoadTextureBrush(const FString& LogicalName, FSlateBrush& OutBrush, FString& OutError);
     bool LoadFontContract(FString& OutError);
@@ -125,6 +160,11 @@ private:
     FSlateColor GetPanelEntryTextColor(int32 EntryIndex) const;
     FMargin GetPanelEntryPadding(int32 EntryIndex) const;
     const FSlateBrush* GetPanelButtonBrush(int32 EntryIndex) const;
+    // Load, Save and Server List have their button drawn in the panel picture.
+    bool UsesLitPanelButton() const;
+    FVector2D GetPanelButtonSize() const;
+    // The highlight pictures are light on black: RF.exe adds them to the button.
+    bool LoadGlowBrush(const FString& LogicalName, FSlateBrush& OutBrush, FString& OutError);
     EVisibility GetModalChoiceVisibility(int32 ChoiceIndex) const;
     FText GetModalChoiceText(int32 ChoiceIndex) const;
     FSlateColor GetModalChoiceTextColor(int32 ChoiceIndex) const;
@@ -162,6 +202,7 @@ private:
     FSlateBrush TitleBrush;
     FSlateBrush ButtonBrush;
     FSlateBrush ButtonMoreBrush;
+    FSlateBrush LitButtonSelectedBrush;
     FSlateBrush SelectedButtonBrush;
     FSlateBrush TitleBarBrush;
     FSlateBrush PanelBackgroundBrush;
@@ -180,8 +221,26 @@ private:
     TWeakObjectPtr<UAudioComponent> MainMenuMusicComponent;
     TSharedPtr<FThreadSafeBool, ESPMode::ThreadSafe> MainMenuMusicStopSignal;
     TSharedPtr<SConstraintCanvas> MenuCanvas;
+    TSharedPtr<SRedFactionMenuPage> Page;
+    FRedFactionPageArt PageArt;
+    bool bPageInUse = false;
+    // Opened by GRAPHICS in the pause menu, so leaving it leads back there.
+    bool bPageOpenedDirectly = false;
+    bool bOpenVideoPage = false;
+    bool bHostAdvanced = false;
+    TArray<FRedFactionMenuLevel> HostLevels;
+    TArray<struct FRedFactionSaveLine> SaveLines;
+    FString NewSaveName;
+    TArray<FString> WeaponPriority;
+    TArray<FString> CreditLines;
+    double CreditsStartedAt = 0.0;
+    TArray<int32> SuitableHostLevels;
+    ERedFactionMultiplayerHUDMode HostMode = ERedFactionMultiplayerHUDMode::Deathmatch;
+    int32 HostCaptureLimit = 5;
+    int32 HostBots = RedFactionRetailPlayerLimits::DefaultBots;
+    int32 HostBotsWhenOn = RedFactionRetailPlayerLimits::DefaultBots;
+    bool bHostOnNetwork = true;
     TSharedPtr<SWidget> LocalMultiplayerForm;
-    TSharedPtr<SEditableTextBox> LocalMultiplayerMapInput;
     TSharedPtr<SEditableTextBox> LocalMultiplayerAddressInput;
     TArray<TSharedPtr<int32>> LocalMultiplayerPlayerLimitOptions;
     TSharedPtr<int32> LocalMultiplayerPlayerLimit;
@@ -191,7 +250,6 @@ private:
     TSharedPtr<int32> LocalMultiplayerTimeLimit;
     TArray<TSharedPtr<ERedFactionMultiplayerBotSkill>> LocalMultiplayerBotSkillOptions;
     TSharedPtr<ERedFactionMultiplayerBotSkill> LocalMultiplayerBotSkill;
-    FString LocalMultiplayerBotCount = TEXT("0");
     FString LocalMultiplayerMap = TEXT("dm01.rfl");
     FString LocalMultiplayerAddress;
     FString LocalMultiplayerPlayerName = TEXT("Player");

@@ -31,7 +31,16 @@ FRedFactionMultiplayerHUDNotificationRow FRedFactionMultiplayerHUDNotificationRo
     const FString& ViewerIdentity) const
 {
     FRedFactionMultiplayerHUDNotificationRow Row = *this;
-    if (DeathKind == ERedFactionMultiplayerHUDDeathKind::None) { return Row; }
+    if (DeathKind == ERedFactionMultiplayerHUDDeathKind::None)
+    {
+        if (!ActorText.IsEmpty() && !ViewerIdentity.IsEmpty() && ViewerIdentity == ActorIdentity)
+        {
+            Row.PrefixText.Reset();
+            Row.SuffixText = ActorText;
+            Row.Style = ERedFactionMultiplayerHUDNotificationStyle::White;
+        }
+        return Row;
+    }
     Row.PrefixText.Reset();
     Row.Style = ERedFactionMultiplayerHUDNotificationStyle::Default;
     const bool bLocalVictim = !ViewerIdentity.IsEmpty() && ViewerIdentity == VictimIdentity;
@@ -881,6 +890,21 @@ bool ARedFactionMultiplayerGameState::AddLocalMultiplayerDeathNotification(
     Row.bVictimFemale = bVictimFemale;
     Row.SessionRevision = SessionSnapshot.SessionRevision;
     Row.LevelGeneration = SessionSnapshot.LevelIdentity.Generation;
+    return QueueRetailHUDNotification(MoveTemp(Row));
+}
+
+bool ARedFactionMultiplayerGameState::AddLocalMultiplayerFlagNotification(
+    const ARedFactionMultiplayerPlayerState* Player, const FString& PlayerText,
+    const FString& PrefixText, const FString& SuffixText,
+    const ERedFactionMultiplayerHUDNotificationStyle Style)
+{
+    if (!IsValid(Player)) { return false; }
+    FRedFactionMultiplayerHUDNotificationRow Row;
+    Row.PrefixText = PrefixText.Left(MaximumRetailNotificationTextLength).Replace(TEXT("%"), TEXT(" "));
+    Row.SuffixText = SuffixText.Left(MaximumRetailNotificationTextLength).Replace(TEXT("%"), TEXT(" "));
+    Row.Style = Style;
+    Row.ActorIdentity = Player->GetSessionPlayerIdentity();
+    Row.ActorText = PlayerText;
     return QueueRetailHUDNotification(MoveTemp(Row));
 }
 

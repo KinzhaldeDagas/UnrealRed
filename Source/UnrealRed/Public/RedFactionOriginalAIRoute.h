@@ -13,6 +13,7 @@ struct FRedFactionOriginalAIRouteBody
     float Height = 0.0f;
     bool bOrdinaryGrounded = false;
     bool bPanicMode = false;
+    int32 AvoidMode = INDEX_NONE;
     bool bMultiplayerOrSplit = false;
     float NativeArrivalDistance = 0.30000001192092896f;
 };
@@ -78,6 +79,9 @@ public:
     // Runs 409950's common prelude and any external callbacks, but not route renewal.
     // Availability is distinct from a completed decision not to renew.
     virtual bool OnArrival(bool& OutRenew) = 0;
+    virtual bool ReadAvoidTarget(FVector3f&, float&) { return false; }
+    virtual bool ReadAvoidClock(int32&) { return false; }
+    virtual bool ArmAvoidRetry() { return false; }
 };
 
 class UNREALRED_API FRedFactionOriginalAINavigationScene
@@ -85,10 +89,16 @@ class UNREALRED_API FRedFactionOriginalAINavigationScene
 public:
     bool Initialize(TConstArrayView<FRedFactionNavigationPoint> SourcePoints, FString& OutError);
     bool IsInitialized() const { return bInitialized; }
+    // Enable_Navpoint. A radius of zero closes the point to new routes.
+    void SetPointRadius(int32 PointIndex, float Radius)
+    {
+        if (Nodes.IsValidIndex(PointIndex)) Nodes[PointIndex].OriginalRadius = Nodes[PointIndex].Radius = Radius;
+    }
 
 private:
     friend class FRedFactionOriginalAIRoute;
     friend class FRedFactionNativeDirectedRoute;
+    friend class FRedFactionNativeAvoidGraph;
     friend struct FRedFactionNativeDirectedRouteBuildContinuation;
     friend struct FRedFactionNativeDirectedRouteUpdateContinuation;
     struct FNode
@@ -149,6 +159,7 @@ public:
     FRedFactionOriginalAIRouteNativeControls GetNativeControls() const { return NativeControls; }
     // Host lifetime retirement releases the shared scene; unlike native Reset.
     void Retire();
+    ERedFactionOriginalAIRouteResult BuildAvoidRoute(IRedFactionOriginalAIRouteBackend& Backend);
     ERedFactionOriginalAIRouteResult BuildPanicRoute(IRedFactionOriginalAIRouteBackend& Backend);
     ERedFactionOriginalAIRouteResult Update(IRedFactionOriginalAIRouteBackend& Backend, FVector3f& OutTarget);
     bool IsInitialized() const
@@ -168,6 +179,7 @@ public:
 
 private:
     friend class FRedFactionNativeDirectedRoute;
+    friend class FRedFactionNativeAvoidGraph;
     friend struct FRedFactionNativeDirectedRouteBuildContinuation;
     friend struct FRedFactionNativeDirectedRouteUpdateContinuation;
     using FNode = FRedFactionOriginalAINavigationScene::FNode;
@@ -181,6 +193,8 @@ private:
         const FRedFactionOriginalAIRouteBody& Body);
     int32 ClassifyPoint(const FRedFactionOriginalAIRouteBody& Body, FNode& Node, bool bSharedNode = true);
     void UpdateHints();
+    ERedFactionOriginalAIRouteResult ReplanAvoid(IRedFactionOriginalAIRouteBackend& Backend,
+        const FRedFactionOriginalAIRouteBody& Body, bool Reached = true);
 
     TSharedPtr<FRedFactionOriginalAINavigationScene> NavigationScene;
     uint64 SceneInitializationEpoch = 0;

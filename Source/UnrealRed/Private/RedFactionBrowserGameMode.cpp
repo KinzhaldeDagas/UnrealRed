@@ -3,6 +3,7 @@
 #include "RedFactionBrowserCharacter.h"
 #include "RedFactionBrowserHUD.h"
 #include "RedFactionBrowserPlayerController.h"
+#include "RedFactionCaptureTheFlag.h"
 #include "RedFactionMultiplayerState.h"
 #include "RedFactionImportedLevelActor.h"
 #include "RedFactionLocalMultiplayerSubsystem.h"
@@ -61,6 +62,7 @@ void ARedFactionBrowserGameMode::InitGame(
     bStartPlayersAsSpectators = true;
     LocalMaximumPlayers = Session->GetHostOptions().MaxPlayers;
     LocalBotCount = Session->GetHostOptions().BotCount;
+    LocalCaptureLimit = Session->GetHostOptions().CaptureLimit;
     LocalFragLimit = Session->GetHostOptions().FragLimit;
     LocalTimeLimitMinutes = Session->GetHostOptions().TimeLimitMinutes;
     if (GameSession) { GameSession->MaxPlayers = LocalMaximumPlayers; }
@@ -94,7 +96,8 @@ void ARedFactionBrowserGameMode::StartPlay()
     State->SetLocalMultiplayerMatchState(Match);
     LocalLoadingDeadlineSeconds = GetWorld()->GetTimeSeconds() + 90.0;
     State->SetRetailHUDMode(Session->GetHostOptions().MatchMode);
-    State->SetRetailCompactScoreboardEnabled(true);
+    // The small score list never closed. The full board is on its own key.
+    State->SetRetailCompactScoreboardEnabled(false);
     LocalMultiplayerLevel = GetWorld()->SpawnActorDeferred<ARedFactionImportedLevelActor>(
         ARedFactionImportedLevelActor::StaticClass(),FTransform::Identity,this,nullptr,
         ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
@@ -104,7 +107,7 @@ void ARedFactionBrowserGameMode::StartPlay()
         LocalMultiplayerLevel->VirtualLevelFileName = Session->GetHostOptions().LogicalLevelFileName;
         LocalMultiplayerLevel->RoomIndex = INDEX_NONE;
         LocalMultiplayerLevel->bIncludeTransparent = false;
-        LocalMultiplayerLevel->bIncludeSkyRooms = false;
+        LocalMultiplayerLevel->bIncludeSkyRooms = true;
         LocalMultiplayerLevel->bCreateCollision = true;
         LocalMultiplayerLevel->bImportOnBeginPlay = false;
         LocalMultiplayerLevel->bEnableUnrealGeo = true;
@@ -117,6 +120,7 @@ void ARedFactionBrowserGameMode::StartPlay()
         {
             bLocalMultiplayerLevelImported = true;
             ResetLocalMatchPresentation();
+            if (!ResetCaptureTheFlag(Error)) { Session->ReportFailure(Error); return; }
             UE_LOG(LogRedFactionLocalGameMode,Log,
                 TEXT("RF_LAN_LEVEL_IMPORTED level=%s generation=%lld max_players=%d"),
                 *LocalMultiplayerLevel->ImportedLevel.LogicalFileName,
@@ -369,10 +373,12 @@ void ARedFactionBrowserGameMode::Tick(const float DeltaSeconds)
         UE_LOG(LogRedFactionLocalGameMode,Log,TEXT("RF_LAN_ROUND_PLAYING round=%d revision=%lld generation=%lld frag_limit=%d time_minutes=%d"),
             LocalRoundSequence,Snapshot.SessionRevision,Snapshot.LevelIdentity.Generation,LocalFragLimit,LocalTimeLimitMinutes);
     }
+    if (IsValid(CaptureTheFlag)) { CaptureTheFlag->Update(); }
     if (State->IsLocalMultiplayerGameplayActive() && State->GetRetailHUDPresentation().IsActive())
     {
         TArray<int32,TInlineAllocator<32>> Scores;
-        if (State->GetRetailHUDPresentation().Mode == ERedFactionMultiplayerHUDMode::TeamDeathmatch)
+        const bool bCaptures = State->GetRetailHUDPresentation().Mode == ERedFactionMultiplayerHUDMode::CaptureTheFlag;
+        if (State->GetRetailHUDPresentation().IsTeamMode())
         {
             Scores.Add(State->GetRetailHUDPresentation().RedTeamScore);
             Scores.Add(State->GetRetailHUDPresentation().BlueTeamScore);
@@ -382,7 +388,8 @@ void ARedFactionBrowserGameMode::Tick(const float DeltaSeconds)
             for (APlayerState* Player : State->PlayerArray)
             { if (auto* RF = Cast<ARedFactionMultiplayerPlayerState>(Player)) { Scores.Add(RF->GetRedFactionScore()); } }
         }
-        const auto Reason = EvaluateLocalMatchEnd(LocalFragLimit,LocalTimeLimitMinutes*60.0f,Now-LocalRoundStartSeconds,Scores);
+        const auto Reason = EvaluateLocalMatchEnd(bCaptures ? LocalCaptureLimit : LocalFragLimit,
+            LocalTimeLimitMinutes*60.0f,Now-LocalRoundStartSeconds,Scores);
         if (Reason != ERedFactionLocalMultiplayerMatchEndReason::None) { BeginLocalMatchIntermission(Reason); }
     }
 }
@@ -429,6 +436,7 @@ bool ARedFactionBrowserGameMode::ReloadLocalMatch()
     if (!State || !Session || !Session->IsHostInstallSourceCurrent() || !IsValid(LocalMultiplayerLevel) || LocalRoundSequence == MAX_int32)
     { if (Session) { Session->ReportFailure(TEXT("The next LAN round lost its level or selected installation.")); } return false; }
     LocalBotCount = Session->GetHostOptions().BotCount;
+    LocalCaptureLimit = Session->GetHostOptions().CaptureLimit;
     while (LocalMultiplayerBots.Num() > LocalBotCount)
     {
         auto Bot = LocalMultiplayerBots.Pop();
@@ -454,6 +462,7 @@ bool ARedFactionBrowserGameMode::ReloadLocalMatch()
     if (!LocalMultiplayerLevel->ImportNow(Error) || !Session->IsHostInstallSourceCurrent())
     { Session->ReportFailure(Error.IsEmpty() ? TEXT("The next LAN round could not reload the selected RFL.") : Error); return false; }
     ResetLocalMatchPresentation();
+    if (!ResetCaptureTheFlag(Error)) { Session->ReportFailure(Error); return false; }
     ScoredPlayerLives.Reset();
     BodyCreditHistory.Reset();
     BodyCreditSessionRevision = 0;
@@ -466,17 +475,26 @@ bool ARedFactionBrowserGameMode::ReloadLocalMatch()
 }
 
 bool ARedFactionBrowserGameMode::RestartDeveloperMatch(
-    ARedFactionBrowserPlayerController* Requester, const ERedFactionMultiplayerHUDMode Mode, FString& OutError)
+    ARedFactionBrowserPlayerController* Requester, const ERedFactionMultiplayerHUDMode Mode, FString& OutError,
+    const FString& NewLevel)
 {
     auto* State = GetGameState<ARedFactionMultiplayerGameState>();
     auto* Session = GetGameInstance() ? GetGameInstance()->GetSubsystem<URedFactionLocalMultiplayerSubsystem>() : nullptr;
     if (!HasAuthority() || !IsValid(Requester) || !Requester->IsLocalPlayerController() ||
         Requester->GetWorld() != GetWorld() || !bLocalMultiplayerMatch || !bLocalMultiplayerLevelImported ||
         !State || State->GetLocalMultiplayerMatchState().Phase == ERedFactionLocalMultiplayerMatchPhase::Loading ||
-        LocalRoundSequence == MAX_int32 || !Session || !Session->SetHostMatchMode(Mode, OutError))
+        LocalRoundSequence == MAX_int32 || !Session ||
+        (Mode == ERedFactionMultiplayerHUDMode::CaptureTheFlag && NewLevel.IsEmpty() &&
+            !ARedFactionCaptureTheFlagMatch::IsSupportedLevel(LocalMultiplayerLevel, OutError)) ||
+        !Session->SetHostMatchMode(Mode, OutError))
     {
         if (OutError.IsEmpty()) OutError = TEXT("Only the ready local host can change modes or restart the match.");
         return false;
+    }
+    if (!NewLevel.IsEmpty())
+    {
+        if (!Session->SetHostLevel(NewLevel, OutError)) return false;
+        LocalMultiplayerLevel->VirtualLevelFileName = Session->GetHostOptions().LogicalLevelFileName;
     }
     if (!ReloadLocalMatch())
     {
@@ -493,7 +511,8 @@ void ARedFactionBrowserGameMode::AssignLocalMultiplayerTeam(ARedFactionMultiplay
     auto* State = GetGameState<ARedFactionMultiplayerGameState>();
     const auto* Session = GetGameInstance() ? GetGameInstance()->GetSubsystem<URedFactionLocalMultiplayerSubsystem>() : nullptr;
     if (!bLocalMultiplayerMatch || !IsValid(Player) || !State || !Session) return;
-    if (Session->GetHostOptions().MatchMode != ERedFactionMultiplayerHUDMode::TeamDeathmatch)
+    if (Session->GetHostOptions().MatchMode != ERedFactionMultiplayerHUDMode::TeamDeathmatch &&
+        Session->GetHostOptions().MatchMode != ERedFactionMultiplayerHUDMode::CaptureTheFlag)
     {
         Player->SetRedFactionTeam(INDEX_NONE);
         if (auto* PC = Cast<ARedFactionBrowserPlayerController>(Player->GetOwner()))
@@ -518,7 +537,7 @@ void ARedFactionBrowserGameMode::ResetLocalMatchPresentation()
     const auto* Session = GetGameInstance()->GetSubsystem<URedFactionLocalMultiplayerSubsystem>();
     if (!State || !Session) return;
     State->SetRetailHUDMode(Session->GetHostOptions().MatchMode);
-    State->SetRetailCompactScoreboardEnabled(Session->GetHostOptions().MatchMode != ERedFactionMultiplayerHUDMode::Disabled);
+    State->SetRetailCompactScoreboardEnabled(false);
     State->ClearRetailMatchTimer();
     State->ClearRetailMissionCountdown();
     State->ClearRetailHUDNotifications();
@@ -535,6 +554,16 @@ void ARedFactionBrowserGameMode::ResetLocalMatchPresentation()
     }
     for (APlayerState* Player : State->PlayerArray)
         if (auto* RF = Cast<ARedFactionMultiplayerPlayerState>(Player)) AssignLocalMultiplayerTeam(RF);
+}
+
+bool ARedFactionBrowserGameMode::ResetCaptureTheFlag(FString& OutError)
+{
+    if (IsValid(CaptureTheFlag)) { CaptureTheFlag->Destroy(); }
+    CaptureTheFlag = nullptr;
+    const auto* Session = GetGameInstance()->GetSubsystem<URedFactionLocalMultiplayerSubsystem>();
+    if (!Session || Session->GetHostOptions().MatchMode != ERedFactionMultiplayerHUDMode::CaptureTheFlag) { return true; }
+    CaptureTheFlag = GetWorld()->SpawnActor<ARedFactionCaptureTheFlagMatch>();
+    return CaptureTheFlag && CaptureTheFlag->Begin(LocalMultiplayerLevel, OutError);
 }
 
 void ARedFactionBrowserGameMode::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -645,7 +674,7 @@ void ARedFactionBrowserGameMode::RecordLocalMultiplayerDeath(
         SourceBodyIdentity.IsExplicitlyNull() ? TWeakObjectPtr<AActor>(Killer) : SourceBodyIdentity);
     // RF death admission 0x429820: self -1 at 0x42A760, distinct killer +1
     // at 0x42AC36; unattributed environment deaths leave frag scores unchanged.
-    const bool bTeamMode = State->GetRetailHUDPresentation().Mode == ERedFactionMultiplayerHUDMode::TeamDeathmatch;
+    const bool bTeamMode = State->GetRetailHUDPresentation().IsTeamMode();
     // Developer Team DM policy: friendly kills and suicides cost the killer's
     // team one frag. This adapter does not claim newly decoded retail parity.
     const bool bFriendlyKill = bTeamMode && KillerPlayer && KillerPlayer != VictimPlayer &&
@@ -654,7 +683,8 @@ void ARedFactionBrowserGameMode::RecordLocalMultiplayerDeath(
     const int32 Delta = KillerPlayer ? ((KillerPlayer == VictimPlayer || bFriendlyKill) ? -1 : 1) : 0;
     if (KillerPlayer)
         KillerPlayer->SetRedFactionScore(AddRfMultiplayerFrag(KillerPlayer->GetRedFactionScore(),Delta));
-    if (bTeamMode && KillerPlayer && (KillerPlayer->GetRedFactionTeam() == 0 || KillerPlayer->GetRedFactionTeam() == 1))
+    // Only captures count for a team in Capture the Flag.
+    if (State->GetRetailHUDPresentation().Mode == ERedFactionMultiplayerHUDMode::TeamDeathmatch && KillerPlayer && (KillerPlayer->GetRedFactionTeam() == 0 || KillerPlayer->GetRedFactionTeam() == 1))
     {
         const auto& HUD = State->GetRetailHUDPresentation();
         State->SetRetailTeamScores(

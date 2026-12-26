@@ -262,6 +262,20 @@ bool FRedFactionLocalMultiplayerRelationsRuntimeTest::RunTest(const FString& Par
     State->SetRetailHUDMode(ERedFactionMultiplayerHUDMode::TeamDeathmatch);
     TestFalse(TEXT("Deathmatch opponent classification is closed outside the implemented mode"),
         RedFactionLocalMultiplayerAI::IsDeathmatchOpponent(Shooter, Other));
+    auto* ShooterState = Shooter->GetPlayerState<ARedFactionMultiplayerPlayerState>();
+    auto* OtherState = Other->GetPlayerState<ARedFactionMultiplayerPlayerState>();
+    if (!TestTrue(TEXT("Both bots own multiplayer identities"), ShooterState && OtherState)) { return false; }
+    TestFalse(TEXT("Bots without a team are not squad mates"), Shooter->IsAltAISquadMate(Other));
+    ShooterState->SetRedFactionTeam(0);
+    OtherState->SetRedFactionTeam(1);
+    TestFalse(TEXT("Bots on different teams are not squad mates"), Shooter->IsAltAISquadMate(Other));
+    OtherState->SetRedFactionTeam(0);
+    TestTrue(TEXT("Bots on the same team are squad mates"), Shooter->IsAltAISquadMate(Other));
+    State->SetRetailHUDMode(ERedFactionMultiplayerHUDMode::Deathmatch);
+    TestFalse(TEXT("Deathmatch has no squad mates"), Shooter->IsAltAISquadMate(Other));
+    State->SetRetailHUDMode(ERedFactionMultiplayerHUDMode::TeamDeathmatch);
+    ShooterState->SetRedFactionTeam(INDEX_NONE);
+    OtherState->SetRedFactionTeam(INDEX_NONE);
     TestTrue(TEXT("A non-Deathmatch session retains the conservative blast guard"),
         Shooter->IsAltAIWeaponActionObstructed(Target, BlastAim, Rocket, false));
     State->SetRetailHUDMode(ERedFactionMultiplayerHUDMode::Deathmatch);

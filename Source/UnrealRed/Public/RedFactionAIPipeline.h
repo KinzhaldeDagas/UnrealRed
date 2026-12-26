@@ -211,6 +211,9 @@ public:
     }
 
     static ERedFactionAIPipeline ResolveAIPipeline(const UObject* WorldContextObject);
+    // Red Faction had no bots, so match bots use the Unreal AI until somebody
+    // picks a pipeline in the Dev menu or on the command line.
+    static ERedFactionAIPipeline ResolveMatchBotAIPipeline(const UObject* WorldContextObject);
     static FString DescribeAIPipeline(ERedFactionAIPipeline Pipeline);
 
     FRedFactionAIPipelineChanged& OnAIPipelineChanged()
@@ -221,6 +224,7 @@ public:
 private:
     UPROPERTY(Transient)
     ERedFactionAIPipeline AIPipeline = ERedFactionAIPipeline::Original;
+    bool bPipelineChosen = false;
 
     FRedFactionAIPipelineChanged AIPipelineChanged;
     bool bApplyingAuthoritativeAIPipeline = false;

@@ -8,6 +8,11 @@
 #include "RedFactionBurnWorldSubsystem.h"
 #include "RedFactionImportedLevelActor.h"
 #include "RedFactionNativeDeadline.h"
+#include "RedFactionRoomVisibilitySubsystem.h"
+#include "RedFactionNativeEvasion.h"
+#include "RedFactionNativeGeometryScene.h"
+#include "RedFactionCorpseActor.h"
+#include "EngineUtils.h"
 #include "RedFactionNativeRandomSubsystem.h"
 #include "RedFactionNativeMissionImportLease.h"
 #include "RedFactionMultiplayerState.h"
@@ -167,6 +172,9 @@ struct ARedFactionBrowserCharacter::FOriginalAIPanicState final : IRedFactionOri
     int64 BirthGeneration = INDEX_NONE;
     uint64 BirthPublication = 0;
     FRedFactionOriginalAIRoute Route;
+    TOptional<int32> CoverState24C;
+    bool bEvasionBusy = false;
+    FString EvasionDiagnostic;
     // Host continuation metadata for one native410ED0 call. The native route,
     // destination and canonical mode values remain on this sole value owner.
     struct FGotoRequest
@@ -291,6 +299,8 @@ struct ARedFactionBrowserCharacter::FOriginalAIPanicState final : IRedFactionOri
     //Character's full COMMON target key remains the sole mutable target ID.
     float TargetAcquisitionSeconds298 = 0.0f;
     FVector3f TargetPoint2C4 = FVector3f::ZeroVector;
+    uint8 Probe668 = 0, Probe669 = 0;
+    bool bProbesReady = true;
     int32 TargetPointDeadline2D0 = -1, TargetAcquisitionDeadline294 = -1;
     bool bTargetAcquisitionSecondsKnown = false, bTargetPointKnown = false;
     bool bTargetPointDeadlineKnown = false, bTargetAcquisitionDeadlineKnown = false;
@@ -615,6 +625,9 @@ struct ARedFactionBrowserCharacter::FOriginalAIPanicState final : IRedFactionOri
         //not establish a usable index/reference payload for this host adapter.
         if (!CurrentMode.bDefined) return false;
         OutBody.bOrdinaryGrounded = RedFactionCharacterPanicPrivate::IsOrdinaryMovementMode(CurrentMode.NativeIndex);
+        if (Body->AIPipeline == ERedFactionAIPipeline::Original &&
+            (Body->PreviewEnemyOriginalNumericAIMode == 7 || Body->PreviewEnemyOriginalNumericAIMode == 12))
+            OutBody.AvoidMode = Body->PreviewEnemyOriginalNumericAIMode;
         OutBody.bPanicMode = Body->AIPipeline == ERedFactionAIPipeline::Original &&
             Body->PreviewEnemyOriginalNumericAIMode == 17;
         const UGameInstance* GameInstance = Body->GetGameInstance();
@@ -634,6 +647,29 @@ struct ARedFactionBrowserCharacter::FOriginalAIPanicState final : IRedFactionOri
             RedFactionCharacterPanicPrivate::ToWorld(Frame, BodyStart),
             Radius * 100.0f * static_cast<float>(Frame.GetScale3D().X), OutClear);
         return bAvailable && IsCurrent();
+    }
+
+    virtual bool ReadAvoidClock(int32& Now) override { return Clock(Now); }
+    virtual bool ArmAvoidRetry() override
+    {
+        int32 Now = 0;
+        if (!Clock(Now) || !IsCurrent()) return false;
+        AlarmDeadline = FRedFactionNativeDeadline::Arm(Now,1000);
+        bAlarmDeadlineKnown = true;
+        ++AlarmDeadlineRevision;
+        return true;
+    }
+    virtual bool ReadAvoidTarget(FVector3f& Point, float& Threshold) override
+    {
+        if (!ResolveTargetFacingPointRF(Point,false) || !IsCurrent()) return false;
+        auto* Body = Owner.Get();
+        const auto* Registry = URedFactionBurnWorldSubsystem::Find(Body);
+        ARedFactionBrowserCharacter* Target = nullptr;
+        int32 Type = INDEX_NONE;
+        if (!Registry || !Registry->ResolveCommonBodyIdentity(Body->PreviewEnemyOriginalTargetCommonIdentity,
+            Target,Type) || !Target || !IsCurrent()) return false;
+        Threshold = Type == 0 ? 4.0f : 0.0f;
+        return true;
     }
 
     bool ResolveTargetFacingPointRF(FVector3f& OutPoint, const bool bEntityReference) const
@@ -2174,6 +2210,8 @@ void ARedFactionBrowserCharacter::InitializeOriginalAIPanicOwner()
         State->AlarmDeadline = FRedFactionNativeDeadline::Arm(NativeBirthNow, 0);
         State->bAlarmDeadlineKnown = true;
         ++State->AlarmDeadlineRevision;
+        State->TargetAcquisitionDeadline294 = FRedFactionNativeDeadline::Arm(NativeBirthNow, 0);
+        State->bTargetAcquisitionDeadlineKnown = true;
         State->Mode10ProbeDeadline = FRedFactionNativeDeadline::Arm(NativeBirthNow, 0);
         FString ResourceError;
         if (!PrepareDecodedOriginalWeaponResources(ResourceError))
@@ -3170,10 +3208,11 @@ ERedFactionOriginalAIRouteResult ARedFactionBrowserCharacter::RunDecodedOriginal
         virtual bool DirectedPointObstruction(const FVector3f& Start, const FVector3f& End,
             const float FilterRadiusRF, const uint32 PublicMask, bool& OutBlocked) override
         {
-            (void)Start; (void)End; (void)FilterRadiusRF; (void)PublicMask; (void)OutBlocked;
-            if (!Current()) return false;
-            Fail(TEXT("The directed endpoint fallback requires the unrepresented native4D0650 model provider."));
-            return false; //Never substitute a UE trace or fabricated clear result.
+            FString Diagnostic;
+            if (Current() && Body.QueryOriginalFilteredSegment(Start,End,FilterRadiusRF,PublicMask,
+                nullptr,OutBlocked,Diagnostic) && Current()) return true;
+            Fail(Diagnostic);
+            return false;
         }
         virtual bool CommitDirectedRetry() override
         {
@@ -3929,7 +3968,7 @@ FRedFactionOriginalAIGotoResult ARedFactionBrowserCharacter::TickDecodedOriginal
     // Mode2 is also the ordinary authored idle mode. It does not, by itself,
     // own a host Goto request. Claiming every idle frame here suppresses the
     // existing Original-profile combat acquisition in UpdatePreviewEnemyMovement
-    // behind the incomplete native ROOM+352 provider. Keep explicit/retained
+    // behind an unavailable COMMON room assignment or renderer pass. Keep explicit/retained
     // routes exclusive without fabricating renderer visibility or completing
     // an unsupported native mode2 frame. Ordinary combat remains the existing
     // host adapter, not a claim of full native dispatcher parity.
@@ -4030,7 +4069,23 @@ FRedFactionOriginalAIGotoResult ARedFactionBrowserCharacter::TickDecodedOriginal
             //486DE0 is a pure getter. Secondary1 dominates the room boolean,
             //so no fictitious known-null room or visibility flag is needed.
             if (PreviewEnemyOriginalSecondaryNumericState != 1)
-                return Finish(TEXT("Native mode2 cached-room/retained ROOM+352 visibility is unavailable outside secondary1."));
+            {
+                int32 Room = INDEX_NONE;
+                if (!ReadDecodedOriginalAICachedRoom(Room) || !Current())
+                    return Finish(TEXT("Mode2 requires a current COMMON room assignment."));
+                if (Room != INDEX_NONE)
+                {
+                    const auto* Renderer = GetWorld()->GetSubsystem<URedFactionRoomVisibilitySubsystem>();
+                    uint8 Visible = 0;
+                    if (!Renderer || !Renderer->Read352(Lease.Level.Get(), Room, Visible) || !Current())
+                        return Finish(TEXT("Mode2 requires a completed renderer room group."));
+                    if (!Visible)
+                    {
+                        const bool Ready = RefreshDecodedOriginalAIIdleVariantCooldown(Error);
+                        return Finish(Error, Ready && Current());
+                    }
+                }
+            }
             ++Driver->Step; break;
         case 3:
         {
@@ -4236,4 +4291,321 @@ FRedFactionOriginalAIGotoResult ARedFactionBrowserCharacter::TickDecodedOriginal
         }
     }
     return Finish(TEXT("The retained native mode2 source is unavailable."));
+}
+
+bool ARedFactionBrowserCharacter::TickDecodedOriginalAIEvasion()
+{
+    using namespace RedFactionNativeEvasion;
+    const int32 Mode = PreviewEnemyOriginalNumericAIMode;
+    if ((Mode != 7 && Mode != 12) || AIPipeline != ERedFactionAIPipeline::Original ||
+        !bPreviewEnemyHasOriginalSourceEntity || bCombatDead || bMissionInactive || bPreviewWorldPaused ||
+        !HasAuthority() || GetNetMode() == NM_Client) return false;
+    const auto State = OriginalAIPanicState;
+    if (!State) return false;
+    if (State->bEvasionBusy) return true;
+    TGuardValue<bool> Busy(State->bEvasionBusy, true);
+    FOriginalAICanonicalWriteLease Lease(*this);
+    const uint64 Identity = PreviewEnemyOriginalTargetCommonIdentity;
+    const uint64 Revision = PreviewEnemyCombatTargetRevision;
+    const auto Pawn = PreviewEnemyCombatTargetPawn;
+    const auto Current = [&]()
+    {
+        return Lease.Current(*this) && State->IsCurrent(false) && Lease.LocalCurrent(*this) &&
+            PreviewEnemyOriginalTargetCommonIdentity == Identity && PreviewEnemyCombatTargetRevision == Revision &&
+            PreviewEnemyCombatTargetPawn == Pawn;
+    };
+    bool Committed = false;
+    const auto Stop = [&](const FString& Reason)
+    {
+        if (Lease.LocalCurrent(*this) && State->EvasionDiagnostic != Reason)
+        {
+            State->EvasionDiagnostic = Reason;
+            UE_LOG(LogTemp, Warning, TEXT("Original AI mode%d uid=%lld incomplete: %s"),
+                Mode, PreviewEnemySourceEntityUid, *Reason);
+        }
+        // Preserve the existing Original host combat adapter only when
+        // no native transition was committed and ownership is unchanged.
+        return Committed || !Current();
+    };
+    if (!Current()) return Stop(TEXT("Evasion body or source unavailable."));
+    // 435D30. The presentation adapter tracks the resolved action, not
+    // the general damage cooldown or an unrelated active animation.
+    if (Mode == 7 && !OriginalDamageFlinchAction.IsEmpty())
+    {
+        if (IsActionAnimationActive(OriginalDamageFlinchAction) || !Current()) return true;
+        OriginalDamageFlinchAction.Reset();
+    }
+    ARedFactionBrowserCharacter* Target = nullptr;
+    int32 Type = INDEX_NONE;
+    const auto* Registry = URedFactionBurnWorldSubsystem::Find(this);
+    if (Identity)
+    {
+        if (!Registry || !Registry->ResolveCommonBodyIdentity(Identity, Target, Type) || !Current())
+            return Stop(TEXT("Retained COMMON target resolution unavailable."));
+    }
+    else if (!Pawn.IsExplicitlyNull() || bPreviewEnemyHasCombatTarget)
+        return Stop(TEXT("Host combat target has no native identifier."));
+    FString Error;
+    const auto Entry = Enter(Mode, PreviewEnemyOriginalSecondaryNumericState, 0, Target != nullptr, Type);
+    if (Entry == EEntry::Return) return true;
+    if (Entry == EEntry::Restore)
+    {
+        Committed = true;
+        int32 Applied = Mode;
+        const bool Restored = RestoreDecodedOriginalAISavedStateWithoutRoute(Lease, Applied, Error, Current);
+        if (Lease.LocalCurrent(*this)) State->DirectiveRevision = Lease.Directive;
+        return Restored ? true : Stop(Error);
+    }
+    State->DirectiveRevision = Lease.Directive;
+    const auto StillTarget = [&]()
+    {
+        return Current() && IsValid(Target) && Registry && Registry == URedFactionBurnWorldSubsystem::Find(this) &&
+            Registry->IsCommonBodyIdentityCurrent(Target, Identity) && Current();
+    };
+    const auto RefreshProbes = [&]()
+    {
+        int32 Now = 0;
+        if (!State->bTargetAcquisitionDeadlineKnown || !State->Clock(Now) || !StillTarget()) return false;
+        if (!FRedFactionNativeDeadline::Elapsed(Now, State->TargetAcquisitionDeadline294))
+            return State->bProbesReady;
+        bool NoFireThrough = false;
+        uint32 Draw = 0;
+        if (!CaptureOriginalProbeWeapon(NoFireThrough,Error) || !StillTarget() ||
+            !TryReadRedFactionNativeRandom15(this,Draw,Error) || !StillTarget() || !State->Clock(Now) || !StillTarget())
+            return false;
+        const int32 Delay = 200 + int32(Draw % 200);
+        State->TargetAcquisitionDeadline294 = FRedFactionNativeDeadline::Arm(Now, NoFireThrough ? Delay/2 : Delay);
+        State->bProbesReady = false;
+        const uint32 Mask = NoFireThrough ? 0x21u : 0x27u;
+        FVector3f Eye, Common, Alternate;
+        float OwnRadius = 0, OtherRadius = 0;
+        if (!CaptureDecodedEntitySpeechReferencePointRF(Eye,Error) || !StillTarget() ||
+            Target->CaptureDecodedOriginalAICommonPositionRF(Common).Status != RedFactionOriginalFacing::EStatus::Ready ||
+            !StillTarget() || !GetDecodedOriginalAICommonModelRadius(OwnRadius) ||
+            !StillTarget() || !Target->GetDecodedOriginalAICommonModelRadius(OtherRadius) || !StillTarget()) return false;
+        const float Radius = FMath::Max(OwnRadius, OtherRadius) + 0.1f;
+        bool Hit = false;
+        if (!QueryOriginalFilteredSegment(Eye,Common,Radius,Mask,Target,Hit,Error) || !StillTarget()) return false;
+        State->Probe668 = Hit ? 0 : 1;
+        Alternate = Common;
+        if (Type == 0 && (!Target->CaptureDecodedEntitySpeechReferencePointRF(Alternate,Error) || !StillTarget())) return false;
+        if (!QueryOriginalFilteredSegment(Eye,Alternate,Radius,Mask,Target,Hit,Error) || !StillTarget()) return false;
+        State->Probe669 = Hit ? 0 : 1;
+        State->bProbesReady = true;
+        return true;
+    };
+    const auto StepRoute = [&](int32& Result)
+    {
+        Result = -1;
+        const int32 Cursor = State->Route.GetCurrentIndex();
+        if (Cursor < 0 || Cursor > State->Route.GetPathCount()) return true;
+        const auto Controls = State->Route.GetNativeControls();
+        int32 Now = 0;
+        if (!Controls.bWaitDeadlineKnown || !State->Clock(Now) || !StillTarget()) return false;
+        Result = 0;
+        if (!FRedFactionNativeDeadline::Elapsed(Now, Controls.WaitDeadline134))
+            return Controls.WaitingFacing138.IsZero();
+        if (Controls.MoverWaitHandle144 != INDEX_NONE || !State->bBound) return false;
+        FVector3f Point;
+        const auto Status = State->Route.Update(*State,Point);
+        if (!StillTarget()) return false;
+        if (Status == ERedFactionOriginalAIRouteResult::NoRoute) return true;
+        if (Status != ERedFactionOriginalAIRouteResult::Following) return false;
+        const FVector Goal = RedFactionCharacterPanicPrivate::ToWorld(Lease.Level->GetActorTransform(),Point);
+        FVector3f Look = Point;
+        if ((PreviewEnemyOriginalGotoOwnerFlagMask & 8u) && !State->ResolveTargetFacingPointRF(Look,false)) return false;
+        if (!StillTarget() || !RequestDecodedOriginalAIFacingRF(Look).bCompleted || !StillTarget()) return false;
+        AddMovementInput((Goal-GetActorLocation()).GetSafeNormal2D(),1.0f);
+        Committed = true;
+        return StillTarget();
+    };
+    if (Entry == EEntry::Follow)
+    {
+        if (CharacterMetadata.bNativeWalkClass)
+        {
+            // 437F00 tests descriptor3/8, then Use=vehicle and no ground material.
+            TSharedPtr<RedFactionOriginalFacing::FState> Cell;
+            if (CaptureDecodedOriginalAIFacingCell(Cell, Error) != RedFactionOriginalFacing::EStatus::Ready ||
+                !Current() || !Cell || Cell->bRetired || Cell->bBatchPending || !Cell->bPhysicalContinuityKnown ||
+                !Cell->Values.Descriptor.bKnown)
+                return Stop(TEXT("Mode7 requires a current movement descriptor."));
+            const auto& Values = Cell->Values;
+            const int32 Descriptor = Values.Descriptor.Index;
+            if (Descriptor != 3 && Descriptor != 8)
+            {
+                if (Values.Material4992 == INDEX_NONE && !Values.Class.Use436.bKnown)
+                    return Stop(TEXT("Mode7 vehicle classification unavailable."));
+                if (Values.Material4992 != INDEX_NONE || Values.Class.Use436.Value != 1)
+                {
+                    if (!State->ApplyPanicMovementReset() || !Current())
+                        return Stop(TEXT("Mode7 movement reset incomplete."));
+                }
+            }
+        }
+        int32 Result = -1;
+        if (!StepRoute(Result)) return Stop(TEXT("Mode7 route motion provider unavailable."));
+        if (AfterRoute(Mode,Result) == ERoute::ReactionProbes)
+        {
+            if (!RefreshProbes()) return Stop(Error.IsEmpty() ? TEXT("Mode7 probe owner unavailable.") : Error);
+            if (State->Probe668 || State->Probe669)
+            {
+                if (!State->bBound)
+                {
+                    const uint64 Epoch = State->Route.GetMutationEpoch();
+                    auto Scene = Lease.Level->GetOriginalAINavigationScene(Error);
+                    if (!StillTarget() || !Scene || !State->Route.BindSourceScene(Scene,State->Lateral,
+                        INDEX_NONE,INDEX_NONE,Epoch,State->LifeToken,Error)) return Stop(Error);
+                    State->Level = Lease.Level;
+                    State->Generation = Lease.Generation;
+                    State->PublicationEpoch = Lease.Publication;
+                    State->bBound = true;
+                }
+                const auto Built = State->Route.BuildAvoidRoute(*State);
+                if (!StillTarget()) return true;
+                if (Built == ERedFactionOriginalAIRouteResult::Following) return true;
+                if (Built != ERedFactionOriginalAIRouteResult::NoRoute) return Stop(TEXT("Avoidance route unavailable."));
+            }
+            return Stop(TEXT("Mode7 reaction requires 40B2D0/40BA80."));
+        }
+        return Stop(TEXT("Mode7 AI+250 deadline owner unavailable."));
+    }
+    if (Entry == EEntry::CheckCover)
+    {
+        FVector3f OwnerPoint, TargetPoint;
+        bool Blocked = false;
+        if (!StillTarget() || !CaptureDecodedEntitySpeechReferencePointRF(OwnerPoint, Error) ||
+            !StillTarget() || !Target->CaptureDecodedEntitySpeechReferencePointRF(TargetPoint, Error) ||
+            !StillTarget() || !Lease.Level->QueryImportedNativeMode12CoverRF(OwnerPoint, TargetPoint, Blocked, Error) ||
+            !StillTarget()) return Stop(Error.IsEmpty() ? TEXT("Mode12 reference or cover provider unavailable.") : Error);
+        bool HasRecords = false, Crouched = false;
+        float LowerBy = 0;
+        if (!Blocked)
+        {
+            if (!ResolveOriginalCoverStance(false,HasRecords,LowerBy,Crouched,Error) || !StillTarget())
+                return Stop(Error.IsEmpty() ? TEXT("Crouch pose unavailable.") : Error);
+            if (HasRecords)
+            {
+                OwnerPoint.Y -= LowerBy;
+                if (!Lease.Level->QueryImportedNativeMode12CoverRF(OwnerPoint,TargetPoint,Blocked,Error) ||
+                    !StillTarget()) return Stop(Error);
+                if (Blocked)
+                {
+                    State->CoverState24C = 1;
+                    Committed = true;
+                    if (!ResolveOriginalCoverStance(true,HasRecords,LowerBy,Crouched,Error) ||
+                        !Crouched || !StillTarget()) return Stop(Error);
+                }
+            }
+        }
+        else State->CoverState24C = 2;
+        if (Blocked)
+        {
+            Committed = true;
+            if (!ResetDecodedOriginalAIRoute(Lease, Error) || !StillTarget()) return Stop(Error);
+            PreviewEnemyOriginalGotoOwnerFlagMask |= 0x4000u;
+        }
+        else
+        {
+            int32 Result = -1;
+            if (!StepRoute(Result)) return Stop(TEXT("Mode12 route motion unavailable."));
+            if (AfterRoute(Mode,Result) == ERoute::Return) return true;
+        }
+        Committed = true;
+        const bool Written = ApplyDecodedOriginalAISecondaryState(0, Error);
+        if (!Lease.AcceptSecondaryWrite(*this) || !Written || !StillTarget()) return Stop(Error);
+        int32 Duration = 0, Now = 0;
+        State->PickupRecoveryDeadline = -1;
+        if (!TryReadRedFactionNativeRandomInclusiveInt32(this, 2000, 5000, Duration, Error) ||
+            !StillTarget() || !State->Clock(Now) || !StillTarget())
+            return Stop(TEXT("Mode12 secondary release committed, AI+23C deadline unavailable."));
+        State->PickupRecoveryDeadline = FRedFactionNativeDeadline::Arm(Now, Duration);
+    }
+    if (!RefreshProbes()) return Stop(Error.IsEmpty() ? TEXT("Mode12 filtered probes unavailable.") : Error);
+    FVector3f Look;
+    if (!State->ResolveTargetFacingPointRF(Look,true) || !StillTarget() ||
+        !RequestDecodedOriginalAIFacingRF(Look).bCompleted || !StillTarget()) return Stop(TEXT("Mode12 facing unavailable."));
+    bool Records = false, Crouched = false;
+    float Lower = 0;
+    if (!State->CoverState24C.IsSet() || !ResolveOriginalCoverStance(false,Records,Lower,Crouched,Error) ||
+        !StillTarget()) return Stop(TEXT("Mode12 cover state unavailable."));
+    const int32 Cover = State->CoverState24C.GetValue();
+    const auto Arm = [&](int32 Low,int32 High)
+    {
+        int32 Delay = 0, Now = 0;
+        if (!TryReadRedFactionNativeRandomInclusiveInt32(this,Low,High,Delay,Error) ||
+            !StillTarget() || !State->Clock(Now) || !StillTarget()) return false;
+        State->PickupRecoveryDeadline = FRedFactionNativeDeadline::Arm(Now,Delay);
+        return true;
+    };
+    if (RefreshCover(Crouched,Cover,State->Probe668,State->Probe669) && !Arm(1500,2500)) return Stop(Error);
+    int32 Now = 0;
+    if (!State->Clock(Now) || !StillTarget()) return true;
+    if (!ToggleCover(Cover,FRedFactionNativeDeadline::Elapsed(Now,State->PickupRecoveryDeadline),
+        PreviewEnemyOriginalGotoOwnerFlagMask,Arm,[&]() { TryStartEquippedWeaponReload(); }) || !StillTarget())
+        return Stop(TEXT("Mode12 reload transition interrupted."));
+    return Stop(TEXT("Mode12 corridor and weapon dispatch still use the host combat adapter."));
+}
+
+bool ARedFactionBrowserCharacter::QueryOriginalFilteredSegment(const FVector3f& Start,
+    const FVector3f& End, float Radius, uint32 Mask, const ARedFactionBrowserCharacter* Excluded,
+    bool& Blocked, FString& Error) const
+{
+    using E = ERedFactionNativeEntityRosterStatus;
+    auto* Level = GetDecodedBurnLevelActor();
+    const auto* Registry = URedFactionBurnWorldSubsystem::Find(this);
+    if (!IsValid(Level) || !Registry || !FMath::IsFinite(Radius) || Start.ContainsNaN() ||
+        End.ContainsNaN() || (Mask != 1 && Mask != 3 && Mask != 0x21 && Mask != 0x27)) return false;
+    const auto Frame = Level->GetActorTransform();
+    const auto Publication = Level->GetImportedRuntimeGeometryPublicationEpoch();
+    const auto Generation = Level->GetImportedLevelGeneration();
+    const auto Current = [&]()
+    {
+        return IsValid(Level) && Level == GetDecodedBurnLevelActor() && Level->IsImportedRuntimeGeometryPublished() &&
+            Level->GetImportedLevelGeneration() == Generation && Level->GetImportedRuntimeGeometryPublicationEpoch() == Publication &&
+            Level->GetActorTransform().Equals(Frame,0) && Registry == URedFactionBurnWorldSubsystem::Find(this);
+    };
+    // For bit1 with null hit output the OR result is already known on a solid hit.
+    bool Solid = false;
+    if (!(Mask == 1 ? Level->QueryImportedNativePickupObstruction(
+        RedFactionCharacterPanicPrivate::ToWorld(Frame,Start), RedFactionCharacterPanicPrivate::ToWorld(Frame,End),Solid,Error)
+        : Mask == 3 ? Level->QueryImportedNativeAISightObstructionRF(Start,End,Solid,Error)
+        : Level->QueryImportedProbeGeometryRF(Start,End,Mask,Solid,Error)) || !Current()) return false;
+    if (Solid) { Blocked = true; return true; }
+    FRedFactionNativeEntityRosterLease Roster;
+    uint64 Key = 0;
+    if (Registry->CaptureNativeEntityRoster(Level,Roster,Key,Error) != E::Ready || !Current()) return false;
+    TSet<uint64> Seen;
+    while (Key)
+    {
+        if (Seen.Contains(Key)) return false;
+        Seen.Add(Key);
+        TWeakObjectPtr<ARedFactionBrowserCharacter> Candidate;
+        if (Registry->ResolveNativeEntity(Roster,Key,Candidate,Error) != E::Ready || !Candidate.IsValid()) return false;
+        if (!Excluded || (Candidate.Get() != this && Candidate.Get() != Excluded))
+        {
+            TSharedPtr<RedFactionOriginalFacing::FState> Cell;
+            if (Candidate->CaptureDecodedOriginalAIFacingCell(Cell,Error) != RedFactionOriginalFacing::EStatus::Ready ||
+                !Current() || !Candidate.IsValid() || !Cell || Cell->bBatchPending || !Cell->bPhysicalContinuityKnown ||
+                !Cell->Values.Physics.bKnown) return false;
+            const auto& V = Cell->Values;
+            if (RedFactionNativeEvasion::AdmitsModel(Radius,V.Physics.Radius384,Candidate->IsMissionInactive(),
+                false,V.CommonFlags124 & V.CommonFlags124KnownMask,false) &&
+                DoesRedFactionNativeGeometrySegmentTouchBounds(V.BoundsMinimum400,V.BoundsMaximum412,Start,End))
+            {
+                Error = TEXT("Filtered segment reached an entity requiring animated model collision.");
+                return false;
+            }
+        }
+        uint64 Next = 0;
+        if (Registry->GetNativeEntityNext(Roster,Key,Next,Error) != E::Ready || !Current()) return false;
+        Key = Next;
+    }
+    // Unrepresented lists must not silently turn an unresolved model hit into a miss.
+    if (!Level->ImportedLevel.Clutters.IsEmpty())
+    { Error = TEXT("Filtered segment requires the clutter model list."); return false; }
+    for (TActorIterator<ARedFactionCorpseActor> It(GetWorld()); It; ++It)
+        if (*It != Excluded) { Error = TEXT("Filtered segment requires corpse model collision."); return false; }
+    if (!Current()) return false;
+    Blocked = false;
+    return true;
 }

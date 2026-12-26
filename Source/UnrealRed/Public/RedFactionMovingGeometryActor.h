@@ -99,6 +99,11 @@ public:
     void BindLevelGeneration(int64 Generation);
     bool CompleteStartupBinding(int64 Generation, FString& OutError);
     bool AreChildrenBound() const { return bChildrenBound; }
+    // Clutter and vehicles that a mover takes along, not only its own walls.
+    bool CarriesObject(int64 Uid) const;
+    bool ComposeRiderPose(int64 Uid, const FTransform& AuthoredPose, FTransform& OutPose) const;
+    void CaptureMemory(struct FRedFactionLevelMemory& OutMemory) const;
+    void RestoreMemory(const struct FRedFactionLevelMemory& Memory);
     void SetImportedWorldPaused(bool bPaused);
     bool StopMover(int64 Uid, int64 ExpectedGeneration);
     bool ReverseMoverForEvent(int64 Uid, bool bReverseForwardDirection, int64 ExpectedGeneration);
@@ -108,6 +113,10 @@ public:
     void AdvanceMotion(float DeltaSeconds);
     bool TakePendingEffects(int64 ExpectedGeneration, TArray<FRedFactionOwnedMoverEffect>& OutEffects);
     bool RefreshMaterials(ERedFactionGraphicsPipeline Pipeline, FString& OutError);
+    // Original's compatibility lights are meant for objects without baked light.
+    // Doors and lifts carry theirs, like the level's walls.
+    static bool IsShieldedFromCompatibilityLights(
+        const TArray<FRedFactionMeshSection>& Sections, ERedFactionGraphicsPipeline Pipeline);
     UProceduralMeshComponent* FindSolid(int64 Uid) const;
     void GatherOriginalShadowReceivers(TArray<FRedFactionShadowReceiverView>& OutReceivers) const;
     bool IsVisibilitySegmentObstructed(const FVector& Start, const FVector& End) const;
@@ -115,6 +124,7 @@ public:
         int64 ExpectedGeneration, bool& OutObstructed, FString& OutError) const;
     void SetSolidMissionInactive(int64 Uid, bool bInactive);
     const FRedFactionMoverRuntime* FindMover(int64 Uid) const;
+    FVector GetMoverSoundPosition(const FRedFactionMoverRuntime& Mover) const;
     int32 GetSolidCount() const { return Solids.Num(); }
     int32 GetMoverCount() const { return Movers.Num(); }
     int64 GetLevelGeneration() const { return LevelGeneration; }
@@ -124,6 +134,8 @@ public:
     bool SetTriggerOccupancy(int64 TriggerUid, bool bEndpointOccupied, bool bClosingOccupied, int64 ExpectedGeneration);
 
     //4D0220 publicmask3 over current type9 solids, raw level RF coordinates.
+    bool QueryNativeMode12CoverRF(const FVector3f& RawStart, const FVector3f& RawEnd,
+        int64 ExpectedGeneration, bool& OutObstructed, FString& OutError, uint32 Mask = 17) const;
     bool QueryNativeAISightSegmentObstructionRF(const FVector3f& RawStart,
         const FVector3f& RawEnd, int64 ExpectedGeneration,
         bool& OutObstructed, FString& OutError) const;
@@ -142,9 +154,10 @@ protected:
 
 private:
     bool IsNativeBirthCurrent(FString& OutError) const;
+    enum class ESegmentQuery : uint8 { Pickup, Sight, Cover };
     bool QueryNativeSegmentObstructionRF(const FVector3f& RawStart,
-        const FVector3f& RawEnd, int64 ExpectedGeneration, bool bSight,
-        bool& OutObstructed, FString& OutError) const;
+        const FVector3f& RawEnd, int64 ExpectedGeneration, ESegmentQuery Query,
+        bool& OutObstructed, FString& OutError, uint32 Mask = 17) const;
     bool ApplyPoses(float DeltaSeconds, FString& OutError);
     void AppendEffects(int64 Uid, const TArray<FRedFactionMoverEffect>& Effects);
     void ZeroVelocities();
@@ -153,7 +166,6 @@ private:
     void StopMovementVoice(int64 MoverUid);
     void PruneFinishedVoices();
     void UpdateMovementVoice(int64 MoverUid);
-    FVector GetMoverSoundPosition(const FRedFactionMoverRuntime& Mover) const;
 #if WITH_DEV_AUTOMATION_TESTS
     friend class FRedFactionMoverAudioDeliveryTest;
 #endif

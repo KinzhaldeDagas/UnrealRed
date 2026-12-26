@@ -19,6 +19,9 @@ struct UNREALRED_API FRedFactionMultiplayerBotSkillProfile
     float AdditionalAimSpreadDegrees = 2.25f;
     float FirePauseScale = 1.25f;
     float CoverHealthFractionThreshold = 0.4f;
+    // How badly hurt a bot must be to think of running, and how often it does.
+    float RetreatHealthFraction = 0.4f;
+    float RetreatChance = 0.6f;
 
     static FRedFactionMultiplayerBotSkillProfile ForSkill(ERedFactionMultiplayerBotSkill Skill);
 };
@@ -32,4 +35,6 @@ namespace RedFactionLocalMultiplayerAI
     // Shared combat relationship for Deathmatch, unscored Free Play and Team
     // Deathmatch. Unassigned teams and unsupported objectives stay protected.
     UNREALRED_API bool IsDeathmatchOpponent(const APawn* Observer, const APawn* Candidate);
+    // Living participants on the same assigned team. Modes without teams have none.
+    UNREALRED_API bool IsTeamMate(const APawn* Observer, const APawn* Candidate);
 }

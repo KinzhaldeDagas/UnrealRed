@@ -40,7 +40,6 @@ namespace
     constexpr float UnrealGlassFullVolumeImpactSpeedCentimeters = 1000.0f;
     constexpr float UnrealGlassMinimumImpactVolume = 0.2f;
     constexpr float UnrealGlassImpactSoundCooldownSeconds = 0.08f;
-    constexpr float UnrealGlassEdgeUvCentimetersPerTile = 100.0f;
 
     struct FOriginalGlassContactFrameState
     {
@@ -644,8 +643,6 @@ namespace
         }
         OutSection.Indices.Append({0, 1, 2, 5, 4, 3});
 
-        const float EdgeUvV = SafeThicknessCentimeters /
-            UnrealGlassEdgeUvCentimetersPerTile;
         for (int32 EdgeIndex = 0; EdgeIndex < 3; ++EdgeIndex)
         {
             const int32 NextIndex = (EdgeIndex + 1) % 3;
@@ -655,8 +652,21 @@ namespace
             const FVector SideNormal = SafeGlassDirection(
                 FVector::CrossProduct(Edge, FaceNormal),
                 FVector::ForwardVector);
-            const float EdgeUvU = Edge.Size() /
-                UnrealGlassEdgeUvCentimetersPerTile;
+            // The cut edge continues the pane's own texels: the face UVs run
+            // along it and step slightly into the triangle across the
+            // thickness, instead of sampling an unrelated part of the texture.
+            const int32 OppositeIndex = (EdgeIndex + 2) % 3;
+            const double Inset = FMath::Min(
+                0.25,
+                SafeThicknessCentimeters / FMath::Max(
+                    FVector::Distance(
+                        Triangle.WorldPositions[OppositeIndex],
+                        Triangle.WorldPositions[EdgeIndex]),
+                    1.0));
+            const FVector2D FirstUv = Triangle.UV0[EdgeIndex];
+            const FVector2D SecondUv = Triangle.UV0[NextIndex];
+            const FVector2D InsetOffset =
+                (Triangle.UV0[OppositeIndex] - FirstUv) * Inset;
             const int32 BaseVertex = OutSection.Positions.Num();
 
             OutSection.Positions.Append({
@@ -670,10 +680,10 @@ namespace
                 SideNormal,
                 SideNormal});
             OutSection.UV0.Append({
-                FVector2D(0.0, 0.0),
-                FVector2D(0.0, EdgeUvV),
-                FVector2D(EdgeUvU, EdgeUvV),
-                FVector2D(EdgeUvU, 0.0)});
+                FirstUv,
+                FirstUv + InsetOffset,
+                SecondUv + InsetOffset,
+                SecondUv});
             OutSection.VertexColors.Append({
                 Triangle.VertexColors[EdgeIndex],
                 Triangle.VertexColors[EdgeIndex],
@@ -1666,17 +1676,16 @@ bool FRedFactionUnrealChaosGlassShardContractTest::RunTest(
             FMath::IsNearlyZero(
                 FVector::DotProduct(SideNormal, FVector::UpVector),
                 KINDA_SMALL_NUMBER);
-        bAllSideUvsHaveArea &=
-            Section.UV0[BaseVertex].X !=
-                Section.UV0[BaseVertex + 3].X &&
-            Section.UV0[BaseVertex].Y !=
-                Section.UV0[BaseVertex + 1].Y;
+        bAllSideUvsHaveArea &= !FMath::IsNearlyZero(
+            FVector2D::CrossProduct(
+                Section.UV0[BaseVertex + 3] - Section.UV0[BaseVertex],
+                Section.UV0[BaseVertex + 1] - Section.UV0[BaseVertex]));
     }
     TestTrue(
         TEXT("Cut edges use independent normals perpendicular to the pane"),
         bAllSideFacesAreHardEdged);
     TestTrue(
-        TEXT("Cut edges use non-degenerate length-and-thickness UVs"),
+        TEXT("Cut edges continue the pane texels with non-degenerate UVs"),
         bAllSideUvsHaveArea);
 
     TestTrue(
@@ -2498,6 +2507,10 @@ void ARedFactionGlassShardActor::DestroyOwnedShards(
     {
         return;
     }
+    if (auto* Glass = URedFactionGlassPhysicsSubsystem::Find(World))
+    {
+        Glass->Clear();
+    }
     TArray<ARedFactionGlassShardActor*> OwnedShards;
     GatherOwnedGlassShards(World, LevelActor, false, OwnedShards);
     for (ARedFactionGlassShardActor* Shard : OwnedShards)
@@ -2520,6 +2533,10 @@ int32 ARedFactionGlassShardActor::DestroyOwnedShardsInsideCutters(
         CutterRadiusCentimeters <= 0.0f)
     {
         return 0;
+    }
+    if (auto* Glass = URedFactionGlassPhysicsSubsystem::Find(World))
+    {
+        Glass->RemoveInside(WorldCutterOrigins, CutterRadiusCentimeters);
     }
 
     TArray<ARedFactionGlassShardActor*> OwnedShards;
@@ -2932,7 +2949,71 @@ bool ARedFactionGlassShardActor::ConfigureChaosShard(
     {
         return false;
     }
+    StartChaosBody(CollisionConvex, TriangleArea(Triangle), ThicknessCentimeters,
+        InitialVelocity, InitialAngularVelocityDegrees, LifetimeSeconds);
+    OutError.Reset();
+    return true;
+}
 
+ARedFactionGlassShardActor* ARedFactionGlassShardActor::SpawnPiece(
+    ARedFactionImportedLevelActor* LevelActor,
+    const FRedFactionGlassShape& Shape,
+    const FRedFactionGlassPiece& InPiece,
+    const float ThicknessCentimeters,
+    const FVector& InitialVelocity,
+    const FVector& InitialAngularVelocityDegrees,
+    const float LifetimeSeconds,
+    const int32 InBucketId,
+    const int32 Generation)
+{
+    UWorld* World = IsValid(LevelActor) ? LevelActor->GetWorld() : nullptr;
+    if (!World || InPiece.Corners.Num() < 3) return nullptr;
+    FActorSpawnParameters Parameters;
+    Parameters.Owner = LevelActor;
+    Parameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+    const FVector Center = Shape.ToWorld(InPiece.Center);
+    auto* Shard = World->SpawnActor<ARedFactionGlassShardActor>(StaticClass(), Center, FRotator::ZeroRotator, Parameters);
+    if (!Shard) return nullptr;
+    Shard->Pipeline = ERedFactionGlassPipeline::Unreal;
+    Shard->OwningLevelActor = LevelActor;
+    Shard->BucketId = InBucketId;
+    Shard->SpawnWorldTimeSeconds = World->GetTimeSeconds();
+    Shard->bUsesBoundedGlassRegistry = true;
+    Shard->PieceShape = Shape;
+    Shard->Piece = InPiece;
+    Shard->PieceGeneration = Generation;
+
+    FRedFactionMeshSection Section;
+    Section.TextureName = Shape.TextureName;
+    Section.bTransparent = true;
+    TArray<FVector> Convex;
+    RedFactionGlassFracture::BuildPiece(Shape, InPiece, ThicknessCentimeters, 0.05, FQuat::Identity, Center, Section, Shard->EdgeSection, &Convex);
+    FString Error;
+    if (!Shard->BuildShardVisual(Section, Error))
+    {
+        Shard->Destroy();
+        return nullptr;
+    }
+    if (auto* Glass = URedFactionGlassPhysicsSubsystem::Find(World))
+    {
+        const FRedFactionMeshSection& Edges = Shard->EdgeSection;
+        Shard->ShardMeshComponent->CreateMeshSection_LinearColor(1, Edges.Positions, Edges.Indices, Edges.Normals, Edges.UV0,
+            Edges.VertexColors, TArray<FProcMeshTangent>(), false);
+        Shard->ShardMeshComponent->SetMaterial(1, Glass->GetEdgeMaterial(Shard->ShardMeshComponent->GetMaterial(0)));
+    }
+    Shard->StartChaosBody(Convex, static_cast<float>(InPiece.Area), ThicknessCentimeters,
+        InitialVelocity, InitialAngularVelocityDegrees, LifetimeSeconds);
+    return Shard;
+}
+
+void ARedFactionGlassShardActor::StartChaosBody(
+    const TArray<FVector>& CollisionConvex,
+    const float AreaSquareCentimeters,
+    const float ThicknessCentimeters,
+    const FVector& InitialVelocity,
+    const FVector& InitialAngularVelocityDegrees,
+    const float LifetimeSeconds)
+{
     ShardMeshComponent->bUseComplexAsSimpleCollision = false;
     ShardMeshComponent->ClearCollisionConvexMeshes();
     ShardMeshComponent->AddCollisionConvexMesh(CollisionConvex);
@@ -2962,7 +3043,7 @@ bool ARedFactionGlassShardActor::ConfigureChaosShard(
 
     ShardMeshComponent->SetSimulatePhysics(true);
     const float VolumeCubicMeters =
-        TriangleArea(Triangle) * FMath::Max(ThicknessCentimeters, 0.2f) /
+        AreaSquareCentimeters * FMath::Max(ThicknessCentimeters, 0.2f) /
         1000000.0f;
     const float MassKilograms = FMath::Max(
         VolumeCubicMeters * GlassPhysics.DensityKilogramsPerCubicMeter,
@@ -2973,8 +3054,6 @@ bool ARedFactionGlassShardActor::ConfigureChaosShard(
         InitialAngularVelocityDegrees);
     RemainingLifetimeSeconds = FMath::Max(LifetimeSeconds, 0.05f);
     bShardConfigured = true;
-    OutError.Reset();
-    return true;
 }
 
 void ARedFactionGlassShardActor::HandleChaosShardHit(
@@ -3012,6 +3091,11 @@ void ARedFactionGlassShardActor::HandleChaosShardHit(
         ? GetActorLocation()
         : DecodedImpactPoint;
     PresentUnrealGlassImpact(ImpactPoint, ImpactSpeedCentimeters);
+    if (PieceGeneration >= 0 && ShardMassKilograms > SMALL_NUMBER)
+    {
+        if (auto* Glass = URedFactionGlassPhysicsSubsystem::Find(this))
+            Glass->QueueShatter(this, ImpactPoint, NormalImpulse / -ShardMassKilograms);
+    }
 
     CurrentElasticity = FMath::Clamp(
         CurrentElasticity * RedFactionDebrisRestitutionDecay,

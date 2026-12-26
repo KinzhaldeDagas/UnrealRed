@@ -6,6 +6,7 @@
 #include "Subsystems/GameInstanceSubsystem.h"
 #include "RedFactionMultiplayerBotSkill.h"
 #include "RedFactionMultiplayerState.h"
+#include "RedFactionRetailPlayerLimits.h"
 #include "RedFactionLocalMultiplayerSubsystem.generated.h"
 
 class UNetDriver;
@@ -35,7 +36,7 @@ struct FRedFactionLocalMultiplayerHostOptions
     int32 MaxPlayers = 8;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Red Faction|Multiplayer")
-    int32 BotCount = 0;
+    int32 BotCount = RedFactionRetailPlayerLimits::DefaultBots;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Red Faction|Multiplayer")
     int32 FragLimit = 30;
@@ -43,6 +44,9 @@ struct FRedFactionLocalMultiplayerHostOptions
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Red Faction|Multiplayer")
     int32 TimeLimitMinutes = 30;
 
+    // Ends a Capture the Flag round.
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Red Faction|Multiplayer")
+    int32 CaptureLimit = 5;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Red Faction|Multiplayer")
     ERedFactionMultiplayerBotSkill BotSkill = ERedFactionMultiplayerBotSkill::Normal;
@@ -75,9 +79,15 @@ public:
     bool IsHostInstallSourceCurrent() const;
     bool SetHostBotCount(int32 Count, FString& OutError);
     bool SetHostMatchMode(ERedFactionMultiplayerHUDMode Mode, FString& OutError);
+    bool SetHostLevel(const FString& LogicalLevelFileName, FString& OutError);
+    // Ends the session and opens a campaign level after the travel.
+    bool LeaveGameForLevel(const FString& LogicalLevelFileName, FString& OutError);
+    FString ConsumePendingSoloLevel();
     static bool IsSupportedMatchMode(ERedFactionMultiplayerHUDMode Mode);
 
     static bool IsSupportedPlayerCount(int32 Count);
+    static constexpr int32 MaximumCaptureLimit = 100;
+    bool SetHostCaptureLimit(int32 Captures);
     static TConstArrayView<int32> GetSupportedFragLimits();
     static TConstArrayView<int32> GetSupportedTimeLimitsMinutes();
     static bool IsSupportedMatchLimits(int32 FragLimit, int32 TimeLimitMinutes);
@@ -109,6 +119,7 @@ private:
     uint64 HostInstallSourceGeneration = 0;
     uint64 RequestSerial = 0;
     FString StatusText;
+    FString PendingSoloLevel;
     FString LastError;
     FDelegateHandle NetworkFailureHandle;
     FDelegateHandle TravelFailureHandle;

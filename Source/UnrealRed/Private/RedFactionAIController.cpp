@@ -20,6 +20,7 @@
 #include "Perception/AISense_Damage.h"
 #include "Perception/AISense_Hearing.h"
 #include "Perception/AISense_Sight.h"
+#include "RedFactionAIRouteObstacle.h"
 #include "RedFactionBrowserCharacter.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -60,7 +61,8 @@ void URedFactionAIPerceptionComponent::OnUnregister()
     Super::OnUnregister();
 }
 
-ARedFactionAIController::ARedFactionAIController()
+ARedFactionAIController::ARedFactionAIController(const FObjectInitializer& ObjectInitializer)
+    : Super(ObjectInitializer.SetDefaultSubobjectClass<URedFactionPathFollowingComponent>(TEXT("PathFollowingComponent")))
 {
     AIPerceptionComponent = CreateDefaultSubobject<URedFactionAIPerceptionComponent>(TEXT("AIPerception"));
     SightConfig = CreateDefaultSubobject<UAISenseConfig_Sight>(TEXT("SightConfig"));
@@ -116,6 +118,9 @@ void ARedFactionAIController::EndPlay(const EEndPlayReason::Type EndPlayReason)
     ClearUnrealCoverMove();
     ClearUnrealWeaponScavenging();
     ClearUnrealInvestigation();
+    ClearUnrealSearch();
+    ClearUnrealEvasion();
+    ClearUnrealFlank();
     if (AIPerceptionComponent)
     {
         AIPerceptionComponent->OnTargetPerceptionUpdated.RemoveDynamic(
@@ -165,6 +170,28 @@ void ARedFactionAIController::OnMoveCompleted(
             ClearUnrealWeaponScavenging();
         }
     }
+    if (Evasion.MoveId.IsValid() && RequestID == Evasion.MoveId)
+    {
+        // The next update waits here if this is safe, or else plans again.
+        Evasion.MoveId = FAIRequestID::InvalidRequest;
+    }
+    if (Flank.MoveId.IsValid() && RequestID == Flank.MoveId)
+    {
+        // The next update goes on from here, or ends the flank if it is blocked.
+        Flank.MoveId = FAIRequestID::InvalidRequest;
+        if (Result.Code == EPathFollowingResult::Aborted) { EndUnrealFlank(); }
+    }
+    if (Search.MoveId.IsValid() && RequestID == Search.MoveId)
+    {
+        Search.MoveId = FAIRequestID::InvalidRequest;
+        // Someone else stopping the route takes over. A blocked route only
+        // costs this one search point.
+        if (Result.Code == EPathFollowingResult::Aborted) { EndUnrealSearch(); }
+        else if (GetWorld())
+        {
+            Search.NextStepTime = GetWorld()->GetTimeSeconds() + (Result.IsSuccess() ? UnrealSearchLookSeconds : 0.0);
+        }
+    }
     // UE resets its current request before broadcasting completion. Match the
     // captured owner id so stale completions cannot retire a replacement route.
     if (InvestigationMoveId.IsValid() && RequestID == InvestigationMoveId)
@@ -189,9 +216,26 @@ void ARedFactionAIController::SetAIPipeline(
     ClearUnrealWeaponScavenging();
     NextScavengingObservationTime = 0.0;
     ClearUnrealInvestigation();
+    ClearUnrealSearch();
+    ClearUnrealEvasion();
+    ClearUnrealFlank();
+    KnownExplosives.Reset();
+    NextExplosiveScanTime = 0.0;
+    PatrolVisits.Reset();
+    PatrolLength = 0.0f;
+    PatrolTime = -1000.0;
+    NextFlankTime = 0.0;
     const ARedFactionBrowserCharacter* ControlledCharacter = Cast<ARedFactionBrowserCharacter>(GetPawn());
     AIPipeline = ControlledCharacter && ControlledCharacter->IsLocalMultiplayerBot()
         ? ERedFactionAIPipeline::Unreal : ResolveRedFactionAIPipeline(NewPipeline);
+    // Alt AI plans around whatever it recently ran into. Other backends keep
+    // the engine's own filter and block detection.
+    DefaultNavigationFilterClass = AIPipeline == ERedFactionAIPipeline::Unreal
+        ? URedFactionAltAINavigationFilter::StaticClass() : nullptr;
+    if (auto* Following = Cast<URedFactionPathFollowingComponent>(GetPathFollowingComponent()))
+    {
+        Following->SetAltAIBlockDetection(AIPipeline == ERedFactionAIPipeline::Unreal);
+    }
     // An owned-route abort may have synchronously ended this controller's
     // play lifetime. Preserve the selected backend for reentry, but do not
     // renew a perception listener that EndPlay just retired.
@@ -467,6 +511,8 @@ void ARedFactionAIController::RetireUnrealCombatTargetMoves(const TWeakObjectPtr
     {
         ClearUnrealInvestigation();
     }
+    if (Search.Target.HasSameIndexAndSerialNumber(Target)) { ClearUnrealSearch(); }
+    if (Flank.Target.HasSameIndexAndSerialNumber(Target)) { ClearUnrealFlank(); }
     // Investigation completion can synchronously acquire a new cover owner.
     // Never retire that replacement, or stop a foreign path request.
     if (CoverMoveRevision == RetiredCoverRevision)
@@ -573,6 +619,12 @@ void ARedFactionAIController::RecordThreatStimulus(
         {
             Memory.bCurrentlyVisible = false;
             return;
+        }
+        if (Memory.LastVisibleTimeSeconds < 0.0 ||
+            ObservationTimeSeconds - Memory.LastVisibleTimeSeconds > Profile.ThreatMemorySeconds)
+        {
+            // Raise one alert per sighting, not one per sight update.
+            Memory.SquadAlertTimeSeconds = NowSeconds + UnrealSquadAlertDelaySeconds;
         }
         Memory.LastVisibleTimeSeconds = ObservationTimeSeconds;
         Memory.LastVisibleLocation = Location;
@@ -725,7 +777,7 @@ void ARedFactionAIController::ClearUnrealInvestigation()
     InvestigationObservation = InvestigationDestination = FVector::ZeroVector;
     NextInvestigationQueryTime = 0.0;
     InvestigationAcceptanceRadius = 0.0f;
-    bInvestigationArrived = false;
+    bInvestigationArrived = bInvestigationUnreachable = false;
     if (OwnedRequest.IsValid() && GetCurrentMoveRequestID() == OwnedRequest)
     {
         StopMovement();
@@ -842,7 +894,12 @@ bool ARedFactionAIController::UpdateUnrealInvestigation(
     FRedFactionAltAICombatDecision Decision;
     Decision.Intent = ERedFactionAltAITacticalIntent::Investigate;
     FVector Destination;
-    if (!FindUnrealTacticalLocation(Observation, ObservedTarget.Get(), Decision, Destination, AcceptanceRadius)) { return false; }
+    if (!FindUnrealTacticalLocation(Observation, ObservedTarget.Get(), Decision, Destination, AcceptanceRadius))
+    {
+        bInvestigationUnreachable = true;
+        return false;
+    }
+    bInvestigationUnreachable = false;
     if (!IsCurrentInvocation()) { return InterruptedResult(); }
     if (GetCurrentMoveRequestID().IsValid()) { return HasNewerLiveDecision(); }
 
@@ -1098,6 +1155,23 @@ bool ARedFactionAIController::FindUnrealTacticalLocation(
         ++CandidateOrdinal;
     }
 
+    if (Decision.Intent == ERedFactionAltAITacticalIntent::TakeCover)
+    {
+        // The ring above misses most corners. The path grid knows real places.
+        TArray<FVector> Places;
+        FindUnrealGridCover(ThreatLocation, ThreatActor, CoverQuery, Places);
+        for (const FVector& Place : Places)
+        {
+            float Score = FMath::Abs(FVector::Dist2D(Place, ThreatLocation) - PreferredRange) / PreferredRange * 0.5f - 1.6f;
+            Score += FVector::Dist2D(PawnLocation, Place) / FMath::Max(PreferredRange, 400.0f) * 0.18f;
+            for (const FVector& PeerLocation : PeerLocations)
+            {
+                Score += 2.0f * FMath::Max(1.0f - static_cast<float>(FVector::Dist2D(Place, PeerLocation)) / 260.0f, 0.0f);
+            }
+            ScoredLocations.Add({Place, Score, CandidateOrdinal++});
+        }
+    }
+
     ScoredLocations.Sort(
         [](const FScoredTacticalLocation& Left,
            const FScoredTacticalLocation& Right)
@@ -1109,7 +1183,7 @@ bool ARedFactionAIController::FindUnrealTacticalLocation(
 
     // Compare complete routes with the same agent and filter used by MoveTo.
     // An attractive point across a long detour must not beat nearby usable cover
-    // merely because the straight-line distance is short. At most nine queries.
+    // merely because the straight-line distance is short. At most 14 queries.
     const int32 MaximumPathPreflightCount = ScoredLocations.Num();
     double BestRouteScore = TNumericLimits<double>::Max();
     bool bFoundRoute = false;

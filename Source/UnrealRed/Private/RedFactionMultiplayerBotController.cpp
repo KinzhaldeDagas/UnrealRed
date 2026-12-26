@@ -268,7 +268,8 @@ bool ARedFactionMultiplayerBotController::InitializeLocalBot(
         OutError = TEXT("The LAN bot's player changed while configuring its team.");
         return false;
     }
-    const bool CharacterReady = Player->SetSelectedMultiplayerCharacter(0);
+    const bool CharacterReady = Player->SetSelectedMultiplayerCharacter(
+        ARedFactionBrowserCharacter::PickUnusedMultiplayerCharacter(GetWorld(), Player));
     if (!PlayerPointerCurrent() || !CharacterReady)
     {
         OutError = TEXT("The LAN bot's player changed while configuring its character.");
@@ -470,7 +471,7 @@ bool ARedFactionMultiplayerBotController::SpawnFreshBotBody(FString& OutError)
         return Fail(TEXT("The bot's fresh RF body allocation lost its owner."));
     Body->RequestedCharacterIndex = ExpectedCharacter;
     Body->bUseRandomMultiplayerCharacter = false;
-    Body->ConfigureAsPreviewEnemy(URedFactionAIPipelineSubsystem::ResolveAIPipeline(this));
+    Body->ConfigureAsPreviewEnemy(URedFactionAIPipelineSubsystem::ResolveMatchBotAIPipeline(this));
     if (!FreshBody.IsValid() || !AttemptCurrent(PreviousPawn))
         return Fail(TEXT("The bot's owner changed during AI configuration."));
     Body->AutoPossessAI = EAutoPossessAI::Disabled;
@@ -551,6 +552,11 @@ bool ARedFactionMultiplayerBotController::SpawnFreshBotBody(FString& OutError)
             return Fail(TEXT("The bot's owner changed while retiring its old loadout."));
         if (PreviousBody->IsCombatDead())
         {
+            // UnPossess clears the owner. RetireCompletedBody accepts only
+            // bodies of this bot, so without it the dead stay forever.
+            if (!PreviousBody->GetOwner() && !PreviousBody->GetController()) PreviousBody->SetOwner(this);
+            if (!FreshBody.IsValid() || !AttemptCurrent(Body) || !IsValid(PreviousBody))
+                return Fail(TEXT("The bot's owner changed while keeping its old body."));
             if (PreviousBody->IsDeathPresentationFinalized())
             {
                 bPreviousRetired = true;
@@ -650,6 +656,8 @@ void ARedFactionMultiplayerBotController::RetireLocalMultiplayerRoundBodies()
         // a callback may supersede the round before its destruction.
         if (auto* Character = Cast<ARedFactionBrowserCharacter>(Body)) PendingDeathBodies.AddUnique(Character);
         UnPossess();
+        if (!Current()) return;
+        if (Owner.Pawn.IsValid() && !Body->GetOwner() && !Body->GetController()) Body->SetOwner(this);
         if (!Current()) return;
         if (Owner.Pawn.IsValid() && Owner.PawnCharacter.IsValid() &&
             Owner.PawnCharacter->GetCorpsePresentationOperationSerial() == Owner.PawnOperation && !Body->IsActorBeingDestroyed() && !Body->GetController() && Body->GetOwner() == this)

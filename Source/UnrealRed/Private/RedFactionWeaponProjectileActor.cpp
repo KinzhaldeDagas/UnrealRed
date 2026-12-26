@@ -13,6 +13,7 @@
 #include "Net/UnrealNetwork.h"
 #include "ProceduralMeshComponent.h"
 #include "RedFactionBrowserCharacter.h"
+#include "RedFactionGlassPhysics.h"
 #include "RedFactionGlassPipeline.h"
 #include "RedFactionGraphicsPipeline.h"
 #include "RedFactionImportedLevelActor.h"
@@ -2586,17 +2587,10 @@ bool ARedFactionWeaponProjectileActor::RebuildProjectileVisual(
     TArray<FRedFactionMeshSection> ResolvedSections;
     if (bIsVfxMesh)
     {
-        int32 FrameCount = 0;
-        float FramesPerSecond = 0.0f;
-        float DurationSeconds = 0.0f;
-        if (!URedFactionImportLibrary::LoadVirtualVfxFrameSections(
+        if (!URedFactionImportLibrary::LoadVirtualVfxModelSections(
                 this,
                 ConfiguredProjectileMeshFileName,
-                0,
                 ResolvedSections,
-                FrameCount,
-                FramesPerSecond,
-                DurationSeconds,
                 OutError))
         {
             return false;
@@ -3049,6 +3043,15 @@ void ARedFactionWeaponProjectileActor::Tick(const float DeltaSeconds)
         return;
     }
 
+    if (!bStuck)
+    {
+        const FVector GlassPosition = GetActorLocation();
+        if (bHasLastGlassPosition && !GlassPosition.Equals(LastGlassPosition, 0.1))
+            URedFactionGlassPhysicsSubsystem::ReportShot(ImportedLevelActor, LastGlassPosition, GlassPosition, FMath::Min(ImpulseStrength, 1500.0f));
+        LastGlassPosition = GlassPosition;
+        bHasLastGlassPosition = true;
+    }
+
     HomingElapsedSeconds += SafeDeltaSeconds;
     if (ShouldApplyRetailProjectileHoming(
             bHoming,
@@ -3124,6 +3127,13 @@ void ARedFactionWeaponProjectileActor::HandleProjectileStop(const FHitResult& Im
 
     if (!IsBoundLevelGenerationCurrent())
     {
+        Destroy();
+        return;
+    }
+
+    if (LevelActor.IsValid() && LevelActor->IsSkyImpact(ImpactResult))
+    {
+        // It has left the level: no blast, no scorch mark, nothing to stick to.
         Destroy();
         return;
     }
@@ -3424,6 +3434,7 @@ void ARedFactionWeaponProjectileActor::ApplyDecodedRadialDamage(
         float AIDamageScale = 1.0f;
         float ImpulseStrength = 0.0f;
         FString DamageTypeName;
+        FString WeaponName;
     };
 
     // Clutter explosions can synchronously destroy more clutter. Queue nested
@@ -3439,6 +3450,7 @@ void ARedFactionWeaponProjectileActor::ApplyDecodedRadialDamage(
     if (const auto* Projectile = Cast<ARedFactionWeaponProjectileActor>(DamageEmitter))
     {
         PendingRequest.SourceBodyIdentity = Projectile->SourceBodyIdentity;
+        PendingRequest.WeaponName = Projectile->PresentationSnapshot.WeaponName;
     }
     if (PendingRequest.SourceBodyIdentity.IsExplicitlyNull())
     {
@@ -3507,8 +3519,6 @@ void ARedFactionWeaponProjectileActor::ApplyDecodedRadialDamage(
             ARedFactionBrowserCharacter* TargetCharacter = *CharacterIterator;
             if (!IsValid(TargetCharacter) ||
                 TargetCharacter == RequestEmitter ||
-                // RF 0x4BAB5F skips the type-7 radial list in multiplayer.
-                (bMultiplayerRuntime && TargetCharacter->IsMultiplayerCorpse()) ||
                 (TargetCharacter->IsMissionInactive() && !TargetCharacter->IsMultiplayerCorpse()) ||
                 (TargetCharacter->IsCombatDead() &&
                  !TargetCharacter->IsMultiplayerCorpse()))
@@ -3542,6 +3552,14 @@ void ARedFactionWeaponProjectileActor::ApplyDecodedRadialDamage(
             FRedFactionDecodedDamageContext DamageContext =
                 FRedFactionDecodedDamageContext::RadialExplosion(Request.Origin);
             DamageContext.SourceBodyIdentity = Request.SourceBodyIdentity;
+            DamageContext.WeaponName = Request.WeaponName;
+            // RF 0x4BAB5F skips the type-7 radial list in multiplayer, so the
+            // body takes no damage. The Unreal look still throws it about.
+            if (bMultiplayerRuntime && TargetCharacter->IsMultiplayerCorpse())
+            {
+                TargetCharacter->ShoveUnrealCorpse(ExplosionDamage, Request.DamageTypeName, RequestSource, DamageContext);
+                continue;
+            }
             const bool bAppliedDamage = TargetCharacter->IsMultiplayerCorpse()
                 ? TargetCharacter->ApplyDecodedCorpseDamage(
                     ExplosionDamage,
@@ -3793,6 +3811,20 @@ void ARedFactionWeaponProjectileActor::Explode(
     // PublishImpactPresentationSnapshot leaves this hidden, collision-free,
     // and alive for a bounded replication window. The authoritative lifespan
     // destroys it after clients have had an opportunity to consume the state.
+}
+
+bool ARedFactionWeaponProjectileActor::GetPendingTimedBlast(FVector& OutOrigin, float& OutRadius) const
+{
+    OutOrigin = GetActorLocation();
+    OutRadius = DamageRadius;
+    return HasAuthority() && !IsActorBeingDestroyed() && bConfigured && !bExploded && !bExplodesOnImpact &&
+        FMath::IsFinite(DamageRadius) && DamageRadius > 100.0f && BaseDamage > 0.0f && !OutOrigin.ContainsNaN();
+}
+
+bool ARedFactionWeaponProjectileActor::IsBlastOccluded(UWorld* World, const FVector& Origin,
+    const FVector& TargetLocation, const FCollisionQueryParams& Query)
+{
+    return IsRetailRadialDamageOccluded(World, Origin, TargetLocation, Query);
 }
 
 void ARedFactionWeaponProjectileActor::BindParticleEmitterParentMovement()

@@ -1349,42 +1349,84 @@ bool ARedFactionWeaponPickupActor::HasCurrentAltAIReservation() const
 {
     const ARedFactionBrowserCharacter* Character = AltAIReservationOwner.Get();
     const ARedFactionImportedLevelActor* Level = AltAIReservationLevel.Get();
+    const bool bMapItem = IsMapItemForAltAIBot(Character);
     return HasAuthority() && GetNetMode() != NM_Client && !IsActorBeingDestroyed() &&
-        bPickupActive && IsMoverPickupEnabled() && !bPickupPaused && !bPickupRuntimeEndedPlay && IsDynamicDroppedPickup() && !bRespawns &&
-        bWeaponPickup && !bRestoresLife && !bRepairsArmor && !bWeaponsStay &&
-        IsValid(Character) && Character->IsEligibleForAltAIWeaponRecovery() &&
+        bPickupActive && IsMoverPickupEnabled() && !bPickupPaused && !bPickupRuntimeEndedPlay &&
+        (bMapItem || (IsDynamicDroppedPickup() && !bRespawns &&
+            bWeaponPickup && !bRestoresLife && !bRepairsArmor && !bWeaponsStay)) &&
+        IsValid(Character) && Character->IsEligibleForAltAIItemCollection() &&
         GetWorld() && Character->GetWorld() == GetWorld() &&
         GetWorld()->GetTimeSeconds() < AltAIReservationDeadline &&
         IsValid(Level) && GetOwner() == Level &&
         Character->GetAltAIWeaponRecoveryLevel() == Level &&
-        Level->IsCurrentDroppedWeaponPickup(this) && !Level->IsImportedWorldPaused() &&
+        (bMapItem || Level->IsCurrentDroppedWeaponPickup(this)) && !Level->IsImportedWorldPaused() &&
         Level->IsImportedLevelReadyForNetworkGameplay() &&
         Level->GetImportedLevelGeneration() == AltAIReservationLevelGeneration &&
         WeaponName == AltAIReservedWeaponName && ItemClassName == AltAIReservedItemClass &&
         MeshFileName == AltAIReservedMesh && PickupCount == AltAIReservedPickupCount &&
         bMultiplayerRules == bAltAIReservedMultiplayerRules &&
-        Character->UsesMultiplayerWeaponRules() == bMultiplayerRules;
+        SharesItemRules(*Character);
+}
+
+bool ARedFactionWeaponPickupActor::SharesItemRules(const ARedFactionBrowserCharacter& Character) const
+{
+    // Multiplayer levels loaded without a match keep the single player items.
+    return Character.UsesMultiplayerWeaponRules() == bMultiplayerRules || Character.IsFreePlayBot();
 }
 
 bool ARedFactionWeaponPickupActor::TryEvaluateAltAIRecovery(
     const ARedFactionBrowserCharacter* Character, float& OutUpgradeUtilityGain) const
 {
     OutUpgradeUtilityGain = 0.0f;
+    if (IsMapItemForAltAIBot(Character))
+    {
+        return !bPickupReceiptInProgress &&
+            (!HasCurrentAltAIReservation() || AltAIReservationOwner.Get() == Character) &&
+            Character->TryEvaluateAltAIMapItem(*this, OutUpgradeUtilityGain);
+    }
     const ARedFactionImportedLevelActor* Level = Cast<ARedFactionImportedLevelActor>(GetOwner());
     if (!HasAuthority() || GetNetMode() == NM_Client || IsActorBeingDestroyed() ||
         !IsDynamicDroppedPickup() || !bWeaponPickup || bRespawns || bWeaponsStay ||
         bRestoresLife || bRepairsArmor || !bPickupActive || !IsMoverPickupEnabled() || bPickupPaused || bPickupRuntimeEndedPlay || bPickupReceiptInProgress ||
-        !IsValid(Character) || !Character->IsEligibleForAltAIWeaponRecovery() ||
+        !IsValid(Character) || !Character->IsEligibleForAltAIItemCollection() ||
         Character->GetWorld() != GetWorld() || !IsValid(Level) ||
         Character->GetAltAIWeaponRecoveryLevel() != Level ||
         !Level->IsCurrentDroppedWeaponPickup(this) || Level->IsImportedWorldPaused() ||
         !Level->IsImportedLevelReadyForNetworkGameplay() ||
-        Character->UsesMultiplayerWeaponRules() != bMultiplayerRules ||
+        !SharesItemRules(*Character) ||
         (HasCurrentAltAIReservation() && AltAIReservationOwner.Get() != Character))
     {
         return false;
     }
     return Character->TryEvaluateAltAIWeaponRecovery(WeaponName, ItemClassName, PickupCount, OutUpgradeUtilityGain);
+}
+
+bool ARedFactionWeaponPickupActor::IsMapItemForAltAIBot(const ARedFactionBrowserCharacter* Character) const
+{
+    const ARedFactionImportedLevelActor* Level = Cast<ARedFactionImportedLevelActor>(GetOwner());
+    return HasAuthority() && GetNetMode() != NM_Client && !IsActorBeingDestroyed() && !bPickupRuntimeEndedPlay &&
+        !bDynamicDroppedPickup && !bDecodedSelectedWeaponDrop && IsPickupActive() && IsMoverPickupEnabled() && !bPickupPaused &&
+        IsValid(Character) && Character->IsAltAIItemCollectingBot() && Character->GetWorld() == GetWorld() &&
+        IsValid(Level) && Character->GetAltAIWeaponRecoveryLevel() == Level && !Level->IsImportedWorldPaused() &&
+        Level->IsImportedLevelReadyForNetworkGameplay() &&
+        SharesItemRules(*Character) &&
+        !(ShouldKeepRetailWeaponPickupVisible(bWeaponPickup, bMultiplayerRules, bWeaponsStay) &&
+            WeaponsStayConsumers.Contains(ResolveWeaponsStayConsumerKey(const_cast<ARedFactionBrowserCharacter*>(Character))));
+}
+
+bool ARedFactionWeaponPickupActor::CollectMapItemByAltAIBot(ARedFactionBrowserCharacter* Character, FString& OutError)
+{
+    // The same grant, respawn and weapons-stay rules as a player's contact.
+    FRedFactionNativeItemPickupRequest ItemLease;
+    if (bPickupReceiptInProgress ||
+        (NativeItemSnapshot.IsValid() && !CaptureDecodedNativeItemPickup(ItemLease, OutError))) return false;
+    TGuardValue<bool> ReceiptGuard(bPickupReceiptInProgress, true);
+    if (!Character->AcquireAltAIMapItem(*this, OutError)) return false;
+    if (ItemLease.Resources.IsValid() && !IsDecodedNativeItemPickupCurrent(ItemLease))
+    { OutError = TEXT("The item changed while a bot was collecting it."); return false; }
+    FinishCompatibilityPickup(Character);
+    OutError.Reset();
+    return true;
 }
 
 bool ARedFactionWeaponPickupActor::TryReserveForAltAI(
@@ -1470,6 +1512,7 @@ bool ARedFactionWeaponPickupActor::TryCollectByAltAI(
         OutError = TEXT("The dropped weapon no longer has an eligible source-bound AI contact reservation.");
         return false;
     }
+    if (IsMapItemForAltAIBot(Character)) return CollectMapItemByAltAIBot(Character, OutError);
     FRedFactionNativeItemPickupRequest CompatibilityItemLease;
     if (NativeItemSnapshot.IsValid() && !CaptureDecodedNativeItemPickup(CompatibilityItemLease, OutError)) return false;
     TGuardValue<bool> ReceiptGuard(bPickupReceiptInProgress, true);
@@ -1481,6 +1524,7 @@ bool ARedFactionWeaponPickupActor::TryCollectByAltAI(
     if (CompatibilityItemLease.Resources.IsValid() && !IsDecodedNativeItemPickupCurrent(CompatibilityItemLease))
     { OutError = TEXT("Compatibility AI grant committed before its native item/source lifetime changed."); return false; }
     InvalidateAltAIReservation();
+    PresentPickupSound(Character);
     SetPickupPresentationActive(false);
     Destroy();
     OutError.Reset();
@@ -1510,6 +1554,9 @@ void ARedFactionWeaponPickupActor::ApplyReplicatedPickupState(
             InStateRevision,
             LastAppliedPickupStateRevision,
             LastPresentedPickupRespawnSoundRevision);
+    if (bHasAppliedAuthoritativePickupState && bLastAppliedAuthoritativePickupActive && !bInActive &&
+        InStateRevision > LastAppliedPickupStateRevision && !bPickupRuntimeEndedPlay)
+        PresentPickupSound(this);
     if (InStateRevision > LastAppliedPickupStateRevision)
     {
         LastAppliedPickupStateRevision = InStateRevision;
@@ -1766,14 +1813,27 @@ void ARedFactionWeaponPickupActor::HandlePickupOverlap(
     if (!BrowserCharacter->IsPlayerControlled())
     {
         FString RecoveryError;
-        TryCollectByAltAI(BrowserCharacter, AltAIReservationGeneration, RecoveryError);
+        if (IsMapItemForAltAIBot(BrowserCharacter))
+            CollectMapItemByAltAIBot(BrowserCharacter, RecoveryError);
+        else
+        {
+            // Whoever touches a dropped gun first gets it, like a player does.
+            float Gain = 0.0f;
+            uint32 Generation = AltAIReservationGeneration;
+            if (BrowserCharacter->IsAltAIItemCollectingBot() && !IsReservedByAltAI(BrowserCharacter, Generation) &&
+                BrowserCharacter->IsEligibleForAltAIItemCollection() && BrowserCharacter->TryEvaluateAltAIWeaponRecovery(
+                    WeaponName, ItemClassName, PickupCount, Gain))
+            {
+                InvalidateAltAIReservation();
+                TryReserveForAltAI(BrowserCharacter, 0.1f, Generation);
+            }
+            TryCollectByAltAI(BrowserCharacter, Generation, RecoveryError);
+        }
         return;
     }
 
-    const bool bKeepVisibleForWeaponsStay =
-        ShouldKeepRetailWeaponPickupVisible(bWeaponPickup, bMultiplayerRules, bWeaponsStay);
-    const FString ConsumerKey = ResolveWeaponsStayConsumerKey(BrowserCharacter);
-    if (bKeepVisibleForWeaponsStay && WeaponsStayConsumers.Contains(ConsumerKey))
+    if (ShouldKeepRetailWeaponPickupVisible(bWeaponPickup, bMultiplayerRules, bWeaponsStay) &&
+        WeaponsStayConsumers.Contains(ResolveWeaponsStayConsumerKey(BrowserCharacter)))
     {
         return;
     }
@@ -1814,12 +1874,18 @@ void ARedFactionWeaponPickupActor::HandlePickupOverlap(
         UE_LOG(LogRedFactionWeaponPickup, Warning, TEXT("Compatibility pickup grant committed before its native item/source lifetime changed."));
         return;
     }
-    // A player's successful contact always takes priority over AI intent.
-    InvalidateAltAIReservation();
+    FinishCompatibilityPickup(BrowserCharacter);
+}
 
-    if (bKeepVisibleForWeaponsStay)
+void ARedFactionWeaponPickupActor::FinishCompatibilityPickup(ARedFactionBrowserCharacter* Character)
+{
+    // A successful contact always takes priority over another AI's intent.
+    InvalidateAltAIReservation();
+    PresentPickupSound(Character);
+
+    if (ShouldKeepRetailWeaponPickupVisible(bWeaponPickup, bMultiplayerRules, bWeaponsStay))
     {
-        WeaponsStayConsumers.Add(ConsumerKey);
+        WeaponsStayConsumers.Add(ResolveWeaponsStayConsumerKey(Character));
         if (ARedFactionImportedLevelActor* LevelActor =
                 Cast<ARedFactionImportedLevelActor>(GetOwner()))
         {
@@ -1902,6 +1968,10 @@ void ARedFactionWeaponPickupActor::RefreshDecodedDropVisual(
     const bool bExtracted = URedFactionImportLibrary::ExtractMeshSectionsFromMeshAsset(
         *LogicalModel, 0, PickupVisualSections, Error);
     if (!IsCurrentPresentation()) return;
+    for (FRedFactionMeshSection& Section : PickupVisualSections)
+    {
+        Section.bOriginalNonWorldVertexLighting = !Section.bFullBright;
+    }
     const bool bBuilt = bExtracted && URedFactionImportLibrary::BuildProceduralMeshFromSections(
         this, PickupMeshComponent, PickupVisualSections, false, Error, GraphicsPipelineOverride);
     if (!IsCurrentPresentation()) return;
@@ -1958,6 +2028,14 @@ void ARedFactionWeaponPickupActor::RefreshVisual(
                 0,
                 CandidateSections,
                 CandidateError) &&
+            [&CandidateSections]()
+            {
+                for (FRedFactionMeshSection& Section : CandidateSections)
+                {
+                    Section.bOriginalNonWorldVertexLighting = !Section.bFullBright;
+                }
+                return true;
+            }() &&
             URedFactionImportLibrary::BuildProceduralMeshFromSections(
                 this,
                 PickupMeshComponent,
@@ -2008,8 +2086,9 @@ void ARedFactionWeaponPickupActor::SetPickupPresentationActive(const bool bActiv
 
     if (PickupSphereComponent)
     {
-        const bool bEnableAuthorityOverlap =
-            bPresentActive && GetNetMode() != NM_Client && IsMoverPickupEnabled();
+        // A closed mover gate only refuses the receipt. The overlap must stay
+        // registered, or the item could never be collected once the gate opens.
+        const bool bEnableAuthorityOverlap = bPresentActive && GetNetMode() != NM_Client;
         PickupSphereComponent->SetCollisionEnabled(
             bEnableAuthorityOverlap
                 ? ECollisionEnabled::QueryOnly
@@ -2103,6 +2182,31 @@ void ARedFactionWeaponPickupActor::ReactivateReplicatedPickupPresentation()
     {
         PickupMeshComponent->SetRelativeLocation(MeshBaseRelativeLocation);
     }
+}
+
+int32 ARedFactionWeaponPickupActor::ResolveDefaultPickupSoundEvent() const
+{
+    // RF 0x4738F0: weapons and ammunition share one sound, every other item the other.
+    return bWeaponPickup || (!bRestoresLife && !bRepairsArmor && !WeaponName.IsEmpty()) ? 12 : 0;
+}
+
+void ARedFactionWeaponPickupActor::PresentPickupSound(UObject* SoundOwner)
+{
+    // The owner outlives a dropped gun that is destroyed by this same contact.
+    FString Error;
+    const auto Snapshot = NativeItemSnapshot;
+    if (Snapshot.IsValid())
+    {
+        FRedFactionEntitySpeechResourceSnapshot Registered;
+        int32 LogicalEvent = INDEX_NONE, NativeFallback = INDEX_NONE;
+        if (CaptureRedFactionNativeItemPickupSound(SoundOwner, Snapshot, NativeItemDefinitionIndex,
+                Registered, LogicalEvent, NativeFallback, Error) &&
+            FRedFactionGlobalSoundRuntime::PlayPositionedRegisteredEventFromSource(
+                SoundOwner, Registered, LogicalEvent, GetActorLocation(), Error, []() { return true; })) return;
+    }
+    else if (FRedFactionGlobalSoundRuntime::PlayPositionedEvent(
+        SoundOwner, ResolveDefaultPickupSoundEvent(), GetActorLocation(), Error)) return;
+    UE_LOG(LogRedFactionWeaponPickup, Warning, TEXT("RF pickup sound for %s is unavailable: %s"), *GetNameSafe(this), *Error);
 }
 
 void ARedFactionWeaponPickupActor::PresentPickupRespawnSound()
@@ -2235,6 +2339,13 @@ void ARedFactionWeaponPickupActor::RefreshGraphicsPipelineVisual()
         URedFactionGraphicsPipelineSubsystem::ResolveGraphicsPipeline(this));
 }
 
+void ARedFactionWeaponPickupActor::ApplyNonWorldLighting(
+    const ARedFactionImportedLevelActor* OriginalLighting)
+{
+    ARedFactionImportedLevelActor::ApplyNonWorldVertexColors(
+        PickupMeshComponent, PickupVisualSections, OriginalLighting);
+}
+
 void ARedFactionWeaponPickupActor::RefreshGraphicsPipelineVisual(
     const ERedFactionGraphicsPipeline GraphicsPipeline)
 {
@@ -2256,6 +2367,10 @@ void ARedFactionWeaponPickupActor::RefreshGraphicsPipelineVisual(
                 TEXT("Unable to refresh pickup PBR materials for %s: %s"),
                 *GetNameSafe(this),
                 *RefreshError);
+        }
+        else if (GraphicsPipeline != ERedFactionGraphicsPipeline::Original)
+        {
+            ApplyNonWorldLighting(nullptr);
         }
         return;
     }

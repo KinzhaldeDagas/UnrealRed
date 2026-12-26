@@ -7,6 +7,7 @@
 
 class ARedFactionBrowserCharacter;
 class ARedFactionBrowserPlayerController;
+class ARedFactionCaptureTheFlagMatch;
 class ARedFactionImportedLevelActor;
 class ARedFactionMultiplayerBotController;
 class ARedFactionMultiplayerPlayerState;
@@ -35,7 +36,7 @@ public:
 
     bool IsLocalMultiplayerMatch() const { return bLocalMultiplayerMatch; }
     bool RestartDeveloperMatch(ARedFactionBrowserPlayerController* Requester,
-        ERedFactionMultiplayerHUDMode Mode, FString& OutError);
+        ERedFactionMultiplayerHUDMode Mode, FString& OutError, const FString& NewLevel = FString());
     void AssignLocalMultiplayerTeam(ARedFactionMultiplayerPlayerState* Player);
     static ERedFactionLocalMultiplayerMatchEndReason EvaluateLocalMatchEnd(
         int32 FragLimit, float TimeLimitSeconds, double ElapsedSeconds, TConstArrayView<int32> Scores);
@@ -52,7 +53,10 @@ private:
     void BeginLocalMatchIntermission(ERedFactionLocalMultiplayerMatchEndReason Reason);
     bool ReloadLocalMatch();
     void ResetLocalMatchPresentation();
+    // Places the flags in a Capture the Flag match, removes them in others.
+    bool ResetCaptureTheFlag(FString& OutError);
     int32 LocalFragLimit = 30;
+    int32 LocalCaptureLimit = 5;
     int32 LocalTimeLimitMinutes = 30;
     int32 LocalRoundSequence = 1;
     double LocalRoundStartSeconds = -1;
@@ -67,6 +71,9 @@ private:
 
     UPROPERTY(Transient)
     TObjectPtr<ARedFactionImportedLevelActor> LocalMultiplayerLevel;
+
+    UPROPERTY(Transient)
+    TObjectPtr<ARedFactionCaptureTheFlagMatch> CaptureTheFlag;
 
     UPROPERTY(Transient)
     TArray<TObjectPtr<ARedFactionMultiplayerBotController>> LocalMultiplayerBots;

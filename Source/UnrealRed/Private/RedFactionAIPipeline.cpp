@@ -349,6 +349,7 @@ void URedFactionAIPipelineSubsystem::Initialize(FSubsystemCollectionBase& Collec
     FString CommandLinePipeline;
     if (FParse::Value(FCommandLine::Get(), TEXT("RFAIPipeline="), CommandLinePipeline))
     {
+        bPipelineChosen = true;
         CommandLinePipeline.TrimStartAndEndInline();
         if (CommandLinePipeline.Equals(TEXT("Original"), ESearchCase::IgnoreCase) ||
             CommandLinePipeline.Equals(TEXT("OriginalAI"), ESearchCase::IgnoreCase))
@@ -364,6 +365,7 @@ void URedFactionAIPipelineSubsystem::Initialize(FSubsystemCollectionBase& Collec
         }
         else
         {
+            bPipelineChosen = false;
             UE_LOG(
                 LogRedFactionAIPipeline,
                 Warning,
@@ -384,6 +386,7 @@ void URedFactionAIPipelineSubsystem::SetAIPipeline(
 {
     const ERedFactionAIPipeline ResolvedPipeline =
         ResolveRedFactionAIPipeline(NewPipeline);
+    bPipelineChosen = true;
     if (AIPipeline == ResolvedPipeline)
     {
         return;
@@ -424,6 +427,16 @@ ERedFactionAIPipeline URedFactionAIPipelineSubsystem::ResolveAIPipeline(
     }
 
     return ERedFactionAIPipeline::Original;
+}
+
+ERedFactionAIPipeline URedFactionAIPipelineSubsystem::ResolveMatchBotAIPipeline(
+    const UObject* WorldContextObject)
+{
+    const UWorld* World = WorldContextObject ? WorldContextObject->GetWorld() : nullptr;
+    const UGameInstance* GameInstance = World ? World->GetGameInstance() : nullptr;
+    const auto* Subsystem = GameInstance ? GameInstance->GetSubsystem<URedFactionAIPipelineSubsystem>() : nullptr;
+    return Subsystem && !Subsystem->bPipelineChosen
+        ? ERedFactionAIPipeline::Unreal : ResolveAIPipeline(WorldContextObject);
 }
 
 FString URedFactionAIPipelineSubsystem::DescribeAIPipeline(

@@ -76,7 +76,8 @@ bool URedFactionLocalMultiplayerSubsystem::IsSupportedMatchMode(const ERedFactio
 {
     return Mode == ERedFactionMultiplayerHUDMode::Disabled ||
         Mode == ERedFactionMultiplayerHUDMode::Deathmatch ||
-        Mode == ERedFactionMultiplayerHUDMode::TeamDeathmatch;
+        Mode == ERedFactionMultiplayerHUDMode::TeamDeathmatch ||
+        Mode == ERedFactionMultiplayerHUDMode::CaptureTheFlag;
 }
 
 bool URedFactionLocalMultiplayerSubsystem::SetHostBotCount(int32 Count, FString& OutError)
@@ -88,17 +89,48 @@ bool URedFactionLocalMultiplayerSubsystem::SetHostBotCount(int32 Count, FString&
     return true;
 }
 
+bool URedFactionLocalMultiplayerSubsystem::SetHostCaptureLimit(const int32 Captures)
+{
+    if (!IsHosting()) return false;
+    HostOptions.CaptureLimit = FMath::Clamp(Captures, 1, MaximumCaptureLimit);
+    return true;
+}
+
 bool URedFactionLocalMultiplayerSubsystem::SetHostMatchMode(
     const ERedFactionMultiplayerHUDMode Mode, FString& OutError)
 {
     if (!IsHosting() || IsBusy() || !IsHostInstallSourceCurrent() || !IsSupportedMatchMode(Mode))
     {
-        OutError = TEXT("Only the ready host can select Free Play, Deathmatch or Team Deathmatch.");
+        OutError = TEXT("Only the ready host can select a match mode.");
         return false;
     }
     HostOptions.MatchMode = Mode;
     OutError.Reset();
     return true;
+}
+
+bool URedFactionLocalMultiplayerSubsystem::SetHostLevel(const FString& LogicalLevelFileName, FString& OutError)
+{
+    if (!IsHosting() || IsBusy() || !IsHostInstallSourceCurrent() || LogicalLevelFileName.IsEmpty())
+    {
+        OutError = TEXT("Only the ready host can change the level.");
+        return false;
+    }
+    HostOptions.LogicalLevelFileName = LogicalLevelFileName.ToLower();
+    OutError.Reset();
+    return true;
+}
+
+bool URedFactionLocalMultiplayerSubsystem::LeaveGameForLevel(const FString& LogicalLevelFileName, FString& OutError)
+{
+    if (!LeaveGame(OutError)) return false;
+    PendingSoloLevel = LogicalLevelFileName;
+    return true;
+}
+
+FString URedFactionLocalMultiplayerSubsystem::ConsumePendingSoloLevel()
+{
+    return MoveTemp(PendingSoloLevel);
 }
 
 TConstArrayView<int32> URedFactionLocalMultiplayerSubsystem::GetSupportedFragLimits()
@@ -212,7 +244,7 @@ bool URedFactionLocalMultiplayerSubsystem::HostGame(
     if (!IsSupportedMatchMode(Validated.MatchMode) || Validated.Port <= 0 || Validated.Port > 65535 ||
         !IsSupportedPlayerCount(Validated.MaxPlayers) ||
         !IsSupportedMatchLimits(Validated.FragLimit,Validated.TimeLimitMinutes) ||
-        Validated.BotCount < 0 ||
+        Validated.BotCount < 0 || Validated.CaptureLimit < 1 || Validated.CaptureLimit > MaximumCaptureLimit ||
         static_cast<uint8>(Validated.BotSkill) > static_cast<uint8>(ERedFactionMultiplayerBotSkill::Hard))
     {
         OutError = TEXT("Select supported player/match limits, a port from 1 to 65535, and a non-negative bot count.");

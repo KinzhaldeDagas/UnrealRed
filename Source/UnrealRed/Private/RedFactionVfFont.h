@@ -56,6 +56,9 @@ public:
     FVector2D Measure(const FString& Text) const;
     FString Wrap(const FString& Text, float MaximumWidth) const;
     int32 GetAdvance(uint8 Character, uint8 NextCharacter) const;
+    // One line, its top left corner at Origin.
+    void PaintLine(class FSlateWindowElementList& OutDrawElements, int32 LayerId, const struct FGeometry& Geometry,
+        FVector2f Origin, const FString& Line, const FLinearColor& Tint) const;
     const FRedFactionVfGlyph* FindGlyph(uint8 Character) const;
     const FSlateBrush* FindGlyphBrush(uint8 Character) const;
 

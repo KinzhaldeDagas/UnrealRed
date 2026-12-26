@@ -10,6 +10,13 @@
 #include "RedFactionMultiplayerState.h"
 #include "RedFactionMultiplayerBotController.h"
 #include "RedFactionNativeDirectedRoute.h"
+#include "RedFactionNativeAvoidGraph.h"
+#include "RedFactionNativeEvasion.h"
+#include "RedFactionOriginalPhysicalSpheres.h"
+#include "RedFactionNativeGeometryScene.h"
+#include "RedFactionNativeRoomVisibility.h"
+#include "RedFactionRoomVisibilitySubsystem.h"
+#include "RHI.h"
 #include "Containers/Ticker.h"
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
@@ -70,6 +77,158 @@ namespace
         FString Error;
         if (Step == 0)
         {
+            using namespace RedFactionNativeEvasion;
+            if (Enter(7,1,1,false,-1)!=EEntry::Return || Enter(7,1,2,false,-1)!=EEntry::Restore ||
+                Enter(7,1,0,true,7)!=EEntry::Follow || Enter(12,1,0,true,7)!=EEntry::Return ||
+                Enter(12,1,0,true,0)!=EEntry::CheckCover || Enter(12,0,0,true,0)!=EEntry::Probes ||
+                AfterRoute(7,-1)!=ERoute::ReactionProbes || AfterRoute(7,-2)!=ERoute::Deadline ||
+                AfterRoute(12,-2)!=ERoute::LeaveSecondary || AfterRoute(12,0)!=ERoute::Return)
+                return Finish(false,TEXT("Mode7/12 dispatch mismatch"));
+            auto Cover = MakeShared<FRedFactionNativeGeometryScene>();
+            Cover->Vertices = {FVector3f(-2,-2,0),FVector3f(2,-2,0),FVector3f(2,2,0),FVector3f(-2,2,0)};
+            auto& Face = Cover->Faces.AddDefaulted_GetRef();
+            Face.Vertices = {0,1,2,3};
+            Face.BoundsMin = Cover->Vertices[0]; Face.BoundsMax = Cover->Vertices[2];
+            Face.Normal = FVector3f(0,0,1); Face.Flags = 0x40;
+            Cover->GlobalFaces.Add(0);
+            const FVector3f Above(0,0,1), Below(0,0,-1);
+            bool Blocked = false;
+            if (!QueryRedFactionMode12Cover(Cover,Above,Below,Blocked,Error) || !Blocked ||
+                IsRedFactionNativeGeometrySightSegmentObstructed(*Cover,Above,Below))
+                return Finish(false,TEXT("Mode12 cover used acquisition mask"));
+            Face.Flags = 0x80;
+            if (QueryRedFactionMode12Cover(Cover,Above,Below,Blocked,Error))
+                return Finish(false,TEXT("Mode12 fabricated alpha"));
+            Error.Reset();
+            FRedFactionLevelGeometry Geometry;
+            Geometry.Rooms.SetNum(5);
+            Geometry.Rooms[3].bSkyRoom = true;
+            Geometry.Rooms[4].bDetailRoom = true;
+            auto& Portal = Geometry.RoomPortals.AddDefaulted_GetRef();
+            Portal.RoomA = 0; Portal.RoomB = 1;
+            Portal.BoundsMin = FVector(400,0,0); Portal.BoundsMax = FVector(500,100,100);
+            FRedFactionNativeRoomVisibility Rooms;
+            uint8 Bit = 99;
+            bool Reject = false, Available = true;
+            int32 Projects = 0;
+            const auto Project = [&](const FVector&,const FVector&,bool& Out,FVector4f& Rect)
+            { ++Projects; Out = Reject; Rect = FVector4f(1,1,10,10); return Available; };
+            const auto Pass = [&](int32 Room) { return Rooms.RenderWorldPass(Room,FVector::ZeroVector,20,20,Project); };
+            const auto Read = [&](int32 Room,uint8 Expected) { return Rooms.Read352(Room,Bit) && Bit == Expected; };
+            if (!Rooms.Initialize(Geometry) || Rooms.Read352(0,Bit)) return Finish(false,TEXT("Room constructor visibility"));
+            Rooms.BeginGroup(1);
+            if (!Pass(0) || !Read(0,1) || !Read(1,1) || !Read(2,0) || Projects!=1)
+                return Finish(false,TEXT("Room portal traversal"));
+            Rooms.BeginGroup(1);
+            if (!Pass(2) || !Read(0,1) || !Read(2,1)) return Finish(false,TEXT("Room union lost"));
+            Rooms.BeginGroup(2); Reject = true;
+            if (!Pass(0) || !Read(1,0) || !Read(2,0)) return Finish(false,TEXT("Room group clear"));
+            Available = false;
+            if (Pass(0) || Pass(2) || Rooms.Read352(0,Bit)) return Finish(false,TEXT("Partial room group published"));
+            Rooms.BeginGroup(3);
+            if (!Pass(INDEX_NONE) || !Read(2,1) || !Read(3,0) || !Read(4,0))
+                return Finish(false,TEXT("Room null start traversal"));
+            UE_LOG(LogTemp,Display,TEXT("RF_DEV_MODE_PROBE_EVASION_ROOM_PASS"));
+            FRedFactionOriginalAINavigationScene AvoidScene;
+            TArray<FRedFactionNavigationPoint> Points;Points.SetNum(5);
+            for (int32 I=0;I<5;++I)
+            {
+                Points[I].Position=FVector((I+1)*400.0,0,0);
+                Points[I].RawFloatAfterPosition=3;Points[I].RawFloatBeforePosition=4;
+                if(I<4)Points[I].LinkedPointIndices.Add(I+1);
+            }
+            if (!AvoidScene.Initialize(Points,Error)) return Finish(false,Error);
+            TArray<FVector3f> AvoidPath;float ParentCost=-123;
+            const auto Query=[](const FVector3f& A,const FVector3f&,float Radius,bool& Clear)
+            { Clear=Radius!=0 || A.X<20;return true; };
+            if (FRedFactionNativeAvoidGraph::Search(AvoidScene,FVector3f(0,1,0),FVector3f(-10,1,0),1,2,
+                    INDEX_NONE,INDEX_NONE,4,Query,AvoidPath,ParentCost)!=ERedFactionOriginalAIRouteResult::Following ||
+                AvoidPath.Num()!=4 || AvoidPath.Last().X!=12 || ParentCost!=245)
+                return Finish(false,TEXT("Native avoid graph failed first occluded node / cumulative parent cost"));
+            const auto NoCover=[](const FVector3f&,const FVector3f&,float,bool& Clear){Clear=true;return true;};
+            if(FRedFactionNativeAvoidGraph::Search(AvoidScene,FVector3f(0,1,0),FVector3f(-10,1,0),1,2,
+                    INDEX_NONE,INDEX_NONE,4,NoCover,AvoidPath,ParentCost)!=ERedFactionOriginalAIRouteResult::NoRoute ||
+                    !AvoidPath.IsEmpty() || ParentCost!=245)
+                return Finish(false,TEXT("Native avoid graph invented a path/cost with no cover"));
+            int32 HintSweepCalls=0;
+            const auto HintQuery=[&](const FVector3f& A,const FVector3f&,float Radius,bool& Clear)
+            {if(Radius!=0)++HintSweepCalls;Clear=A.X<20;return true;};
+            if(FRedFactionNativeAvoidGraph::Search(AvoidScene,FVector3f(0,1,0),FVector3f(-10,1,0),1,2,
+                    4,INDEX_NONE,4,HintQuery,AvoidPath,ParentCost)!=ERedFactionOriginalAIRouteResult::Following ||
+                    HintSweepCalls || AvoidPath.Num()!=2 || ParentCost!=401)
+                return Finish(false,TEXT("Native avoid graph lost hint bypass semantics"));
+            struct FAvoidTest final : IRedFactionOriginalAIRouteBackend
+            {
+                FRedFactionOriginalAIRouteBody Body;
+                bool Short = false, Retried = false;
+                bool GetCurrentBody(FRedFactionOriginalAIRouteBody& Out) override { Out = Body; return true; }
+                bool ReadAvoidTarget(FVector3f& P,float& T) override { P = FVector3f(-10,1,0); T = 4; return true; }
+                bool ReadAvoidClock(int32& Now) override { Now = 100; return true; }
+                bool ArmAvoidRetry() override { Retried = true; return true; }
+                bool SphereClearance(const FVector3f& A,const FVector3f&,float R,uint32 Flags,bool& Clear) override
+                { Clear = R > 0 || (!Short && A.X < 20); return Flags == 0x45; }
+                bool RandomFloat(float,float,float&) override { return false; }
+                bool RawRandom(uint32&) override { return false; }
+                void ToggleStrafe() override {}
+                bool OnArrival(bool&) override { return false; }
+            };
+            for (int32 Mode : {7,12})
+            {
+                using E = ERedFactionOriginalAIRouteResult;
+                FAvoidTest Backend;
+                Backend.Body.OwnerToken = 1;
+                Backend.Body.bOrdinaryGrounded = true;
+                Backend.Body.AvoidMode = Mode;
+                Backend.Body.Radius = 1;
+                Backend.Body.Height = 2;
+                Backend.Body.RawPosition = Backend.Body.RawReferencePosition = FVector3f(4,0,0);
+                auto Scene = MakeShared<FRedFactionOriginalAINavigationScene>();
+                FRedFactionOriginalAIRoute Route;
+                FVector3f Goal;
+                if (!Scene->Initialize(Points,Error) || !Route.Initialize(Scene,0,0,INDEX_NONE,Error) ||
+                    Route.BuildAvoidRoute(Backend)!=E::Following || Route.GetCurrentIndex()!=1 ||
+                    Route.Update(Backend,Goal)!=E::Following || Route.GetPreviousIndex()!=1 ||
+                    Route.GetCurrentIndex()!=2 || Backend.Retried)
+                    return Finish(false,TEXT("Avoid route did not replan to indices 1/2"));
+                Backend.Short = true;
+                if (Route.BuildAvoidRoute(Backend)!=E::Following || Route.GetPathCount()!=2)
+                    return Finish(false,TEXT("Initial two-node avoid route rejected"));
+                Backend.Body.RawPosition = Backend.Body.RawReferencePosition = FVector3f((Route.GetFirstHint()+1)*4,0,0);
+                if (Route.Update(Backend,Goal)!=E::NoRoute || !Backend.Retried || Route.HasRoute())
+                    return Finish(false,TEXT("Short avoidance replan missed retry/reset"));
+            }
+            uint32 Flags = 0x4008;
+            int32 Arms = 0, Reloads = 0;
+            const auto Arm = [&](int32 Lo,int32 Hi){ ++Arms; return Lo==1500 && Hi==2500; };
+            const auto Reload = [&](){ if (Arms==2 && Flags==0x4008) ++Reloads; };
+            if (!ToggleCover(1,true,Flags,Arm,Reload) || Flags!=8 || Reloads ||
+                !ToggleCover(1,true,Flags,Arm,Reload) || Reloads!=1 || Arms!=2 ||
+                !ToggleCover(2,true,Flags,Arm,Reload) || Arms!=2 ||
+                !RefreshCover(true,2,0,1) || RefreshCover(true,1,1,2) || !RefreshCover(false,1,0,0) ||
+                AdmitsModel(2,1,false,false,0,false) || !AdmitsModel(2,2,false,true,2,false) ||
+                AdmitsModel(2,2,false,false,2,false) || AdmitsModel(2,2,false,true,0,true))
+                return Finish(false,TEXT("Cover reload order or filtered admission mismatch"));
+            {
+                using namespace RedFactionOriginalPhysicalSpheres;
+                FClassCache Cache;
+                Cache.bStandingReady = Cache.bCrouchReady = Cache.bHasCrouch = true;
+                Cache.Standing.AddDefaulted();
+                Cache.Crouch.AddDefaulted_GetRef().OffsetRF = FVector3f(1,2,3);
+                TArray<FBodySphere> Spheres;
+                auto& Part = Spheres.AddDefaulted_GetRef();
+                Part.RadiusRF = 4;
+                Part.SpringConstant = 5;
+                if (!UpdateBodyCenters(Cache,true,Spheres,Error) || Spheres[0].OffsetRF!=FVector3f(1,2,3) ||
+                    Spheres[0].RadiusRF!=4 || Spheres[0].SpringConstant!=5)
+                    return Finish(false,TEXT("Crouch changed physical sphere properties"));
+            }
+            UE_LOG(LogTemp,Display,TEXT("RF_DEV_MODE_PROBE_AVOID_COVER_RELOAD_PASS"));
+            const auto Reenter=[&](const FVector3f&,const FVector3f&,float,bool& Clear)
+            {Clear=true;FString Ignored;AvoidScene.Initialize(Points,Ignored);return true;};
+            if(FRedFactionNativeAvoidGraph::Search(AvoidScene,FVector3f(0,1,0),FVector3f(-10,1,0),1,2,
+                    INDEX_NONE,INDEX_NONE,4,Reenter,AvoidPath,ParentCost)!=ERedFactionOriginalAIRouteResult::OwnerChanged)
+                return Finish(false,TEXT("Native avoid graph accepted callback-replaced source scratch"));
+
             bool Admit = false;
             if (!FRedFactionNativeDirectedRoute::EvaluateAvoidSegment(FVector3f(0,0,0),FVector3f(0,0,0),FVector3f(5,0,0),4,Admit) || !Admit ||
                 !FRedFactionNativeDirectedRoute::EvaluateAvoidSegment(FVector3f(0,0,0),FVector3f(-5,0,0),FVector3f(5,0,0),4,Admit) || Admit ||
@@ -92,6 +251,8 @@ namespace
         if (Step == 2)
         {
             if (!PC->CanChangeDevGameMode()) return true;
+            // Keep this probe's roster small; the product default fills the level.
+            PC->RFBotCount(3);
             if (!PC->SetDevGameMode(ERedFactionMultiplayerHUDMode::Deathmatch, Error)) return Finish(false, Error);
             Advance(); return true;
         }
@@ -174,6 +335,27 @@ namespace
                 if (!UnrealBlocked || !Level || !Level->QueryImportedOriginalAIAcquisitionGeometry(From,To,A,B,Obstructed,Error) ||
                     Obstructed || A != INDEX_NONE || B != INDEX_NONE)
                     return Finish(false, TEXT("Native room/sight query substituted UE occluders or nearest-room ownership: ") + Error);
+                auto* Renderer = World->GetSubsystem<URedFactionRoomVisibilitySubsystem>();
+                uint8 RoomBit = 0;
+                if (!Renderer || Renderer->Read352(Level,0,RoomBit) == GUsingNullRHI)
+                    return Finish(false,TEXT("Renderer ROOM352 publication disagrees with RHI availability"));
+                int32 VisibleRooms = 0;
+                if (!GUsingNullRHI)
+                {
+                    for (int32 Index = 0; Index < Level->ImportedLevel.Rooms.Num(); ++Index)
+                    {
+                        uint8 Visible = 0;
+                        if (!Renderer->Read352(Level, Index, Visible))
+                            return Finish(false,TEXT("Incomplete room publication"));
+                        const auto& Room = Level->ImportedLevel.Rooms[Index];
+                        if (Visible && (Room.bSkyRoom || Room.bDetailRoom))
+                            return Finish(false,TEXT("Sky/detail room marked visible"));
+                        VisibleRooms += Visible;
+                    }
+                    if (!VisibleRooms) return Finish(false,TEXT("No visible world rooms"));
+                }
+                UE_LOG(LogTemp,Display,TEXT("RF_DEV_MODE_PROBE_RENDERER null=%d visible=%d total=%d"),
+                    int32(GUsingNullRHI),VisibleRooms,Level->ImportedLevel.Rooms.Num());
                 Blocker->Destroy();
                 Advance(); return true;
             }
@@ -209,7 +391,7 @@ namespace
             const int64 Revision = State->GetSessionSnapshot().SessionRevision;
             if (PC->SetDevGameMode(ERedFactionMultiplayerHUDMode::CaptureTheFlag, Error) || Error.IsEmpty() ||
                 State->GetSessionSnapshot().SessionRevision != Revision)
-                return Finish(false, TEXT("Unsupported CTF mutated the current match"));
+                return Finish(false, TEXT("Capture the Flag without flags changed the current match"));
             auto* Remote = World->SpawnActor<ARedFactionBrowserPlayerController>();
             const bool Denied = Remote && !Remote->SetDevGameMode(ERedFactionMultiplayerHUDMode::Disabled, Error);
             if (Remote) Remote->Destroy();

@@ -1,4 +1,5 @@
 #include "RedFactionBrowserCharacter.h"
+#include "RedFactionRealLevelTestFixture.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Engine/Engine.h"
@@ -49,6 +50,10 @@ bool FRedFactionAILauncherReloadRuntimeTest::RunTest(const FString& Parameters)
         AddError(Error.IsEmpty() ? TEXT("Launcher reload world initialization failed.") : Error);
         return false;
     }
+    // COMMON body identities need an imported level with published geometry.
+    FString DisplacedLevelError;
+    auto* SourceLevel = RedFactionRealLevelTest::SpawnDisplacedRetailLevel(Fixture.World, DisplacedLevelError);
+    if (!TestNotNull(TEXT("A displaced retail level publishes COMMON ownership"), SourceLevel)) { AddError(DisplacedLevelError); return false; }
     auto* Body = Fixture.World->SpawnActor<ARedFactionBrowserCharacter>();
     if (!TestNotNull(TEXT("A real authority body owns the reload transaction"), Body)) { return false; }
 
@@ -67,6 +72,8 @@ bool FRedFactionAILauncherReloadRuntimeTest::RunTest(const FString& Parameters)
         AddError(Error);
         return false;
     }
+    if (!TestTrue(TEXT("The guard is bound to its level entity"),
+        RedFactionRealLevelTest::BindSourceEntity(SourceLevel, Body, Source))) { return false; }
     TestEqual(TEXT("The source guard retains its actual archetype default"),
         Body->LoadedArchetypeDefaultPrimaryWeaponName, FString(TEXT("12mm handgun")));
 

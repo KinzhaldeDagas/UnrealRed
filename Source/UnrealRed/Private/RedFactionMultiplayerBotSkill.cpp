@@ -17,12 +17,16 @@ FRedFactionMultiplayerBotSkillProfile FRedFactionMultiplayerBotSkillProfile::For
             Profile.AdditionalAimSpreadDegrees = 5.0f;
             Profile.FirePauseScale = 1.75f;
             Profile.CoverHealthFractionThreshold = 0.25f;
+            Profile.RetreatHealthFraction = 0.25f;
+            Profile.RetreatChance = 0.35f;
             break;
         case ERedFactionMultiplayerBotSkill::Hard:
             Profile.ReactionSeconds = 0.12f;
             Profile.AdditionalAimSpreadDegrees = 0.5f;
             Profile.FirePauseScale = 1.0f;
             Profile.CoverHealthFractionThreshold = 0.6f;
+            Profile.RetreatHealthFraction = 0.5f;
+            Profile.RetreatChance = 0.8f;
             break;
         case ERedFactionMultiplayerBotSkill::Normal:
             break;
@@ -73,10 +77,30 @@ bool RedFactionLocalMultiplayerAI::IsDeathmatchOpponent(
     const auto Mode = State->GetRetailHUDPresentation().Mode;
     if (Mode == ERedFactionMultiplayerHUDMode::Deathmatch || Mode == ERedFactionMultiplayerHUDMode::Disabled)
         return true;
-    if (Mode != ERedFactionMultiplayerHUDMode::TeamDeathmatch) return false;
+    if (!State->GetRetailHUDPresentation().IsTeamMode()) return false;
     const auto* A = Observer->GetPlayerState<ARedFactionMultiplayerPlayerState>();
     const auto* B = Candidate->GetPlayerState<ARedFactionMultiplayerPlayerState>();
     return A && B && A->GetRedFactionTeam() >= 0 && A->GetRedFactionTeam() <= 1 &&
         B->GetRedFactionTeam() >= 0 && B->GetRedFactionTeam() <= 1 &&
         A->GetRedFactionTeam() != B->GetRedFactionTeam();
+}
+
+bool RedFactionLocalMultiplayerAI::IsTeamMate(const APawn* Observer, const APawn* Candidate)
+{
+    if (Observer == Candidate || !IsLivingParticipant(Observer) || !IsLivingParticipant(Candidate) ||
+        Observer->GetWorld() != Candidate->GetWorld())
+    {
+        return false;
+    }
+    const auto* State = Observer->GetWorld()->GetGameState<ARedFactionMultiplayerGameState>();
+    if (!State || !State->IsLocalMultiplayerSession() || !State->IsLocalMultiplayerGameplayActive() ||
+        !State->GetRetailHUDPresentation().IsTeamMode() ||
+        !State->PlayerArray.Contains(Observer->GetPlayerState()) ||
+        !State->PlayerArray.Contains(Candidate->GetPlayerState()))
+    {
+        return false;
+    }
+    const int32 Team = Observer->GetPlayerState<ARedFactionMultiplayerPlayerState>()->GetRedFactionTeam();
+    return Team >= 0 && Team <= 1 &&
+        Candidate->GetPlayerState<ARedFactionMultiplayerPlayerState>()->GetRedFactionTeam() == Team;
 }

@@ -30,7 +30,8 @@ ERedFactionTriggerQueryResult ARedFactionImportedLevelActor::TestImportedTrigger
         const auto* Character = Cast<ARedFactionBrowserCharacter>(Actor);
         if (!Pawn || (Character && (Character->IsMissionInactive() || Character->IsCombatDead())))
             return ERedFactionTriggerQueryResult::Rejected;
-        const bool bPlayer = Pawn->IsPlayerControlled();
+        // A match has players only. Bots stand in for them.
+        const bool bPlayer = Pawn->IsPlayerControlled() || GetNetMode() != NM_Standalone;
         if ((Trigger.NpcActivationMode == 0 && !bPlayer) ||
             (Trigger.NpcActivationMode == 3 && bPlayer) || Trigger.NpcActivationMode == 4)
             return ERedFactionTriggerQueryResult::Rejected;

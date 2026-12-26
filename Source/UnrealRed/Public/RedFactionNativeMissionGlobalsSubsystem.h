@@ -22,6 +22,7 @@ public:
         const FRedFactionNativeMissionImportLease& Lease, int64 Generation, FString& OutError);
     void RetireLevel(const ARedFactionImportedLevelActor* Level);
     bool TryReadNativeAlarm(const ARedFactionImportedLevelActor* Level, bool& OutActive) const;
+    bool SetNativeUndercover(const ARedFactionImportedLevelActor* Level, bool bUndercover);
     bool TryReadNativeUndercover(const ARedFactionImportedLevelActor* Level, bool& OutUndercover) const;
     bool TryReadNativeAIDifficulty(const ARedFactionImportedLevelActor* Level, int32& OutDifficulty) const;
     bool TryReadNativeAIAcquisitionCadence(const ARedFactionImportedLevelActor* Level, int32& OutMilliseconds) const;
@@ -40,6 +41,9 @@ public:
     bool EnableNativeAlarm(ARedFactionImportedLevelActor* Level, FString& OutError);
     bool DisableNativeAlarm(ARedFactionImportedLevelActor* Level, FString& OutError);
     bool TickNativeAlarm(ARedFactionImportedLevelActor* Level, FString& OutError);
+    // Goals that Goal_Create marks as shared keep their count between the
+    // levels of a mission. A level chosen by the player starts without them.
+    TMap<FString, int32> SharedMissionGoals;
 private:
     void HandleWorldPreActorTick(UWorld* World, ELevelTick TickType, float DeltaSeconds);
     FDelegateHandle WorldPreActorTickHandle;

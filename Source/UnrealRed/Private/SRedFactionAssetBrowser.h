@@ -39,6 +39,7 @@ private:
     FReply HandleStartClicked();
     FReply HandleHideClicked();
     FReply HandleLoadSelectedLevelClicked();
+    EActiveTimerReturnType LoadSelectedLevel(double CurrentTime, float DeltaTime);
     FReply HandleLoadSelectedMeshClicked();
     FReply HandleInspectSelectedTableClicked();
 
@@ -69,6 +70,7 @@ private:
     FString ActiveFilter;
 
     FAssetItem SelectedLevelItem;
+    bool bLoadingLevel = false;
     FAssetItem SelectedMeshItem;
     FAssetItem SelectedTableItem;
 

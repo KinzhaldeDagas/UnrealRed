@@ -32,11 +32,44 @@ Delayed hearing addressed to an earlier possession or backend is discarded when 
 
 Unreal combat targets must retain actual player possession and an initialized, finite positive life value. Terminally released bodies and corpse presentations cannot supply sight, threat memory or fire admission even when their actors, PlayerState or collision remain present. Released, unowned or destroyed selected targets release their matching investigation and old cover ownership before completion callbacks; replacement decisions and unrelated routes survive cleanup. Destruction cleanup preserves the selected weak identity, so two different destroyed targets cannot be mistaken for one another when both pointers resolve to null. Reversible stream reentry and ownership roundtrips between observer queries still require separate target-lifetime handling.
 
+An enemy that sees a target tells its squad mates half a second later, but only those in the same room and on the same team. Rooms come from the level's own geometry, and a character whose room cannot be determined is not told. In campaign levels a team is a shared source friendliness code. Characters with code 3 fight everyone and share nothing, and characters friendly to the player raise no alert. Enemies spawned without level data form their own squad. In multiplayer, only bots on the same assigned team in Team Deathmatch count, so Deathmatch bots never alert each other. Dead and mission-inactive characters neither raise nor receive alerts. The alert carries the position and age of the last sighting, never the target's live position. It is recorded as something heard, so the recipient investigates and searches but cannot fire on it or pass it on. Each enemy raises one alert per sighting, and another only after losing sight of that target for longer than combat memory lasts.
+
+After reaching the last known position, or finding that it has no route, the character searches instead of standing there. It looks to both sides, then checks up to three nearby places, for at most 14 seconds. Places out of view and in the direction the target was last seen moving are preferred. Places already checked, or near a squad mate or their search destination, are avoided. The search continues briefly after combat memory expires, then normal behavior resumes. It uses only remembered evidence, never the target's live position. New evidence returns the character to investigation, and combat, cover, scripted movement, pause or another movement request ends the search.
+
+A character runs from a live explosive that has a fuse or detonator, such as a grenade or remote charge. It must first notice it: in its field of view with clear sight, or landing within 5 m with nothing in between. It reacts after 0.35 seconds; LAN bots use their skill's reaction time when that is longer. It then runs to the nearest reachable place outside the blast or behind solid cover, using the same occlusion rule as the damage itself. Routes that pass the explosive are a last resort, and squad mates avoid choosing the same place. If no place is safe, it takes the one farthest from the blast. It keeps shooting at a visible target on the way, then waits in safety until the explosion. The fuse is not read, so it cannot time its escape. After six seconds it ignores an explosive that never went off, so an abandoned remote charge cannot pin it down. Rockets and other contact explosives are not evaded. Scripted movement, pause, death and release take priority over evasion, and evasion takes priority over cover, search, investigation and weapon recovery.
+
 Visible advance follows the admitted sight location instead of a live actor goal. Cover movement owns its completion request and uses matching arrival tolerance; a successful arrival is held only while the character's actual position still provides cover.
 
 Cover must occlude the character's body and eyes. Tactical locations are projected and tested with the controlled pawn's navigation data and movement filter. Complete route cost and length influence the choice, alongside weapon range and squad spacing. If no candidate provides real cover, the controller reports that failure.
 
 Streamed levels supply real runtime box bounds for navigation and use dynamic Recast generation. This shared UE integration allows routes to be generated after RF geometry loads and to update as geometry changes. Bounds updates and retirement flow through UE's navigation tick, avoiding a premature global build against stale bounds. This pass does not claim measured frame-time improvements.
+
+When no cover, retreat or flank position can be reached, the character looks for one to the side (or on the other side) before it stops. It no longer stands still in view of an enemy just because there is no cover nearby.
+
+When a character shoots from a spot without a route of its own, it steps from side to side on walkable ground. Each step keeps the target in view, and the direction changes at irregular times. Melee users, characters holding cover and Original AI do not do this.
+
+## Path grid
+
+The navigation mesh answers how to get to a place. The path grid (`URedFactionPathGridSubsystem`) answers which places there are and how far each of them is. It has a place every 3 m or so on the walkable area, on every floor, with the ways between them. Drops and capture-the-flag jump routes are one-way connections. It is built from the level's navigation mesh in steps of 0.5 ms per frame, in 3 to 17 ms altogether, only while the Unreal AI asks for it. It is built again at most every eight seconds after the walkable area has changed, for example by destruction. Original AI does not use it.
+
+What it is used for:
+
+- **Patrols.** LAN bots move through the whole level, prefer places they have not been to lately, and run on without stopping. Campaign guards stay around their post and stop to look around. Characters on the same team leave places to each other.
+- **Flanks.** A character in a firefight can go round its target. The route prefers places the target cannot see, at least a third of it is hidden, and it ends in view of the target at least 40 degrees to the side. It ends early when the character is hurt, has to reload, or the target has gone elsewhere. There are at least six seconds between flanks.
+- **Cover.** Hidden places within a 15 m walk are considered beside the fixed positions around the target.
+- **Searches.** Places around the last known position are considered with their real walking distance.
+
+A bot thrown up by a jump pad picks a place to land on and steers towards it. A character that ends up beside the walkable area, for example on a crate, walks back to it.
+
+**Show path grid** in the developer menu, or `RF.ShowPathGrid 1`, draws the grid near the camera: green is walkable, orange is a drop or jump pad, and yellow lines show where characters are heading.
+
+## Doors and blocked routes
+
+The navigation mesh ignores moving geometry, so a route can lead through a closed door. A character opens the doors its level allows it to open by walking into their triggers. Trigger scans accept movement made after the level's tick on the next frame, once; earlier, that movement was discarded and characters never opened a door this way. This applies to every AI pipeline and to the player.
+
+When an Unreal AI character makes no progress for about 1.5 seconds, it gives up the route and marks what is in the way (`ARedFactionAIRouteObstacle`). All Unreal AI routes then avoid the mark. A mark ends when the object moves, for example when somebody opens the door, and otherwise after 60 seconds for doors and 10 seconds for other objects. Characters are never marked. Original AI uses neither the marks nor the shorter time limit.
+
+Known limits: movers do not run in LAN matches, so doors there stay closed and bots go around them. A character learns about a door only by running into it once.
 
 ## Dropped-weapon recovery
 
@@ -46,7 +79,17 @@ An expiring reservation prevents competing enemies from pursuing the same item. 
 
 Discovery rotates through nearby candidates across searches. Unreachable or occluded items consume their current search slot and let later candidates be considered on subsequent searches. The same 16-observation/four-route limits apply, and only freshly observed, useful items with complete routes compete for a reservation.
 
-Recovery applies to unowned weapons on synthetic, free-roaming enemies. Authored mission characters retain their scripted loadouts and disarm/holster behavior. Static map pickups, ammunition-only collection, health, armor, weapons-stay items and unsupported remote-charge/detonator recovery are outside this pass. Recovery utility estimates an equipment improvement at a nominal 12 m engagement distance; it does not predict every future encounter.
+Recovery applies to unowned weapons on synthetic, free-roaming enemies. Authored mission characters retain their scripted loadouts and disarm/holster behavior. Campaign characters leave the items placed in the map to the player: weapons, ammunition, health and armor. Remote charges and detonators are not recovered. Recovery utility estimates an equipment improvement at a nominal 12 m engagement distance; it does not predict every future encounter.
+
+A multiplayer bot that touches a useful dropped weapon gets it, like a player does, even when another bot was on its way to it.
+
+## LAN bot item collection
+
+LAN bots on Alt AI also collect the items placed in the map: weapons, ammunition for weapons they own, health and armor. The grant, respawn time and weapons-stay rules are the ones a player gets. Running over a useful item collects it at any time, including during a fight.
+
+A bot only makes a trip for an item it can see within its field of view and 16 m. Health is worth more the more it is hurt, a second gun is worth more than a fourth, and ammunition only matters below half a reserve. With no enemy in view the route may be up to 30 m. With an enemy in view only a valuable item within a 10 m route qualifies, and the bot keeps shooting on the way. It does not leave cover for an item, and running from an explosive comes first. Two bots do not run for the same item. One that could not be reached is ignored for 20 seconds. Remote charges are left alone. The combat weapon choice decides what to hold afterwards, and it counts every round of a burst weapon's trigger pull.
+
+Original AI bots do not collect map items.
 
 Dynamic drops now belong to their imported level's lifetime. Level replacement and teardown retire them, while material refreshes and ordinary static pickup rebuilds preserve them. A shared inventory correction also preserves ammunition received from a newly acquired weapon that shares the pool of a pending reload.
 

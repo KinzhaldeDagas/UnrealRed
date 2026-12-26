@@ -53,6 +53,15 @@ class UNREALRED_API ARedFactionBrowserHUD : public AHUD
 
 public:
     virtual void DrawHUD() override;
+    void DrawHUDContents();
+    // Where a place in the world is on the HUD being drawn, also in one eye
+    // of the headset.
+    bool ProjectToHUD(const FVector& World, FVector2D& OutPosition) const;
+    // Over everything that is seen, not just the HUD's part of the eye.
+    void CoverView(const FLinearColor& Color);
+    float EyeScale = 0.0f;
+    FVector2D EyeOffset = FVector2D::ZeroVector;
+    FVector2D EyeSize = FVector2D::ZeroVector;
     static bool UsesNativePixelHUD();
     static void SetNativePixelHUD(bool bNative);
 
@@ -72,8 +81,9 @@ private:
     mutable TArray<FBox2D> CapturedRetailGlyphRects;
     mutable TArray<TPair<FString, FBox2D>> CapturedRetailTextRects;
 #endif
-    int32 GetRetailHUDCoordinateProfileWidth() const;
+    FIntPoint GetRetailHUDCoordinate(int32 Index) const;
     bool bRetailHUDCanvasScaled = false;
+    int32 RetailHUDScaledProfileWidth = 640;
     bool bRetailHUDSizingModeObserved = false;
     bool bRetailHUDLastNativePixelMode = false;
     bool bRetailHUDUsesNativeAmmoIdentity = false;
@@ -96,6 +106,7 @@ private:
         const FLinearColor& Tint = FLinearColor::White,
         float RotationRadians = 0.0f,
         bool bPositionIsCenter = false) const;
+    static FString FitRetailHUDText(const TSharedPtr<FRedFactionVfFont>& Font, const FString& Text, float MaximumWidth);
     FVector2D DrawRetailHUDText(
         const TSharedPtr<FRedFactionVfFont>& Font,
         const FString& Text,
@@ -172,6 +183,8 @@ private:
     // RF 0x44E130 initializes current and target visibility to one.
     float RetailWeaponDisplayAlpha = 1.0f;
     float RetailMultiplayerTimeAlpha = 0.0f;
+    float RetailMultiplayerFlagAlpha = 255.0f;
+    bool bRetailMultiplayerFlagFades = true;
     bool bRetailHUDReady = false;
     double NextScannerTextureLoadAttemptSeconds = 0.0;
     TWeakObjectPtr<ARedFactionImportedLevelActor> RetailWorldTargetLevelActor;

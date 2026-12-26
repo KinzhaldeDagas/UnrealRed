@@ -1,7 +1,12 @@
 #include "SRedFactionMainMenu.h"
 
 #include "RedFactionBrowserPlayerController.h"
+#include "RedFactionGameSettings.h"
 #include "RedFactionGlobalSoundRuntime.h"
+#include "Sound/SoundClass.h"
+#include "IImageWrapper.h"
+#include "IImageWrapperModule.h"
+#include "Modules/ModuleManager.h"
 #include "RedFactionImportLibrary.h"
 #include "RedFactionInstallSubsystem.h"
 #include "RedFactionLocalMultiplayerSubsystem.h"
@@ -37,6 +42,24 @@
 #include "RedFactionVppMountOrder.h"
 #endif
 
+// A place in the menu that is painted by a function.
+class SRedFactionCredits : public SLeafWidget
+{
+public:
+    DECLARE_DELEGATE_RetVal_ThreeParams(int32, FPaintLines, const FGeometry&, FSlateWindowElementList&, int32);
+    SLATE_BEGIN_ARGS(SRedFactionCredits) {}
+        SLATE_EVENT(FPaintLines, Paint)
+    SLATE_END_ARGS()
+    void Construct(const FArguments& InArgs) { Paint_ = InArgs._Paint; SetClipping(EWidgetClipping::ClipToBounds); ForceVolatile(true); }
+    virtual FVector2D ComputeDesiredSize(float) const override { return FVector2D(420, 396); }
+    virtual int32 OnPaint(const FPaintArgs&, const FGeometry& Geometry, const FSlateRect&, FSlateWindowElementList& Out, int32 Layer, const FWidgetStyle&, bool) const override
+    {
+        return Paint_.IsBound() ? Paint_.Execute(Geometry, Out, Layer) : Layer;
+    }
+private:
+    FPaintLines Paint_;
+};
+
 namespace
 {
     constexpr int32 MenuHighlightEvent = 40;
@@ -50,6 +73,8 @@ namespace
     constexpr uint16 ActivateInputEvent = 28;
     constexpr uint16 UpInputEvent = 200;
     constexpr uint16 DownInputEvent = 208;
+    constexpr uint16 LeftInputEvent = 203;
+    constexpr uint16 RightInputEvent = 205;
     constexpr uint16 ShiftModifier = 0x1000;
     constexpr uint16 ShiftTabInputEvent = TabInputEvent | ShiftModifier;
 
@@ -257,8 +282,11 @@ void SRedFactionMainMenu::ReleaseLoadedRuntimeResources()
     ButtonBrush = FSlateBrush();
     ButtonMoreBrush = FSlateBrush();
     SelectedButtonBrush = FSlateBrush();
+    LitButtonSelectedBrush = FSlateBrush();
     TitleBarBrush = FSlateBrush();
     PanelBackgroundBrush = FSlateBrush();
+    PageArt = FRedFactionPageArt();
+    ClosePage();
     LoadedTextures.Empty();
     PanelBrushes.Empty();
     LargeFont.Reset();
@@ -300,7 +328,8 @@ bool SRedFactionMainMenu::InitializeMenuFromSelectedInstall(FString& OutError)
         !LoadTextureBrush(TEXT("bar_right.tga"), BarRightBrush, OutError) ||
         !LoadTextureBrush(TEXT("main_title.tga"), TitleBrush, OutError) ||
         !LoadTextureBrush(TEXT("button.tga"), ButtonBrush, OutError) ||
-        !LoadTextureBrush(TEXT("button_selected.tga"), SelectedButtonBrush, OutError))
+        !LoadGlowBrush(TEXT("button_selected.tga"), SelectedButtonBrush, OutError) ||
+        !LoadGlowBrush(TEXT("lit_button_selected.tga"), LitButtonSelectedBrush, OutError))
     {
         return false;
     }
@@ -380,6 +409,43 @@ bool SRedFactionMainMenu::LoadTextureBrush(const FString& LogicalName, FSlateBru
     OutBrush.DrawAs = ESlateBrushDrawType::Image;
     OutBrush.Tiling = ESlateBrushTileType::NoTile;
     OutBrush.ImageType = bHasAlpha ? ESlateBrushImageType::FullColor : ESlateBrushImageType::Linear;
+    return true;
+}
+
+bool SRedFactionMainMenu::LoadGlowBrush(const FString& LogicalName, FSlateBrush& OutBrush, FString& OutError)
+{
+    URedFactionInstallSubsystem* Install = GetMenuInstallSource(OwnerController);
+    TArray<uint8> Bytes;
+    if (!Install || !Install->ReadVirtualFileBytesCached(LogicalName, true, Bytes, OutError))
+    {
+        OutError = FString::Printf(TEXT("Required Main Menu texture %s could not be streamed: %s"), *LogicalName, *OutError);
+        return false;
+    }
+    const TSharedPtr<IImageWrapper> Image = FModuleManager::LoadModuleChecked<IImageWrapperModule>(TEXT("ImageWrapper"))
+        .CreateImageWrapper(EImageFormat::TGA);
+    TArray<uint8> Pixels;
+    if (!Image.IsValid() || !Image->SetCompressed(Bytes.GetData(), Bytes.Num()) || !Image->GetRaw(ERGBFormat::BGRA, 8, Pixels))
+        return LoadTextureBrush(LogicalName, OutBrush, OutError);
+    // Black becomes clear, so only the light reaches the button.
+    for (int32 Index = 0; Index + 3 < Pixels.Num(); Index += 4)
+    {
+        const int32 Brightest = FMath::Max3(Pixels[Index], Pixels[Index + 1], Pixels[Index + 2]);
+        for (int32 Channel = 0; Brightest > 0 && Channel < 3; ++Channel)
+            Pixels[Index + Channel] = static_cast<uint8>(Pixels[Index + Channel] * 255 / Brightest);
+        Pixels[Index + 3] = static_cast<uint8>(Brightest);
+    }
+    UTexture2D* Texture = UTexture2D::CreateTransient(Image->GetWidth(), Image->GetHeight(), PF_B8G8R8A8, NAME_None, Pixels);
+    if (!Texture)
+    {
+        OutError = FString::Printf(TEXT("Main Menu texture %s could not be created."), *LogicalName);
+        return false;
+    }
+    LoadedTextures.Add(TStrongObjectPtr<UTexture2D>(Texture));
+    OutBrush.SetResourceObject(Texture);
+    OutBrush.ImageSize = FVector2D(Image->GetWidth(), Image->GetHeight());
+    OutBrush.DrawAs = ESlateBrushDrawType::Image;
+    OutBrush.Tiling = ESlateBrushTileType::NoTile;
+    OutBrush.ImageType = ESlateBrushImageType::FullColor;
     return true;
 }
 
@@ -566,6 +632,7 @@ bool SRedFactionMainMenu::LoadPanelContract(FString& OutError)
         TEXT("player_config_panel.tga"),
         TEXT("server_list_panel.tga"),
         TEXT("server_options_panel.tga"),
+        TEXT("advanced_server_panel.tga"),
     };
     for (const TCHAR* TextureName : RequiredPanelTextures)
     {
@@ -576,6 +643,7 @@ bool SRedFactionMainMenu::LoadPanelContract(FString& OutError)
         }
         PanelBrushes.Add(TextureName, MoveTemp(Brush));
     }
+    if (!LoadPageArt(OutError)) return false;
     OutError.Reset();
     return true;
 }
@@ -695,6 +763,7 @@ void SRedFactionMainMenu::PlayMainMenuMusic()
     Wave->SetSampleRate(static_cast<uint32>(Music.SampleRate));
     Wave->SampleByteSize = sizeof(int16);
     Wave->SoundGroup = SOUNDGROUP_Music;
+    Wave->SoundClassObject = FRedFactionGameSettings::GetSoundClass(ERedFactionSoundGroup::Music);
     Wave->bLooping = true;
     Wave->Duration = INDEFINITELY_LOOPING_DURATION;
 
@@ -757,7 +826,7 @@ TSharedRef<SWidget> SRedFactionMainMenu::BuildMainMenuLayer()
     [
         SNew(SImage).Image(&BackgroundBrush)
     ];
-    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Offset(FMargin(0, 0, 64, 480))
+    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Alignment(FVector2D::ZeroVector).Offset(FMargin(0, 0, 64, 480))
     [
         SNew(SImage).Image(&BarLeftBrush)
     ];
@@ -765,13 +834,13 @@ TSharedRef<SWidget> SRedFactionMainMenu::BuildMainMenuLayer()
     [
         SNew(SImage).Image(&BarRightBrush)
     ];
-    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Offset(FMargin(0, 58, 640, 120))
+    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Alignment(FVector2D::ZeroVector).Offset(FMargin(0, 58, 640, 120))
     [
         SNew(SImage).Image(&TitleBrush)
     ];
     for (int32 Index = 0; Index < static_cast<int32>(ERedFactionMainMenuEntry::Count); ++Index)
     {
-        Canvas->AddSlot().Anchors(FAnchors(0, 0)).Offset(TAttribute<FMargin>::CreateSP(this, &SRedFactionMainMenu::GetEntryPadding, Index))
+        Canvas->AddSlot().Anchors(FAnchors(0, 0)).Alignment(FVector2D::ZeroVector).Offset(TAttribute<FMargin>::CreateSP(this, &SRedFactionMainMenu::GetEntryPadding, Index))
         [
             BuildMenuButton(Index)
         ];
@@ -799,7 +868,7 @@ TSharedRef<SWidget> SRedFactionMainMenu::BuildMenuButton(const int32 EntryIndex)
                 [
                     SNew(SRedFactionVfText)
                     .Font_Lambda([this]() { return MediumFont; })
-                    .Text(FText::FromString(MenuModel.GetEntries()[EntryIndex].Label))
+                    .Text_Lambda([this, EntryIndex]() { return FText::FromString(MenuModel.GetEntries()[EntryIndex].Label); })
                     .ColorAndOpacity(this, &SRedFactionMainMenu::GetEntryTextColor, EntryIndex)
                 ]
             ]
@@ -813,7 +882,7 @@ TSharedRef<SWidget> SRedFactionMainMenu::BuildPanelLayer()
     [
         SNew(SImage).Image(&BackgroundBrush)
     ];
-    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Offset(FMargin(0, 0, 64, 480))
+    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Alignment(FVector2D::ZeroVector).Offset(FMargin(0, 0, 64, 480))
     [
         SNew(SImage).Image(&BarLeftBrush)
     ];
@@ -821,7 +890,7 @@ TSharedRef<SWidget> SRedFactionMainMenu::BuildPanelLayer()
     [
         SNew(SImage).Image(&BarRightBrush)
     ];
-    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Offset_Lambda([this]()
+    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Alignment(FVector2D::ZeroVector).Offset_Lambda([this]()
     {
         return FMargin(
             FRedFactionMainMenuModel::LogicalWidth - TitleBarBrush.ImageSize.X,
@@ -832,11 +901,11 @@ TSharedRef<SWidget> SRedFactionMainMenu::BuildPanelLayer()
     [
         SNew(SImage).Image(&TitleBarBrush)
     ];
-    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Offset_Lambda([this]()
+    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Alignment(FVector2D::ZeroVector).Offset_Lambda([this]()
     {
         return FMargin(
             FRedFactionMainMenuModel::LogicalWidth - PanelBackgroundBrush.ImageSize.X,
-            TitleBarBrush.ImageSize.Y,
+            FRedFactionMainMenuModel::FirstRowY,
             PanelBackgroundBrush.ImageSize.X,
             PanelBackgroundBrush.ImageSize.Y);
     })
@@ -845,22 +914,59 @@ TSharedRef<SWidget> SRedFactionMainMenu::BuildPanelLayer()
         .Image(this, &SRedFactionMainMenu::GetPanelBackgroundBrush)
         .Visibility(this, &SRedFactionMainMenu::GetPanelBackgroundVisibility)
     ];
-    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Offset(FMargin(140, 12, 480, 40))
+    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Alignment(FVector2D::ZeroVector).Offset_Lambda([this]()
+    {
+        // RF.exe places the label 140 pixels into the title plate.
+        const float X = FRedFactionMainMenuModel::LogicalWidth - TitleBarBrush.ImageSize.X + 140.0f;
+        return FMargin(X, 12.0f, FRedFactionMainMenuModel::LogicalWidth - X, 40.0f);
+    })
     [
         SNew(SRedFactionVfText)
         .Font_Lambda([this]() { return LargeFont; })
         .Text(this, &SRedFactionMainMenu::GetPanelTitleText)
         .ColorAndOpacity(FLinearColor::White)
     ];
+    // The left end of every panel picture is open for the buttons.
+    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Alignment(FVector2D::ZeroVector)
+        .Offset(FMargin(FRedFactionMainMenuModel::LogicalWidth - SRedFactionMenuPage::Width, FRedFactionMainMenuModel::FirstRowY, SRedFactionMenuPage::Width, SRedFactionMenuPage::Height))
+    [
+        SAssignNew(Page, SRedFactionMenuPage)
+        .Art(&PageArt)
+        .Font_Lambda([this]() { return MediumFont; })
+        .ListFont_Lambda([this]() { return SmallFont; })
+        .InUse_Lambda([this]() { return bPageInUse; })
+        .OnMoved_Lambda([this]() { PlaySoundEvent(PanelHighlightEvent); })
+        .OnChanged_Lambda([this]() { PlaySoundEvent(PanelSelectEvent); })
+        .OnTaken_Lambda([this]() { bPageInUse = true; })
+        .Visibility_Lambda([this]() { return Page.IsValid() && Page->HasRows() ? EVisibility::Visible : EVisibility::Hidden; })
+    ];
+    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Alignment(FVector2D::ZeroVector).Offset(FMargin(200, 72, 420, 396))
+    [
+        SNew(SRedFactionCredits)
+        .Paint_Lambda([this](const FGeometry& Geometry, FSlateWindowElementList& Out, const int32 Layer) { return PaintCredits(Geometry, Out, Layer); })
+        .Visibility_Lambda([this]() { return PanelModel.GetPanelId() == RedFactionMenuPanelId::Credits ? EVisibility::HitTestInvisible : EVisibility::Hidden; })
+    ];
+    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Alignment(FVector2D::ZeroVector).Offset(FMargin(240, 432, 392, 44))
+    [
+        SNew(SRedFactionVfText)
+        .Font_Lambda([this]() { return SmallFont; })
+        .Text(this, &SRedFactionMainMenu::GetPageHint)
+        .WrapWidth(388.0f)
+        .ColorAndOpacity_Lambda([this]()
+        {
+            return PanelModel.GetPanelId() == RedFactionMenuPanelId::ServerOptions && !LocalMultiplayerFormError.IsEmpty()
+                ? FLinearColor(1.0f, 0.85f, 0.3f) : FLinearColor(0.9f, 0.9f, 0.9f);
+        })
+    ];
     for (int32 Index = 0; Index < 5; ++Index)
     {
-        Canvas->AddSlot().Anchors(FAnchors(0, 0)).Offset(TAttribute<FMargin>::CreateSP(this, &SRedFactionMainMenu::GetPanelEntryPadding, Index))
+        Canvas->AddSlot().Anchors(FAnchors(0, 0)).Alignment(FVector2D::ZeroVector).Offset(TAttribute<FMargin>::CreateSP(this, &SRedFactionMainMenu::GetPanelEntryPadding, Index))
         [
             BuildPanelButton(Index)
         ];
     }
     LocalMultiplayerForm = BuildLocalMultiplayerForm();
-    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Offset(FMargin(280, 66, 340, 390))
+    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Alignment(FVector2D::ZeroVector).Offset(FMargin(280, 66, 340, 390))
     [
         LocalMultiplayerForm.ToSharedRef()
     ];
@@ -876,16 +982,6 @@ TSharedRef<SWidget> SRedFactionMainMenu::BuildLocalMultiplayerForm()
             .Text(FText::FromString(Text))
             .ColorAndOpacity(FLinearColor::White);
     };
-    const auto HostVisibility = [this]()
-    {
-        return PanelModel.GetPanelId() == RedFactionMenuPanelId::ServerOptions
-            ? EVisibility::Visible : EVisibility::Collapsed;
-    };
-    const auto JoinVisibility = [this]()
-    {
-        return PanelModel.GetPanelId() == RedFactionMenuPanelId::ServerList
-            ? EVisibility::Visible : EVisibility::Collapsed;
-    };
     const TSharedRef<SVerticalBox> Fields = SNew(SVerticalBox)
             + SVerticalBox::Slot().AutoHeight()
             [
@@ -895,33 +991,13 @@ TSharedRef<SWidget> SRedFactionMainMenu::BuildLocalMultiplayerForm()
             [
                 SNew(SRedFactionVfText)
                 .Font_Lambda([this]() { return SmallFont; })
-                .Text_Lambda([this]()
-                {
-                    return FText::FromString(PanelModel.GetPanelId() == RedFactionMenuPanelId::ServerOptions
-                        ? TEXT("Create a game for players on your network.")
-                        : TEXT("Enter the host's address and game port."));
-                })
+                .Text(FText::FromString(TEXT("Enter the host's address and game port.")))
                 .WrapWidth(292.0f)
                 .ColorAndOpacity(FLinearColor::White)
             ]
             + SVerticalBox::Slot().AutoHeight()
             [
-                SNew(SVerticalBox).Visibility_Lambda(HostVisibility)
-                + SVerticalBox::Slot().AutoHeight()[Label(TEXT("LEVEL"))]
-                + SVerticalBox::Slot().AutoHeight().Padding(0, 3, 0, 8)
-                [
-                    SAssignNew(LocalMultiplayerMapInput, SEditableTextBox)
-                    .Text_Lambda([this]() { return FText::FromString(LocalMultiplayerMap); })
-                    .HintText(FText::FromString(TEXT("Multiplayer level, e.g. dm01.rfl")))
-                    .SelectAllTextWhenFocused(true)
-                    .IsEnabled(this, &SRedFactionMainMenu::CanConfigureLocalMultiplayer)
-                    .OnTextChanged_Lambda([this](const FText& Text) { LocalMultiplayerMap = Text.ToString(); })
-                    .OnTextCommitted(this, &SRedFactionMainMenu::SubmitLocalMultiplayerText)
-                ]
-            ]
-            + SVerticalBox::Slot().AutoHeight()
-            [
-                SNew(SVerticalBox).Visibility_Lambda(JoinVisibility)
+                SNew(SVerticalBox)
                 + SVerticalBox::Slot().AutoHeight()[Label(TEXT("HOST ADDRESS"))]
                 + SVerticalBox::Slot().AutoHeight().Padding(0, 3, 0, 8)
                 [
@@ -943,155 +1019,6 @@ TSharedRef<SWidget> SRedFactionMainMenu::BuildLocalMultiplayerForm()
                 .IsEnabled(this, &SRedFactionMainMenu::CanConfigureLocalMultiplayer)
                 .OnTextChanged_Lambda([this](const FText& Text) { LocalMultiplayerPlayerName = Text.ToString(); })
                 .OnTextCommitted(this, &SRedFactionMainMenu::SubmitLocalMultiplayerText)
-            ]
-            + SVerticalBox::Slot().AutoHeight()
-            [
-                SNew(SHorizontalBox).Visibility_Lambda(HostVisibility)
-                + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0, 0, 8, 0)
-                [
-                    SNew(SVerticalBox)
-                    + SVerticalBox::Slot().AutoHeight()[Label(TEXT("GAME PORT"))]
-                    + SVerticalBox::Slot().AutoHeight().Padding(0, 3, 0, 8)
-                    [
-                        SNew(SEditableTextBox)
-                        .Text_Lambda([this]() { return FText::FromString(LocalMultiplayerPort); })
-                        .SelectAllTextWhenFocused(true)
-                        .IsEnabled(this, &SRedFactionMainMenu::CanConfigureLocalMultiplayer)
-                        .OnTextChanged_Lambda([this](const FText& Text) { LocalMultiplayerPort = Text.ToString(); })
-                        .OnTextCommitted(this, &SRedFactionMainMenu::SubmitLocalMultiplayerText)
-                    ]
-                ]
-                + SHorizontalBox::Slot().FillWidth(1.0f)
-                [
-                    SNew(SVerticalBox)
-                    + SVerticalBox::Slot().AutoHeight()[Label(TEXT("MAX PLAYERS"))]
-                    + SVerticalBox::Slot().AutoHeight().Padding(0, 3, 0, 8)
-                    [
-                        SNew(SComboBox<TSharedPtr<int32>>)
-                        .OptionsSource(&LocalMultiplayerPlayerLimitOptions)
-                        .InitiallySelectedItem(LocalMultiplayerPlayerLimit)
-                        .IsEnabled(this, &SRedFactionMainMenu::CanConfigureLocalMultiplayer)
-                        .OnGenerateWidget_Lambda([](TSharedPtr<int32> Item) -> TSharedRef<SWidget>
-                        {
-                            return SNew(STextBlock).Text(FText::AsNumber(Item.IsValid() ? *Item : 8));
-                        })
-                        .OnSelectionChanged_Lambda([this](TSharedPtr<int32> Item, ESelectInfo::Type)
-                        {
-                            if (Item.IsValid()) { LocalMultiplayerPlayerLimit = Item; }
-                        })
-                        [
-                            SNew(STextBlock).Text_Lambda([this]()
-                            {
-                                return FText::AsNumber(LocalMultiplayerPlayerLimit.IsValid()
-                                    ? *LocalMultiplayerPlayerLimit : 8);
-                            })
-                        ]
-                    ]
-                ]
-            ]
-            + SVerticalBox::Slot().AutoHeight()
-            [
-                SNew(SHorizontalBox).Visibility_Lambda(HostVisibility)
-                + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0,0,8,0)
-                [
-                    SNew(SVerticalBox)
-                    + SVerticalBox::Slot().AutoHeight()[Label(TEXT("BOTS"))]
-                    + SVerticalBox::Slot().AutoHeight().Padding(0,3,0,8)
-                    [
-                        SNew(SEditableTextBox)
-                        .Text_Lambda([this]() { return FText::FromString(LocalMultiplayerBotCount); })
-                        .SelectAllTextWhenFocused(true)
-                        .IsEnabled(this,&SRedFactionMainMenu::CanConfigureLocalMultiplayer)
-                        .OnTextChanged_Lambda([this](const FText& Text) { LocalMultiplayerBotCount = Text.ToString(); })
-                        .OnTextCommitted(this,&SRedFactionMainMenu::SubmitLocalMultiplayerText)
-                    ]
-                ]
-                + SHorizontalBox::Slot().FillWidth(1.0f)
-                [
-                    SNew(SVerticalBox)
-                    + SVerticalBox::Slot().AutoHeight()[Label(TEXT("BOT SKILL"))]
-                    + SVerticalBox::Slot().AutoHeight().Padding(0,3,0,8)
-                    [
-                        SNew(SComboBox<TSharedPtr<ERedFactionMultiplayerBotSkill>>)
-                        .OptionsSource(&LocalMultiplayerBotSkillOptions)
-                        .InitiallySelectedItem(LocalMultiplayerBotSkill)
-                        .IsEnabled(this,&SRedFactionMainMenu::CanConfigureLocalMultiplayer)
-                        .OnGenerateWidget_Lambda([](TSharedPtr<ERedFactionMultiplayerBotSkill> Item) -> TSharedRef<SWidget>
-                        {
-                            return SNew(STextBlock).Text(LocalBotSkillLabel(
-                                Item.IsValid() ? *Item : ERedFactionMultiplayerBotSkill::Normal));
-                        })
-                        .OnSelectionChanged_Lambda([this](TSharedPtr<ERedFactionMultiplayerBotSkill> Item,ESelectInfo::Type)
-                        {
-                            if (Item.IsValid()) { LocalMultiplayerBotSkill = Item; }
-                        })
-                        [
-                            SNew(STextBlock).Text_Lambda([this]()
-                            {
-                                return LocalBotSkillLabel(LocalMultiplayerBotSkill.IsValid()
-                                    ? *LocalMultiplayerBotSkill : ERedFactionMultiplayerBotSkill::Normal);
-                            })
-                        ]
-                    ]
-                ]
-            ]
-            + SVerticalBox::Slot().AutoHeight()
-            [
-                SNew(SHorizontalBox).Visibility_Lambda(HostVisibility)
-                + SHorizontalBox::Slot().FillWidth(1.0f).Padding(0,0,8,0)
-                [
-                    SNew(SVerticalBox)
-                    + SVerticalBox::Slot().AutoHeight()[Label(TEXT("FRAG LIMIT"))]
-                    + SVerticalBox::Slot().AutoHeight().Padding(0,3,0,8)
-                    [
-                        SNew(SComboBox<TSharedPtr<int32>>)
-                        .OptionsSource(&LocalMultiplayerFragLimitOptions)
-                        .InitiallySelectedItem(LocalMultiplayerFragLimit)
-                        .IsEnabled(this,&SRedFactionMainMenu::CanConfigureLocalMultiplayer)
-                        .OnGenerateWidget_Lambda([](TSharedPtr<int32> Item) -> TSharedRef<SWidget>
-                        {
-                            return SNew(STextBlock).Text(FText::AsNumber(Item.IsValid() ? *Item : 30));
-                        })
-                        .OnSelectionChanged_Lambda([this](TSharedPtr<int32> Item,ESelectInfo::Type)
-                        {
-                            if (Item.IsValid()) { LocalMultiplayerFragLimit = Item; }
-                        })
-                        [
-                            SNew(STextBlock).Text_Lambda([this]()
-                            {
-                                return FText::AsNumber(LocalMultiplayerFragLimit.IsValid()
-                                    ? *LocalMultiplayerFragLimit : 30);
-                            })
-                        ]
-                    ]
-                ]
-                + SHorizontalBox::Slot().FillWidth(1.0f)
-                [
-                    SNew(SVerticalBox)
-                    + SVerticalBox::Slot().AutoHeight()[Label(TEXT("TIME LIMIT (MIN)"))]
-                    + SVerticalBox::Slot().AutoHeight().Padding(0,3,0,8)
-                    [
-                        SNew(SComboBox<TSharedPtr<int32>>)
-                        .OptionsSource(&LocalMultiplayerTimeLimitOptions)
-                        .InitiallySelectedItem(LocalMultiplayerTimeLimit)
-                        .IsEnabled(this,&SRedFactionMainMenu::CanConfigureLocalMultiplayer)
-                        .OnGenerateWidget_Lambda([](TSharedPtr<int32> Item) -> TSharedRef<SWidget>
-                        {
-                            return SNew(STextBlock).Text(FText::AsNumber(Item.IsValid() ? *Item : 30));
-                        })
-                        .OnSelectionChanged_Lambda([this](TSharedPtr<int32> Item,ESelectInfo::Type)
-                        {
-                            if (Item.IsValid()) { LocalMultiplayerTimeLimit = Item; }
-                        })
-                        [
-                            SNew(STextBlock).Text_Lambda([this]()
-                            {
-                                return FText::AsNumber(LocalMultiplayerTimeLimit.IsValid()
-                                    ? *LocalMultiplayerTimeLimit : 30);
-                            })
-                        ]
-                    ]
-                ]
             ];
 
     return SNew(SBorder)
@@ -1134,11 +1061,7 @@ TSharedRef<SWidget> SRedFactionMainMenu::BuildLocalMultiplayerForm()
                 [
                     SNew(SRedFactionVfText)
                     .Font_Lambda([this]() { return MediumFont; })
-                    .Text_Lambda([this]()
-                    {
-                        return FText::FromString(PanelModel.GetPanelId() == RedFactionMenuPanelId::ServerOptions
-                            ? TEXT("CREATE GAME") : TEXT("JOIN GAME"));
-                    })
+                    .Text(FText::FromString(TEXT("JOIN GAME")))
                     .ColorAndOpacity(FLinearColor::White)
                 ]
             ]
@@ -1147,9 +1070,7 @@ TSharedRef<SWidget> SRedFactionMainMenu::BuildLocalMultiplayerForm()
 
 EVisibility SRedFactionMainMenu::GetLocalMultiplayerFormVisibility() const
 {
-    return !bPanelSubpageVisible &&
-        (PanelModel.GetPanelId() == RedFactionMenuPanelId::ServerOptions ||
-         PanelModel.GetPanelId() == RedFactionMenuPanelId::ServerList)
+    return !bPanelSubpageVisible && PanelModel.GetPanelId() == RedFactionMenuPanelId::ServerList
         ? EVisibility::Visible : EVisibility::Collapsed;
 }
 
@@ -1172,7 +1093,7 @@ FText SRedFactionMainMenu::GetLocalMultiplayerFormStatus() const
         if (!Status.IsEmpty()) { return FText::FromString(Status); }
     }
     return FText::FromString(PanelModel.GetPanelId() == RedFactionMenuPanelId::ServerOptions
-        ? TEXT("Use a multiplayer level from your selected installation.")
+        ? TEXT("Choose a map and start the game.")
         : TEXT("Each player needs a matching Red Faction installation."));
 }
 
@@ -1205,25 +1126,19 @@ FReply SRedFactionMainMenu::SubmitLocalMultiplayerForm()
             LocalMultiplayerFormError = TEXT("Enter a game port between 1 and 65535.");
             return FReply::Handled();
         }
-        int32 BotCount = 0;
-        const FString BotText = LocalMultiplayerBotCount.TrimStartAndEnd();
-        bool bBotDigitsOnly = !BotText.IsEmpty();
-        for (const TCHAR Character : BotText)
+        if (!SuitableHostLevels.ContainsByPredicate([this](const int32 Index) { return HostLevels[Index].File == LocalMultiplayerMap; }))
         {
-            bBotDigitsOnly &= Character >= TEXT('0') && Character <= TEXT('9');
-        }
-        if (!bBotDigitsOnly || BotText.Len() > 2 || !LexTryParseString(BotCount,*BotText))
-        {
-            LocalMultiplayerFormError = TEXT("Enter a bot count from zero to one less than the player limit.");
+            LocalMultiplayerFormError = TEXT("Choose a map for this game type first.");
             return FReply::Handled();
         }
         bAccepted = OwnerController->HostLocalMultiplayerGame(
             LocalMultiplayerMap, LocalMultiplayerPlayerName, Port,
             LocalMultiplayerPlayerLimit.IsValid() ? *LocalMultiplayerPlayerLimit : 8,
-            LocalMultiplayerFormError,BotCount,LocalMultiplayerBotSkill.IsValid()
+            LocalMultiplayerFormError, HostBots, LocalMultiplayerBotSkill.IsValid()
                 ? *LocalMultiplayerBotSkill : ERedFactionMultiplayerBotSkill::Normal,
             LocalMultiplayerFragLimit.IsValid() ? *LocalMultiplayerFragLimit : 30,
-            LocalMultiplayerTimeLimit.IsValid() ? *LocalMultiplayerTimeLimit : 30);
+            LocalMultiplayerTimeLimit.IsValid() ? *LocalMultiplayerTimeLimit : 30,
+            HostMode, HostCaptureLimit, !bHostOnNetwork);
     }
     else if (PanelModel.GetPanelId() == RedFactionMenuPanelId::ServerList)
     {
@@ -1251,8 +1166,8 @@ void SRedFactionMainMenu::LeaveLocalMultiplayerGame()
 TSharedRef<SWidget> SRedFactionMainMenu::BuildPanelButton(const int32 EntryIndex)
 {
     return SNew(SBox)
-        .WidthOverride_Lambda([this]() { return ButtonBrush.ImageSize.X; })
-        .HeightOverride_Lambda([this]() { return ButtonBrush.ImageSize.Y; })
+        .WidthOverride_Lambda([this]() { return GetPanelButtonSize().X; })
+        .HeightOverride_Lambda([this]() { return GetPanelButtonSize().Y; })
         .Visibility(this, &SRedFactionMainMenu::GetPanelEntryVisibility, EntryIndex)
         [
             SNew(SButton)
@@ -1263,7 +1178,7 @@ TSharedRef<SWidget> SRedFactionMainMenu::BuildPanelButton(const int32 EntryIndex
             [
                 SNew(SOverlay)
                 + SOverlay::Slot()[SNew(SImage).Image(this, &SRedFactionMainMenu::GetPanelButtonBrush, EntryIndex)]
-                + SOverlay::Slot()[SNew(SImage).Image(&SelectedButtonBrush).Visibility(this, &SRedFactionMainMenu::GetPanelSelectedOverlayVisibility, EntryIndex)]
+                + SOverlay::Slot()[SNew(SImage).Image_Lambda([this]() { return UsesLitPanelButton() ? &LitButtonSelectedBrush : &SelectedButtonBrush; }).Visibility(this, &SRedFactionMainMenu::GetPanelSelectedOverlayVisibility, EntryIndex)]
                 + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center)
                 [
                     SNew(SRedFactionVfText)
@@ -1385,6 +1300,7 @@ void SRedFactionMainMenu::ShowMainMenu()
     PanelHistory.Reset();
     PendingCloseAction.Reset();
     bPanelSubpageVisible = false;
+    ClosePage();
     PanelBackgroundBrush = FSlateBrush();
     bModalVisible = false;
     ModalChoiceLabels.Reset();
@@ -1488,7 +1404,8 @@ FReply SRedFactionMainMenu::OnPreviewKeyDown(const FGeometry& MyGeometry, const 
 {
     if (!bModalVisible && StartupScreen == ERedFactionStartupScreen::MenuPanel &&
         GetLocalMultiplayerFormVisibility() == EVisibility::Visible &&
-        InKeyEvent.GetKey() == EKeys::Escape)
+        (InKeyEvent.GetKey() == EKeys::Escape || InKeyEvent.GetKey() == EKeys::Gamepad_FaceButton_Right ||
+            InKeyEvent.GetKey() == EKeys::Gamepad_Special_Right))
     {
         if (!InKeyEvent.IsRepeat() && MenuTransition.AcceptsInput())
         {
@@ -1524,8 +1441,15 @@ FReply SRedFactionMainMenu::OnKeyDown(const FGeometry& MyGeometry, const FKeyEve
     }
 
     const FKey Key = InKeyEvent.GetKey();
+    // Typing a name must not also open what the letters do in the game.
+    const bool bEditing = IsPageEditing();
+    if (bEditing && Key == EKeys::BackSpace)
+    {
+        Page->Erase();
+        return FReply::Handled();
+    }
     uint16 Event = 0;
-    if (Key == EKeys::Escape)
+    if (Key == EKeys::Escape || Key == EKeys::Gamepad_FaceButton_Right || Key == EKeys::Gamepad_Special_Right)
     {
         Event = EscapeInputEvent;
     }
@@ -1533,28 +1457,44 @@ FReply SRedFactionMainMenu::OnKeyDown(const FGeometry& MyGeometry, const FKeyEve
     {
         Event = InKeyEvent.IsShiftDown() ? ShiftTabInputEvent : TabInputEvent;
     }
-    else if (Key == EKeys::Up)
+    else if (Key == EKeys::Up || Key == EKeys::Gamepad_DPad_Up || Key == EKeys::Gamepad_LeftStick_Up)
     {
         Event = UpInputEvent;
     }
-    else if (Key == EKeys::Down)
+    else if (Key == EKeys::Down || Key == EKeys::Gamepad_DPad_Down || Key == EKeys::Gamepad_LeftStick_Down)
     {
         Event = DownInputEvent;
     }
-    else if (Key == EKeys::Enter)
+    else if (Key == EKeys::Left || Key == EKeys::Gamepad_DPad_Left || Key == EKeys::Gamepad_LeftStick_Left)
+    {
+        Event = LeftInputEvent;
+    }
+    else if (Key == EKeys::Right || Key == EKeys::Gamepad_DPad_Right || Key == EKeys::Gamepad_LeftStick_Right)
+    {
+        Event = RightInputEvent;
+    }
+    else if (Key == EKeys::Enter || Key == EKeys::Gamepad_FaceButton_Bottom)
     {
         Event = ActivateInputEvent;
     }
     else
     {
-        return FReply::Unhandled();
+        return bEditing || Key.IsGamepadKey() ? FReply::Handled() : FReply::Unhandled();
     }
 
-    if (!InKeyEvent.IsRepeat())
+    // A held direction runs along a slider or a list.
+    const bool bMayRepeat = bPageInUse && !bModalVisible &&
+        (Event == UpInputEvent || Event == DownInputEvent || Event == LeftInputEvent || Event == RightInputEvent);
+    if (!InKeyEvent.IsRepeat() || bMayRepeat)
     {
         InputQueue.Enqueue(Event);
     }
     return FReply::Handled();
+}
+
+FReply SRedFactionMainMenu::OnKeyChar(const FGeometry&, const FCharacterEvent& InCharacterEvent)
+{
+    return IsPageEditing() && Page->Type(InCharacterEvent.GetCharacter()) ? FReply::Handled() : FReply::Unhandled();
 }
 
 void SRedFactionMainMenu::ProcessInputQueue()
@@ -1578,7 +1518,13 @@ void SRedFactionMainMenu::ProcessInputEvent(const uint16 Event)
         {
             HandleModalChoiceClicked(SelectedModalChoice);
         }
-        else if (Event == TabInputEvent || Event == DownInputEvent)
+        // The choices stand side by side, the first one on the left.
+        else if (Event == RightInputEvent)
+        {
+            SelectedModalChoice = (SelectedModalChoice + 1) % FMath::Max(ModalChoiceActions.Num(), 1);
+            PlaySoundEvent(PanelHighlightEvent);
+        }
+        else if (Event == TabInputEvent || Event == DownInputEvent || Event == LeftInputEvent)
         {
             SelectedModalChoice = (SelectedModalChoice - 1 + ModalChoiceActions.Num()) % FMath::Max(ModalChoiceActions.Num(), 1);
             PlaySoundEvent(PanelHighlightEvent);
@@ -1593,14 +1539,7 @@ void SRedFactionMainMenu::ProcessInputEvent(const uint16 Event)
 
     if (StartupScreen == ERedFactionStartupScreen::MenuPanel)
     {
-        if (bPanelSubpageVisible)
-        {
-            if (Event == EscapeInputEvent)
-            {
-                LeavePanelSubpage();
-            }
-            return;
-        }
+        if (ProcessPageEvent(Event)) return;
 
         bool bMoved = false;
         if (Event == TabInputEvent || Event == DownInputEvent)
@@ -1720,6 +1659,10 @@ void SRedFactionMainMenu::ActivateEntry(const ERedFactionMainMenuEntry Entry)
         case ERedFactionMainMenuEntry::Options:
             RequestDeferredPanel(RedFactionMenuPanelId::Options);
             break;
+        case ERedFactionMainMenuEntry::Graphics:
+            bOpenVideoPage = true;
+            RequestDeferredPanel(RedFactionMenuPanelId::Options);
+            break;
         case ERedFactionMainMenuEntry::Return:
             MenuRequestState.Clear();
             BeginMainMenuClose([this]() { OwnerController->ReturnFromRedFactionMainMenu(); });
@@ -1752,10 +1695,11 @@ void SRedFactionMainMenu::ActivateEntry(const ERedFactionMainMenuEntry Entry)
 
 FReply SRedFactionMainMenu::HandlePanelButtonClicked(const int32 EntryIndex)
 {
-    if (bPanelSubpageVisible || !MenuTransition.AcceptsInput())
+    if (!MenuTransition.AcceptsInput())
     {
         return FReply::Handled();
     }
+    bPageInUse = false;
     if (PanelModel.Select(EntryIndex))
     {
         PlaySoundEvent(MenuHighlightEvent);
@@ -1766,7 +1710,7 @@ FReply SRedFactionMainMenu::HandlePanelButtonClicked(const int32 EntryIndex)
 
 void SRedFactionMainMenu::HandlePanelButtonHovered(const int32 EntryIndex)
 {
-    if (!bPanelSubpageVisible && MenuTransition.AcceptsInput() && PanelModel.Select(EntryIndex))
+    if (MenuTransition.AcceptsInput() && PanelModel.Select(EntryIndex))
     {
         PlaySoundEvent(MenuHighlightEvent);
     }
@@ -1848,6 +1792,12 @@ void SRedFactionMainMenu::RequestDeferredPanel(const int32 PanelId, const bool b
     PlaySoundEvent(SweepInEvent);
 }
 
+void SRedFactionMainMenu::ShowCreditsPanel()
+{
+    ShowMainMenu();
+    RequestDeferredPanel(RedFactionMenuPanelId::Credits);
+}
+
 void SRedFactionMainMenu::BeginMainMenuClose(TFunction<void()>&& CompletionAction)
 {
     MenuRequestState.Clear();
@@ -1895,6 +1845,7 @@ void SRedFactionMainMenu::ShowMenuPanel(const int32 PanelId)
     bPanelSubpageVisible = false;
     LocalMultiplayerFormError.Reset();
     PanelBackgroundBrush = FSlateBrush();
+    ClosePage();
     const TCHAR* InitialTexture = nullptr;
     switch (PanelId)
     {
@@ -1921,6 +1872,26 @@ void SRedFactionMainMenu::ShowMenuPanel(const int32 PanelId)
         }
     }
 
+    if (PanelId == RedFactionMenuPanelId::ServerOptions)
+    {
+        ShowHostPage(false);
+    }
+    else if (PanelId == RedFactionMenuPanelId::Options && bOpenVideoPage)
+    {
+        PanelModel.Select(1);
+        EnterPanelSubpage(TEXT("performance_panel.tga"));
+        bPageOpenedDirectly = true;
+    }
+    else if (PanelId == RedFactionMenuPanelId::Load || PanelId == RedFactionMenuPanelId::Save)
+    {
+        ShowSavePage(PanelId == RedFactionMenuPanelId::Save);
+    }
+    else if (PanelId == RedFactionMenuPanelId::Credits)
+    {
+        LoadCredits();
+    }
+    bOpenVideoPage = false;
+
     InputQueue.Reset();
     MenuTransition.BeginOpening(MenuImageWidth);
     PlaySoundEvent(SweepOutEvent);
@@ -1928,11 +1899,7 @@ void SRedFactionMainMenu::ShowMenuPanel(const int32 PanelId)
     Invalidate(EInvalidateWidgetReason::Layout | EInvalidateWidgetReason::Paint);
     if (FSlateApplication::IsInitialized())
     {
-        if (PanelId == RedFactionMenuPanelId::ServerOptions && LocalMultiplayerMapInput.IsValid())
-        {
-            FSlateApplication::Get().SetKeyboardFocus(LocalMultiplayerMapInput, EFocusCause::SetDirectly);
-        }
-        else if (PanelId == RedFactionMenuPanelId::ServerList && LocalMultiplayerAddressInput.IsValid())
+        if (PanelId == RedFactionMenuPanelId::ServerList && LocalMultiplayerAddressInput.IsValid())
         {
             FSlateApplication::Get().SetKeyboardFocus(LocalMultiplayerAddressInput, EFocusCause::SetDirectly);
         }
@@ -1975,6 +1942,7 @@ void SRedFactionMainMenu::EnterPanelSubpage(const FString& TextureName)
     {
         PanelBackgroundBrush = *Brush;
         bPanelSubpageVisible = true;
+        ShowPage(TextureName);
         InputQueue.Reset();
         Invalidate(EInvalidateWidgetReason::Layout | EInvalidateWidgetReason::Paint);
     }
@@ -1984,6 +1952,7 @@ void SRedFactionMainMenu::LeavePanelSubpage()
 {
     bPanelSubpageVisible = false;
     PanelBackgroundBrush = FSlateBrush();
+    ClosePage();
     InputQueue.Reset();
     Invalidate(EInvalidateWidgetReason::Layout | EInvalidateWidgetReason::Paint);
 }
@@ -2070,7 +2039,7 @@ FText SRedFactionMainMenu::GetPanelTitleText() const
 
 EVisibility SRedFactionMainMenu::GetPanelEntryVisibility(const int32 EntryIndex) const
 {
-    return !bPanelSubpageVisible && PanelModel.GetEntries().IsValidIndex(EntryIndex) && PanelModel.GetEntries()[EntryIndex].bEnabled
+    return PanelModel.GetEntries().IsValidIndex(EntryIndex) && PanelModel.GetEntries()[EntryIndex].bEnabled
         ? EVisibility::Visible
         : EVisibility::Collapsed;
 }
@@ -2089,19 +2058,37 @@ FSlateColor SRedFactionMainMenu::GetPanelEntryTextColor(const int32 EntryIndex) 
 
 FMargin SRedFactionMainMenu::GetPanelEntryPadding(const int32 EntryIndex) const
 {
-    if (PanelModel.GetEntries().Num() == 1)
+    if (UsesLitPanelButton())
     {
-        return FMargin(28.0f, 330.0f, ButtonBrush.ImageSize.X, ButtonBrush.ImageSize.Y);
+        // (28, 330) in the panel picture.
+        const FVector2D Size = GetPanelButtonSize();
+        return FMargin(FRedFactionMainMenuModel::LogicalWidth - PanelBackgroundBrush.ImageSize.X + 28.0f,
+            FRedFactionMainMenuModel::FirstRowY + 330.0f, Size.X, Size.Y);
     }
+    // Create Game keeps the fourth row of the original host menu for BACK.
+    const int32 Row = PanelModel.GetPanelId() == RedFactionMenuPanelId::ServerOptions ? 3 : EntryIndex;
     return FMargin(
         MenuTransition.GetCurrentX(),
-        PanelModel.GetEntryY(EntryIndex),
+        PanelModel.GetEntryY(Row),
         ButtonBrush.ImageSize.X,
         ButtonBrush.ImageSize.Y);
 }
 
+bool SRedFactionMainMenu::UsesLitPanelButton() const
+{
+    const int32 Panel = PanelModel.GetPanelId();
+    return PanelBackgroundBrush.GetResourceObject() && (Panel == RedFactionMenuPanelId::Load ||
+        Panel == RedFactionMenuPanelId::Save || Panel == RedFactionMenuPanelId::ServerList);
+}
+
+FVector2D SRedFactionMainMenu::GetPanelButtonSize() const
+{
+    return UsesLitPanelButton() ? LitButtonSelectedBrush.GetImageSize() : ButtonBrush.GetImageSize();
+}
+
 const FSlateBrush* SRedFactionMainMenu::GetPanelButtonBrush(const int32 EntryIndex) const
 {
+    if (UsesLitPanelButton()) return FStyleDefaults::GetNoBrush();
     return PanelModel.GetEntries().IsValidIndex(EntryIndex) && PanelModel.GetEntries()[EntryIndex].bUsesMoreButton
         ? &ButtonMoreBrush
         : &ButtonBrush;

@@ -6,6 +6,7 @@
 #include "PhysicalMaterials/PhysicalMaterial.h"
 #include "ProceduralMeshComponent.h"
 #include "RedFactionBrowserCharacter.h"
+#include "RedFactionCasingLitter.h"
 #include "RedFactionImportLibrary.h"
 #include "RedFactionMaterialPhysics.h"
 
@@ -521,8 +522,6 @@ bool FRedFactionClutterDebrisPipelineToggleTest::RunTest(
     UMaterialInterface* UnrealMaterial = MeshComponent->GetMaterial(0);
     UMaterialInstanceDynamic* UnrealMaterialInstance =
         Cast<UMaterialInstanceDynamic>(UnrealMaterial);
-    UMaterialInstanceConstant* PublishedMaterial =
-        PublishedEntry.Material.LoadSynchronous();
     UTexture2D* PublishedBaseColor =
         PublishedEntry.BaseColorTexture.LoadSynchronous();
     UTexture2D* PublishedNormal =
@@ -555,9 +554,6 @@ bool FRedFactionClutterDebrisPipelineToggleTest::RunTest(
             UnrealMaterialInstance->K2_GetTextureParameterValue(
                 TEXT("PreviewTexture"));
         TestTrue(
-            TEXT("The Unreal debris MID inherits the published per-texture material"),
-            UnrealMaterialInstance->Parent == PublishedMaterial);
-        TestTrue(
             TEXT("The Unreal debris MID enables StableMaterials PBR"),
             FMath::IsNearlyEqual(
                 UnrealMaterialInstance->K2_GetScalarParameterValue(
@@ -573,25 +569,21 @@ bool FRedFactionClutterDebrisPipelineToggleTest::RunTest(
                 UnrealBaseColor != SyntheticRetailTexture &&
                 UnrealBaseColor != PublishedBaseColor &&
                 UnrealBaseColor->Filter == TF_Default);
+        const UTexture* DebrisNormal =
+            UnrealMaterialInstance->K2_GetTextureParameterValue(TEXT("PreviewPBRNormalTexture"));
+        const UTexture* DebrisProperties =
+            UnrealMaterialInstance->K2_GetTextureParameterValue(TEXT("PreviewPBRPropertiesTexture"));
         TestTrue(
-            TEXT("The Unreal debris MID binds generated normal"),
-            UnrealMaterialInstance->K2_GetTextureParameterValue(
-                TEXT("PreviewPBRNormalTexture")) == PublishedNormal);
+            TEXT("The Unreal debris MID has relief made from its own picture"),
+            UnrealBaseColor && DebrisNormal && DebrisProperties && DebrisNormal != DebrisProperties &&
+                DebrisNormal != PublishedNormal && DebrisProperties != PublishedProperties &&
+                DebrisNormal->GetSurfaceWidth() == UnrealBaseColor->GetSurfaceWidth() &&
+                DebrisProperties->GetSurfaceHeight() == UnrealBaseColor->GetSurfaceHeight());
         TestTrue(
-            TEXT("The Unreal debris MID binds generated properties"),
-            UnrealMaterialInstance->K2_GetTextureParameterValue(
-                TEXT("PreviewPBRPropertiesTexture")) == PublishedProperties);
-        TestTrue(
-            TEXT("The Unreal debris MID enables bounded parallax and retiles micro-detail"),
-            FMath::IsNearlyEqual(
-                UnrealMaterialInstance->K2_GetScalarParameterValue(
-                    TEXT("PreviewPBRHeightRatio")),
-                PublishedEntry.ParallaxHeightRatio) &&
-                PublishedEntry.ParallaxHeightRatio > 0.0f &&
-                FMath::IsNearlyEqual(
-                    UnrealMaterialInstance->K2_GetScalarParameterValue(
-                        TEXT("PreviewPBRDetailUVScale")),
-                    4.0f));
+            TEXT("The Unreal debris relief lies exactly on the picture"),
+            UnrealMaterialInstance->K2_GetScalarParameterValue(TEXT("PreviewPBRSpatialAlignment")) == 1.0f &&
+                UnrealMaterialInstance->K2_GetScalarParameterValue(TEXT("PreviewPBRDetailUVScale")) == 1.0f &&
+                UnrealMaterialInstance->K2_GetScalarParameterValue(TEXT("PreviewPBRHeightRatio")) > 0.0f);
     }
     TestTrue(
         TEXT("The Unreal debris profile enables dynamic-mesh shadows"),
@@ -809,8 +801,11 @@ ARedFactionClutterDebrisActor* ARedFactionClutterDebrisActor::SpawnWeaponShell(
     const float LifetimeSeconds,
     const FString& SoundSetName)
 {
-    return SpawnWeaponEjecta(SourceActor, ShellMesh, EjectTransform, LinearVelocity,
+    ARedFactionClutterDebrisActor* Shell = SpawnWeaponEjecta(SourceActor, ShellMesh, EjectTransform, LinearVelocity,
         AngularVelocityDegrees, LifetimeSeconds, 0.1f, SoundSetName);
+    if (Shell && URedFactionCasingLitterSubsystem::IsEnabled(Shell))
+        if (auto* Litter = URedFactionCasingLitterSubsystem::Find(Shell)) Litter->Track(Shell, ShellMesh.LogicalFileName);
+    return Shell;
 }
 
 ARedFactionClutterDebrisActor* ARedFactionClutterDebrisActor::SpawnWeaponEjecta(
@@ -1008,6 +1003,8 @@ void ARedFactionClutterDebrisActor::BeginPlay()
         // projectiles or other dynamic debris, or affect navigation/damage.
         ProceduralMeshComponent->SetCollisionResponseToAllChannels(ECR_Ignore);
         ProceduralMeshComponent->SetCollisionResponseToChannel(ECC_WorldStatic, ECR_Block);
+        // Something this small passes through a floor between two frames.
+        ProceduralMeshComponent->BodyInstance.bUseCCD = true;
     }
     ProceduralMeshComponent->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
     ProceduralMeshComponent->SetGenerateOverlapEvents(false);

@@ -39,6 +39,30 @@ const FRedFactionLevelPushRegion* FindRedFactionPushRegionAtPoint(
     return nullptr;
 }
 
+const FRedFactionLevelPushRegion* FindRedFactionJumpPadAtPoint(
+    const TArray<FRedFactionLevelPushRegion>& Regions, const FVector& Point)
+{
+    for (const FRedFactionLevelPushRegion& Region : Regions)
+    {
+        if ((Region.RawFlags & 0x40) && ContainsRedFactionPushRegionPoint(Region, Point)) return &Region;
+    }
+    return nullptr;
+}
+
+FVector ResolveRedFactionJumpPadVelocity(const FRedFactionLevelPushRegion& Region,
+    const FVector& Point, const bool bPlayer, const bool bGrounded)
+{
+    if ((bPlayer && (Region.RawFlags & 0x20)) || (!bGrounded && (Region.RawFlags & 0x2)))
+    {
+        return FVector::ZeroVector;
+    }
+    const FVector Direction = (Region.RawFlags & 0x10)
+        ? (Point - Region.Position).GetSafeNormal()
+        : Region.Orientation.Forward.GetSafeNormal();
+    // RF strengths are metres per second.
+    return Direction * Region.StrengthSourceUnits * 100.0f;
+}
+
 namespace NativePushRegionPrivate
 {
     float F32(double V) { return static_cast<float>(V); }

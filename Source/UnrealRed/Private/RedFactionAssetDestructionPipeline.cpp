@@ -1006,7 +1006,8 @@ bool BuildRedFactionSourceFractureState(
                 ComponentGeometry,
                 OutError,
                 true,
-                -1.0))
+                -1.0,
+                true))
         {
             OutError = FString::Printf(
                 TEXT("UnrealGeo Assets source component is unsupported: %s"),

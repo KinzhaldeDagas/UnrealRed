@@ -1,14 +1,24 @@
 #include "RedFactionBrowserPlayerController.h"
+#if WITH_DEV_AUTOMATION_TESTS
+#include "HAL/IConsoleManager.h"
+#include "RedFactionGlassPhysics.h"
+#include "RedFactionRealLevelTestFixture.h"
+#endif
 #include "Misc/ScopeExit.h"
 #include "RedFactionBrowserHUD.h"
 #include "RedFactionLocalMultiplayerSubsystem.h"
+#include "GameFramework/CharacterMovementComponent.h"
+#include "RedFactionBrowserGameMode.h"
+#include "RedFactionCaptureTheFlag.h"
 #include "RedFactionNativeMissionGlobalsSubsystem.h"
 #include "RedFactionNativeRandomSubsystem.h"
 #include "RedFactionVRSubsystem.h"
 #include "RedFactionInstallFolderPicker.h"
+#include "RedFactionMultiplayerSpawnSlots.h"
 
 #include "SRedFactionAssetBrowser.h"
 #include "SRedFactionMainMenu.h"
+#include "RedFactionSavedInstall.h"
 
 #include "Camera/PlayerCameraManager.h"
 #include "Components/DirectionalLightComponent.h"
@@ -51,18 +61,23 @@
 #include "Perception/AISense_Sight.h"
 #include "ProceduralMeshComponent.h"
 #include "RedFactionAIController.h"
+#include "RedFactionCampaign.h"
 #include "RedFactionBrowserCharacter.h"
 #include "RedFactionCorpseActor.h"
 #include "RedFactionBurnWorldSubsystem.h"
 #include "RedFactionCombatMath.h"
 #include "RedFactionGlassPipeline.h"
 #include "RedFactionImportLibrary.h"
+#include "RedFactionCreatureActor.h"
 #include "RedFactionImportedLevelActor.h"
+#include "RedFactionSecurityCameraActor.h"
 #include "RedFactionNativeConstructorRoom.h"
 #include "RedFactionImportedMeshActor.h"
 #include "RedFactionInstallSubsystem.h"
 #include "RedFactionInstallSourceSnapshot.h"
 #include "RedFactionMultiplayerState.h"
+#include "RedFactionSky.h"
+#include "RedFactionUnrealAudio.h"
 #include "RedFactionWeaponImpactDecalActor.h"
 #include "RedFactionWeaponImpactRouting.h"
 #include "RedFactionWeaponGeomod.h"
@@ -240,7 +255,8 @@ namespace
         None,
         ShowLegalLoading,
         EnterLoadedLevel,
-        ResumeMenuPanel
+        ResumeMenuPanel,
+        ShowCredits
     };
 
     ERedFactionMovieContinuation ResolveMovieContinuation(const ERedFactionMoviePurpose Purpose)
@@ -253,6 +269,8 @@ namespace
             return ERedFactionMovieContinuation::EnterLoadedLevel;
         case ERedFactionMoviePurpose::MenuTrailer:
             return ERedFactionMovieContinuation::ResumeMenuPanel;
+        case ERedFactionMoviePurpose::CampaignEnd:
+            return ERedFactionMovieContinuation::ShowCredits;
         default:
             return ERedFactionMovieContinuation::None;
         }
@@ -2097,6 +2115,8 @@ bool FRedFactionAuthoredEntityZeroRespawnsTest::RunTest(const FString& Parameter
     // while an existing list needs its own route owner, so use a real list.
     if (!TestTrue(TEXT("The base level has an authored waypoint list"), Level->ImportedLevel.WaypointLists.Num() > 0)) { return false; }
     AuthoredPatrol.WaypointListName = Level->ImportedLevel.WaypointLists[0].Name;
+    AuthoredPatrol.WaypointMethod = TEXT("Loop");
+    AuthoredPatrol.RawAIModeOption = 2;
     PlaceFixtureRow(AuthoredPatrol);
     ARedFactionBrowserPlayerController* Controller = Fixture.World->SpawnActor<ARedFactionBrowserPlayerController>();
     if (!TestNotNull(TEXT("The campaign fixture has a spawn controller"), Controller)) { return false; }
@@ -2108,7 +2128,9 @@ bool FRedFactionAuthoredEntityZeroRespawnsTest::RunTest(const FString& Parameter
     TestNotNull(TEXT("Both authored bodies are created without MP respawns"), Level->ResolveRuntimeCharacterForImportedEntity(5002));
     TestNull(TEXT("An unavailable authored class cannot bind a substitute MP body"), Level->ResolveRuntimeCharacterForImportedEntity(6003));
     TestNull(TEXT("Explicit zero-life source is rejected instead of becoming a live default-health body"), Level->ResolveRuntimeCharacterForImportedEntity(6004));
-    TestNull(TEXT("An authored patrol path cannot silently become generic preview roaming"), Level->ResolveRuntimeCharacterForImportedEntity(6005));
+    const ARedFactionBrowserCharacter* Patrol = Level->ResolveRuntimeCharacterForImportedEntity(6005);
+    if (TestNotNull(TEXT("A character with an authored patrol is created"), Patrol))
+        TestTrue(TEXT("It walks its own route"), Patrol->GetMissionOrder().Kind == ERedFactionMissionOrder::Waypoints && !Patrol->GetMissionOrder().Points.IsEmpty());
     ARedFactionBrowserCharacter* FirstActor = Level->ResolveRuntimeCharacterForImportedEntity(First.EntityUid);
     ARedFactionBrowserCharacter* SecondActor = Level->ResolveRuntimeCharacterForImportedEntity(Second.EntityUid);
     if (TestNotNull(TEXT("The high-bit authored UID resolves exactly"), FirstActor) &&
@@ -2399,6 +2421,16 @@ bool FRedFactionOriginalControlMappingsTest::RunTest(const FString& Parameters)
     TestFalse(
         TEXT("The non-retail arrow-key movement alias is absent"),
         HasAxis(TEXT("MoveForward"), EKeys::Up, 1.0f));
+    TestTrue(TEXT("A controller has its own movement"),
+        HasAxis(TEXT("PadMoveForward"), EKeys::Gamepad_LeftY, 1.0f) && HasAxis(TEXT("PadMoveRight"), EKeys::Gamepad_LeftX, 1.0f) &&
+        HasAxis(TEXT("PadTurn"), EKeys::Gamepad_RightX, 1.0f) && HasAxis(TEXT("PadLookUp"), EKeys::Gamepad_RightY, 1.0f));
+    TestTrue(TEXT("The triggers fire"), HasAction(TEXT("GeomodFire"), EKeys::Gamepad_RightTrigger) &&
+        HasAction(TEXT("AltGeomodFire"), EKeys::Gamepad_LeftTrigger));
+    TestTrue(TEXT("A, B, X and Y jump, crouch, reload and use"), HasAction(TEXT("Jump"), EKeys::Gamepad_FaceButton_Bottom) &&
+        HasAction(TEXT("PadCrouch"), EKeys::Gamepad_FaceButton_Right) && HasAction(TEXT("Reload"), EKeys::Gamepad_FaceButton_Left) &&
+        HasAction(TEXT("SceneInteract"), EKeys::Gamepad_FaceButton_Top));
+    TestTrue(TEXT("Escape and Start open the pause menu"), HasAction(TEXT("PauseMenu"), EKeys::Escape) &&
+        HasAction(TEXT("PauseMenu"), EKeys::Gamepad_Special_Right));
     TestFalse(
         TEXT("The non-retail gamepad movement alias is absent"),
         HasAxis(TEXT("MoveForward"), EKeys::Gamepad_LeftY, 1.0f));
@@ -2622,6 +2654,17 @@ bool FRedFactionDeveloperAltAIControllerRuntimeTest::RunTest(
             TEXT("The Alt AI fixture world has really begun play"),
             Fixture.World->HasBegunPlay()))
     {
+        return false;
+    }
+    // COMMON body identities need an imported level with published geometry.
+    FString InstallRoot;
+    FString LevelError;
+    auto* Install = Fixture.GameInstance->GetSubsystem<URedFactionInstallSubsystem>();
+    if (!FParse::Value(FCommandLine::Get(), TEXT("RFInstallDir="), InstallRoot) || !Install ||
+        !Install->SetRuntimeInstallRootOverride(InstallRoot, LevelError) ||
+        !RedFactionRealLevelTest::SpawnDisplacedRetailLevel(Fixture.World, LevelError))
+    {
+        AddError(TEXT("AltAIControllerRuntime requires -RFInstallDir=<retail installation>. ") + LevelError);
         return false;
     }
     Fixture.Controller =
@@ -3381,12 +3424,14 @@ void ARedFactionBrowserPlayerController::BeginPlay()
     UE_LOG(LogRedFactionBrowser, Log, TEXT("Browser player controller BeginPlay on %s"), *GetNameSafe(this));
     SetExperience(Experience);
     EnsureBrowser();
+    FRedFactionGameSettings::ApplySaved(*this);
     UpdateInputModeForMenus();
 
     if (URedFactionLocalMultiplayerSubsystem* LocalMultiplayer =
             ResolveLocalMultiplayerSubsystem(this);
         LocalMultiplayer && LocalMultiplayer->ConsumeReturnToMenuRequest())
     {
+        const FString SoloLevel = LocalMultiplayer->ConsumePendingSoloLevel();
         FString MenuError;
         if (MainMenuWidget.IsValid() &&
             MainMenuWidget->InitializeMenuFromSelectedInstall(MenuError))
@@ -3404,25 +3449,46 @@ void ARedFactionBrowserPlayerController::BeginPlay()
         {
             RestoreInstallBrowserAfterStartupFailure(MenuError);
         }
+        if (!SoloLevel.IsEmpty())
+        {
+            GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(this, [this, SoloLevel]()
+            {
+                BeginRedFactionLevel(SoloLevel);
+            }));
+        }
     }
 
-#if !UE_BUILD_SHIPPING
-    if (FParse::Param(FCommandLine::Get(), TEXT("RFAutoStart")))
+    URedFactionInstallSubsystem* InstallSubsystem = GetGameInstance()
+        ? GetGameInstance()->GetSubsystem<URedFactionInstallSubsystem>() : nullptr;
+    if (InstallSubsystem && InstallSubsystem->ConsumeStartupAutoLoad(
+            FApp::IsUnattended() || GIsAutomationTesting, FCommandLine::Get()))
     {
-        TWeakObjectPtr<ARedFactionBrowserPlayerController> WeakThis(this);
-        GetWorldTimerManager().SetTimerForNextTick([WeakThis]()
-        {
-            if (ARedFactionBrowserPlayerController* Controller = WeakThis.Get())
-            {
-                FString Error;
-                if (!Controller->StartRedFactionRuntime(Error))
-                {
-                    Controller->RestoreInstallBrowserAfterStartupFailure(Error);
-                }
-            }
-        });
+        UE_LOG(LogRedFactionBrowser, Log, TEXT("Loading the saved Red Faction folder %s."),
+            *InstallSubsystem->GetSavedInstallRoot());
+        StartRedFactionRuntimeNextTick();
+    }
+#if !UE_BUILD_SHIPPING
+    else if (FParse::Param(FCommandLine::Get(), TEXT("RFAutoStart")))
+    {
+        StartRedFactionRuntimeNextTick();
     }
 #endif
+}
+
+void ARedFactionBrowserPlayerController::StartRedFactionRuntimeNextTick()
+{
+    TWeakObjectPtr<ARedFactionBrowserPlayerController> WeakThis(this);
+    GetWorldTimerManager().SetTimerForNextTick([WeakThis]()
+    {
+        if (ARedFactionBrowserPlayerController* Controller = WeakThis.Get())
+        {
+            FString Error;
+            if (!Controller->StartRedFactionRuntime(Error))
+            {
+                Controller->RestoreInstallBrowserAfterStartupFailure(Error);
+            }
+        }
+    });
 }
 
 void ARedFactionBrowserPlayerController::SetPlayer(UPlayer* InPlayer)
@@ -3450,6 +3516,7 @@ void ARedFactionBrowserPlayerController::OnRep_PlayerState()
 
 void ARedFactionBrowserPlayerController::OnPossess(APawn* InPawn)
 {
+    LeaveSecurityMonitor();
     Super::OnPossess(InPawn);
     WeaponSelectorInputGateExpirationTimeSeconds = 0.0;
     SynchronizeRespawnLifecycleWithPawn(InPawn);
@@ -3709,6 +3776,7 @@ void ARedFactionBrowserPlayerController::AdvanceMultiplayerLifeSequence()
 
 void ARedFactionBrowserPlayerController::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+    CloseBomb();
     bMovieRuntimeEnded = true;
     ActiveMoviePurpose = ERedFactionMoviePurpose::None;
     if (AIPipelineChangedHandle.IsValid())
@@ -3809,6 +3877,13 @@ void ARedFactionBrowserPlayerController::Tick(const float DeltaTime)
     if (!TickSelf.IsValid() || IsActorBeingDestroyed()) return;
     TickPendingImportedAIStartup();
     if (!TickSelf.IsValid() || IsActorBeingDestroyed()) return;
+    if (ARedFactionImportedLevelActor* FillLevel = PendingMultiplayerFillLevel.Get();
+        FillLevel && !FillLevel->IsImportedCollisionCookPending())
+    {
+        SpawnEnemyCharactersForLevel(FillLevel);
+        if (!TickSelf.IsValid() || IsActorBeingDestroyed()) return;
+    }
+    UpdateLevelSpawnHold();
     FPlayerCorpseControllerContext CorpseTickContext;
     const bool bOwnCorpseTick = HasAuthority() && !PendingPlayerDeathBodies.IsEmpty();
     if (bOwnCorpseTick && !CorpseTickContext.Capture(this)) return;
@@ -3853,6 +3928,7 @@ void ARedFactionBrowserPlayerController::Tick(const float DeltaTime)
 void ARedFactionBrowserPlayerController::PlayerTick(const float DeltaTime)
 {
     Super::PlayerTick(DeltaTime);
+    TickSecurityMonitorView();
 
     if (IsLocalPlayerController())
     {
@@ -3861,10 +3937,12 @@ void ARedFactionBrowserPlayerController::PlayerTick(const float DeltaTime)
             TickMultiplayerLevelReadiness(ReadinessWorld->GetTimeSeconds());
             UpdateLocalMultiplayerMatchPresentation();
             TryEnterLocalMultiplayerGameplay();
+            TickMatchAnnouncer();
         }
     }
 
     if (!IsLocalPlayerController()) { return; }
+    TickPadVibration(DeltaTime);
 
     if (PendingImportedAIStartup)
     {
@@ -3876,6 +3954,7 @@ void ARedFactionBrowserPlayerController::PlayerTick(const float DeltaTime)
     {
         return;
     }
+    TickCampaign(DeltaTime);
 
     if (IsAnyMenuVisible())
     {
@@ -4293,10 +4372,35 @@ bool ARedFactionBrowserPlayerController::RespawnPreviewEnemy(
     }
 
     const FRedFactionLevelGeometry& ImportedLevel = LevelActor->ImportedLevel;
-    const int32 PreferredRespawnIndex =
-        ImportedLevel.RespawnPoints.IsValidIndex(EnemyCharacter->RequestedCharacterIndex)
+    int32 PreferredRespawnIndex =
+        !EnemyCharacter->PlaysLikeMatchBot() && ImportedLevel.RespawnPoints.IsValidIndex(EnemyCharacter->RequestedCharacterIndex)
             ? EnemyCharacter->RequestedCharacterIndex
             : FindPreferredLevelRespawnIndex(LevelActor);
+    TOptional<FVector> FreeFoot;
+    if (EnemyCharacter->PlaysLikeMatchBot())
+    {
+        // Anywhere in the level, away from everybody, and never inside a body.
+        TArray<TPair<float, int32>> Order;
+        for (int32 Index = 0; Index < ImportedLevel.RespawnPoints.Num(); ++Index)
+        {
+            const FVector& Position = ImportedLevel.RespawnPoints[Index].Position;
+            if (Position.ContainsNaN()) continue;
+            bool bCrowded = false;
+            for (TActorIterator<ARedFactionBrowserCharacter> It(GetWorld()); It && !bCrowded; ++It)
+                bCrowded = *It != EnemyCharacter && !It->IsCombatDead() && !It->IsMultiplayerCorpse() &&
+                    FVector::DistSquared(It->GetActorLocation(), Position) < FMath::Square(1000.0);
+            Order.Emplace(FMath::FRand() + (bCrowded ? 1.0f : 0.0f), Index);
+        }
+        Order.Sort([](const auto& Left, const auto& Right) { return Left.Key < Right.Key; });
+        TArray<FVector> Anchors;
+        for (const auto& Entry : Order) Anchors.Add(ImportedLevel.RespawnPoints[Entry.Value].Position);
+        const auto Slots = RedFactionMultiplayerSpawnSlots::Find(GetWorld(), Anchors, 1, EnemyCharacter);
+        if (!Slots.IsEmpty())
+        {
+            PreferredRespawnIndex = Order[Slots[0].Anchor].Value;
+            FreeFoot = Slots[0].Foot;
+        }
+    }
     if (!ImportedLevel.RespawnPoints.IsValidIndex(PreferredRespawnIndex))
     {
         UE_LOG(
@@ -4335,7 +4439,7 @@ bool ARedFactionBrowserPlayerController::RespawnPreviewEnemy(
     }
 
     const float VerticalOffset = EnemyCharacter->GetSimpleCollisionHalfHeight() + 8.0f;
-    const FVector FinalLocation = RespawnPoint.Position + FVector(0.0f, 0.0f, VerticalOffset);
+    const FVector FinalLocation = FreeFoot.Get(RespawnPoint.Position) + FVector(0.0f, 0.0f, VerticalOffset);
     EnemyCharacter->SetActorLocationAndRotation(
         FinalLocation,
         PawnRotation,
@@ -4346,9 +4450,10 @@ bool ARedFactionBrowserPlayerController::RespawnPreviewEnemy(
     EnemyCharacter->SetMultiplayerRules(LevelActor->ImportedLevel.LevelInfo.bMultiplayerLevel);
     EnemyCharacter->SetMultiplayerFallDamageEnabled(LevelActor->bFallDamage);
     EnemyCharacter->RefreshRedFactionVisual();
-    EnemyCharacter->ConfigureAsPreviewEnemy(AIPipeline);
+    EnemyCharacter->ConfigureAsPreviewEnemy(EnemyCharacter->PlaysLikeMatchBot()
+        ? URedFactionAIPipelineSubsystem::ResolveMatchBotAIPipeline(this) : AIPipeline);
     EnemyCharacter->ConfigurePreviewEnemyExploration(ImportedLevel, PreferredRespawnIndex, LevelActor);
-    EnemyCharacter->RequestedCharacterIndex = PreferredRespawnIndex;
+    if (!EnemyCharacter->PlaysLikeMatchBot()) EnemyCharacter->RequestedCharacterIndex = PreferredRespawnIndex;
 
     bool bAppliedLoadout = false;
     bool bRequiresOriginalSourceLoadout = false;
@@ -4533,7 +4638,14 @@ bool ARedFactionBrowserPlayerController::ProcessImportedLevelTransitionRequest()
     }
 
     FString Error;
-    if (!LoadLevelPreview(Request.LogicalLevelFileName, Error, true))
+    FRedFactionImportedLevelTransitionRequest Walk;
+    Walk.SourceEventUid = Request.SourceEventUid;
+    Walk.RawBooleanParameter0 = Request.RawBooleanParameter0;
+    PrepareCampaignTransition(Walk);
+    const bool bWalked = LoadLevelPreview(Request.LogicalLevelFileName, Error, true);
+    CampaignEntry = ECampaignEntry::Fresh;
+    CampaignArrival.Reset();
+    if (!bWalked)
     {
         const FRedFactionImportedLevelTransitionRetryDecision Decision =
             ResolveImportedLevelTransitionRetryDecision(
@@ -4596,6 +4708,10 @@ void ARedFactionBrowserPlayerController::SetupInputComponent()
     if (InputComponent)
     {
         InputComponent->BindAction(TEXT("ToggleBrowser"), IE_Pressed, this, &ARedFactionBrowserPlayerController::ToggleBrowser);
+        InputComponent->BindAction(TEXT("PauseMenu"), IE_Pressed, this, &ARedFactionBrowserPlayerController::TogglePauseMenu);
+        InputComponent->BindAction(TEXT("QuickSave"), IE_Pressed, this, &ARedFactionBrowserPlayerController::QuickSave);
+        InputComponent->BindAction(TEXT("QuickLoad"), IE_Pressed, this, &ARedFactionBrowserPlayerController::QuickLoad);
+        InputComponent->BindAction(TEXT("RecenterVR"), IE_Pressed, this, &ARedFactionBrowserPlayerController::RecenterVR);
         InputComponent->BindAction(TEXT("ToggleDevMenu"), IE_Pressed, this, &ARedFactionBrowserPlayerController::ToggleDevMenu);
         InputComponent->BindAction(TEXT("SceneInteract"), IE_Pressed, this, &ARedFactionBrowserPlayerController::HandleSceneInteract);
         InputComponent->BindAction(TEXT("GeomodFire"), IE_Pressed, this, &ARedFactionBrowserPlayerController::HandleGeomodFire);
@@ -4651,6 +4767,11 @@ void ARedFactionBrowserPlayerController::HandleAltGeomodFireReleased()
 
 void ARedFactionBrowserPlayerController::BeginHeldWeaponFire(const bool bAltFire)
 {
+    if (IsViewingSecurityMonitor())
+    {
+        LeaveSecurityMonitor();
+        return;
+    }
     if (PendingImportedAIStartup || IsAnyMenuVisible())
     {
         ReleaseHeldWeaponFire(bAltFire);
@@ -4667,6 +4788,12 @@ void ARedFactionBrowserPlayerController::BeginHeldWeaponFire(const bool bAltFire
     {
         ReleaseAllHeldWeaponFire();
         TryRequestPlayerRespawn(false);
+        return;
+    }
+
+    if (BrowserCharacter && BrowserCharacter->GetVehicle())
+    {
+        BrowserCharacter->HoldVehicleTrigger(bAltFire, true);
         return;
     }
 
@@ -4823,6 +4950,7 @@ void ARedFactionBrowserPlayerController::BeginHeldWeaponFire(const bool bAltFire
 void ARedFactionBrowserPlayerController::ReleaseHeldWeaponFire(const bool bAltFire)
 {
     ARedFactionBrowserCharacter* BrowserCharacter = Cast<ARedFactionBrowserCharacter>(GetPawn());
+    if (BrowserCharacter) BrowserCharacter->HoldVehicleTrigger(bAltFire, false);
     if (bAltFire && bWeaponAltLockActive &&
         !IsWeaponAltLockContextValid(WeaponAltLockLevelActor.Get(), WeaponAltLockLevelGeneration))
     {
@@ -5230,6 +5358,7 @@ bool ARedFactionBrowserPlayerController::TryRequestPlayerRespawn(const bool bByp
     {
         return false;
     }
+    if (TryReloadAfterCampaignDeath()) return true;
 
     bPlayerRespawnRequestPending = true;
     if (HasAuthority())
@@ -5480,6 +5609,11 @@ bool ARedFactionBrowserPlayerController::FindLocalMultiplayerSpawn(
     }
     OutLocation=LevelFrame.TransformPosition(Selected);
     OutRotation=LevelFrame.TransformRotation(Rotation.Quaternion()).Rotator();
+    // Retail selection may name a point a living body still stands on. A free
+    // point is returned unchanged; otherwise use connected floor beside it.
+    const TArray<RedFactionMultiplayerSpawnSlots::FSlot> Slots =
+        RedFactionMultiplayerSpawnSlots::Find(World,{OutLocation},1,IgnoreCharacter);
+    if (Slots.Num() > 0) OutLocation=Slots[0].Foot;
     if (OutLocation.ContainsNaN() || OutRotation.ContainsNaN())
     {
         OutLocation=FVector::ZeroVector;OutRotation=FRotator::ZeroRotator;
@@ -6784,6 +6918,8 @@ void ARedFactionBrowserPlayerController::HandleSceneInteractForLevel(
         return;
     }
 
+    if (TryUseSecurityMonitor(*LevelActor) || TryUseVehicle(*LevelActor)) return;
+
     FText StatusText;
     if (!LevelActor->TryUseImportedSceneInteraction(GetPawn(), LevelActor->ImportedSceneInteractionSearchDistance, StatusText))
     {
@@ -6826,6 +6962,8 @@ void ARedFactionBrowserPlayerController::HandleWeaponCategory4()
 
 void ARedFactionBrowserPlayerController::HandleHideWeapon()
 {
+    if (const auto* Rider = Cast<ARedFactionBrowserCharacter>(GetPawn()); Rider && Rider->GetVehicle()) return;
+    if (IsViewingSecurityMonitor()) return;
     if (IsAnyMenuVisible())
     {
         return;
@@ -6849,6 +6987,8 @@ void ARedFactionBrowserPlayerController::HandleHideWeapon()
 
 void ARedFactionBrowserPlayerController::HandleWeaponCycle(const int32 Direction)
 {
+    if (const auto* Rider = Cast<ARedFactionBrowserCharacter>(GetPawn()); Rider && Rider->GetVehicle()) return;
+    if (IsViewingSecurityMonitor()) return;
     if (IsAnyMenuVisible())
     {
         return;
@@ -6867,6 +7007,8 @@ void ARedFactionBrowserPlayerController::HandleWeaponCycle(const int32 Direction
 
 void ARedFactionBrowserPlayerController::HandleWeaponCategory(const int32 WeaponCategory)
 {
+    if (const auto* Rider = Cast<ARedFactionBrowserCharacter>(GetPawn()); Rider && Rider->GetVehicle()) return;
+    if (IsViewingSecurityMonitor()) return;
     if (IsAnyMenuVisible())
     {
         return;
@@ -6930,6 +7072,8 @@ void ARedFactionBrowserPlayerController::ServerConfirmWeaponSelector_Implementat
 
 void ARedFactionBrowserPlayerController::HandleReload()
 {
+    if (const auto* Rider = Cast<ARedFactionBrowserCharacter>(GetPawn()); Rider && Rider->GetVehicle()) return;
+    if (IsViewingSecurityMonitor()) return;
     if (IsAnyMenuVisible())
     {
         return;
@@ -7294,7 +7438,8 @@ bool ARedFactionBrowserPlayerController::HandleGeomodFireInternal(
                 QueryParams,
                 ViewHit);
         if (!bHasViewHit ||
-            !ViewHit.Component.IsValid())
+            !ViewHit.Component.IsValid() ||
+            LevelActor->IsSkyImpact(ViewHit))
         {
             continue;
         }
@@ -7326,6 +7471,8 @@ bool ARedFactionBrowserPlayerController::HandleGeomodFireInternal(
                 continue;
             }
 
+            URedFactionGlassPhysicsSubsystem::ReportShot(LevelActor, PiercingStart, PiercingContacts.IsEmpty()
+                ? PiercingStart + PiercingDirection * TraceDistance : FVector(PiercingContacts.Last().Hit.ImpactPoint), WeaponProfile.ImpulseStrength);
             for (const FRedFactionPiercingContact& Contact : PiercingContacts)
             {
                 ARedFactionBrowserCharacter* HitCharacter = Contact.HitCharacter;
@@ -7546,6 +7693,7 @@ bool ARedFactionBrowserPlayerController::HandleGeomodFireInternal(
             }
         }
 
+        URedFactionGlassPhysicsSubsystem::ReportShot(LevelActor, bMeleeStrike ? TraceStart : FireOrigin, FinalHit.ImpactPoint, WeaponProfile.ImpulseStrength);
         ARedFactionBrowserCharacter* HitCharacter = ResolveHitCharacter(FinalHit);
         ARedFactionImportedMeshActor* HitClutter = ResolveHitClutter(FinalHit);
         const bool bHitImportedLevel =
@@ -7827,6 +7975,20 @@ FString ARedFactionBrowserPlayerController::GetCurrentInstallRoot() const
     return InstallSubsystem ? InstallSubsystem->GetResolvedInstallRoot() : FString();
 }
 
+FString ARedFactionBrowserPlayerController::GetSavedInstallRoot() const
+{
+    const auto* Install = GetGameInstance() ? GetGameInstance()->GetSubsystem<URedFactionInstallSubsystem>() : nullptr;
+    return Install ? Install->GetSavedInstallRoot() : FString();
+}
+
+bool ARedFactionBrowserPlayerController::RememberInstallRoot(const FString& InstallRoot, FString& OutError) const
+{
+    const auto* Install = GetGameInstance() ? GetGameInstance()->GetSubsystem<URedFactionInstallSubsystem>() : nullptr;
+    if (Install) return Install->RememberInstallRoot(InstallRoot, OutError);
+    OutError = TEXT("RedFactionInstallSubsystem is unavailable.");
+    return false;
+}
+
 bool ARedFactionBrowserPlayerController::PickInstallRoot(FString& OutInstallRoot, FString& OutError) const
 {
     OutInstallRoot.Reset();
@@ -8037,12 +8199,15 @@ bool ARedFactionBrowserPlayerController::LoadLevelPreview(
     // resident terrain, architecture, and wall surface.
     PreviewActor->RoomIndex = INDEX_NONE;
     PreviewActor->bIncludeTransparent = false;
-    PreviewActor->bIncludeSkyRooms = false;
+    PreviewActor->bIncludeSkyRooms = true;
     PreviewActor->bCreateCollision = true;
     PreviewActor->bImportOnBeginPlay = false;
     PreviewActor->bEnableUnrealGeo = true;
     PreviewActor->bPartitionLargeUnrealGeoSections = true;
     ApplyDevGraphicsSettingsToLevel(PreviewActor);
+    if (const auto* Campaign = URedFactionCampaignSubsystem::Get(this))
+        PreviewActor->bOpensFromMemory = CampaignEntry != ECampaignEntry::Fresh &&
+            const_cast<URedFactionCampaignSubsystem*>(Campaign)->FindLevel(LogicalLevelFileName) != nullptr;
 
     if (!PreviewActor->ImportNow(OutError))
     {
@@ -8055,6 +8220,8 @@ bool ARedFactionBrowserPlayerController::LoadLevelPreview(
     {
         FVector StagedSpawnLocation = FVector::ZeroVector;
         FRotator StagedSpawnRotation = FRotator::ZeroRotator;
+        // Between death and the reloaded game there can be no body for a moment.
+        if (AGameModeBase* GameMode = GetPawn() ? nullptr : World->GetAuthGameMode()) GameMode->RestartPlayer(this);
         if (!GetPawn() ||
             !FindPreferredLevelSpawn(
                 PreviewActor,
@@ -8117,16 +8284,107 @@ bool ARedFactionBrowserPlayerController::LoadLevelPreview(
     {
         FramePreviewActor(PreviewActor);
     }
+    ApplyCampaignArrival(PreviewActor);
+    EnterCampaignLevel(PreviewActor);
 
     SpawnEnemyCharactersForLevel(PreviewActor);
+    if (bMovedToPlayableSpawn) HoldAtLevelSpawn(PreviewActor);
 
-    if (BrowserWidget.IsValid())
+    if (BrowserWidget.IsValid() && !(bKeepBrowserUntilSpawn && IsHeldAtLevelSpawn()))
     {
         BrowserWidget->SetVisibility(EVisibility::Collapsed);
         UpdateInputModeForMenus();
     }
 
     OutError.Reset();
+    return true;
+}
+
+void ARedFactionBrowserPlayerController::HoldAtLevelSpawn(ARedFactionImportedLevelActor* LevelActor)
+{
+    auto* Body = Cast<ACharacter>(GetPawn());
+    if (!Body || !LevelActor || !LevelActor->IsImportedCollisionCookPending()) return;
+    SpawnHoldLevel = LevelActor;
+    SpawnHoldPawn = Body;
+    SpawnHoldLocation = Body->GetActorLocation();
+    SpawnHoldDeadline = FPlatformTime::Seconds() + 30.0;
+    // Without this the player falls through a floor that has no collision yet.
+    SpawnHoldMovementMode = Body->GetCharacterMovement()->MovementMode;
+    Body->GetCharacterMovement()->StopMovementImmediately();
+    Body->GetCharacterMovement()->DisableMovement();
+}
+
+void ARedFactionBrowserPlayerController::UpdateLevelSpawnHold()
+{
+    if (SpawnHoldPawn.IsExplicitlyNull()) return;
+    auto* Level = SpawnHoldLevel.Get();
+    if (Level && SpawnHoldPawn.IsValid() && SpawnHoldPawn.Get() == GetPawn() &&
+        Level->IsImportedCollisionCookPending() && FPlatformTime::Seconds() < SpawnHoldDeadline) return;
+    ReleaseLevelSpawnHold();
+}
+
+void ARedFactionBrowserPlayerController::ReleaseLevelSpawnHold()
+{
+    auto* Body = Cast<ACharacter>(SpawnHoldPawn.Get());
+    SpawnHoldLevel.Reset();
+    SpawnHoldPawn = nullptr;
+    if (Body && Body->GetCharacterMovement()->MovementMode == MOVE_None)
+    {
+        Body->SetActorLocation(SpawnHoldLocation, false, nullptr, ETeleportType::TeleportPhysics);
+        Body->GetCharacterMovement()->SetMovementMode(SpawnHoldMovementMode == MOVE_None ? MOVE_Falling : SpawnHoldMovementMode.GetValue());
+    }
+    if (bKeepBrowserUntilSpawn)
+    {
+        bKeepBrowserUntilSpawn = false;
+        if (BrowserWidget.IsValid()) BrowserWidget->SetVisibility(EVisibility::Collapsed);
+        UpdateInputModeForMenus();
+    }
+}
+
+void ARedFactionBrowserPlayerController::StopStartupPresentation()
+{
+    // An intro that ends later would open the main menu over the level.
+    if (UWorld* World = GetWorld()) World->GetTimerManager().ClearTimer(StartupTransitionTimerHandle);
+    ActiveMoviePurpose = ERedFactionMoviePurpose::None;
+    CancelBinkOneDecode();
+    CloseMovieMediaPlayer();
+    ActiveMovieSourceGeneration = 0;
+    ActiveMovieInstallSource.Reset();
+}
+
+bool ARedFactionBrowserPlayerController::OpenLevelFromBrowser(const FString& LogicalLevelFileName, FString& OutError)
+{
+    if (IsLocalMultiplayerSession())
+    {
+        auto* Session = ResolveLocalMultiplayerSubsystem(this);
+        if (!Session || !Session->IsHosting() || Session->IsBusy())
+        {
+            OutError = TEXT("Only the host can change the level. Leave the match first.");
+            return false;
+        }
+        FRedFactionLevelGeometry Geometry;
+        if (!URedFactionImportLibrary::LoadVirtualLevel(this, LogicalLevelFileName, Geometry, OutError)) return false;
+        if (!Geometry.LevelInfo.bMultiplayerLevel || Geometry.RespawnPoints.IsEmpty())
+            return Session->LeaveGameForLevel(LogicalLevelFileName, OutError);
+        auto* Game = GetWorld()->GetAuthGameMode<ARedFactionBrowserGameMode>();
+        auto Mode = Session->GetHostOptions().MatchMode;
+        if (Mode == ERedFactionMultiplayerHUDMode::CaptureTheFlag && !ARedFactionCaptureTheFlagMatch::HasFlags(Geometry))
+            Mode = ERedFactionMultiplayerHUDMode::TeamDeathmatch;
+        if (!Game || !Game->RestartDeveloperMatch(this, Mode, OutError, LogicalLevelFileName)) return false;
+        if (BrowserWidget.IsValid()) BrowserWidget->SetVisibility(EVisibility::Collapsed);
+        UpdateInputModeForMenus();
+        return true;
+    }
+
+    bKeepBrowserUntilSpawn = true;
+    if (!LoadLevelPreview(LogicalLevelFileName, OutError))
+    {
+        bKeepBrowserUntilSpawn = false;
+        return false;
+    }
+    StopStartupPresentation();
+    bMainMenuUnderBrowser = false;
+    if (!IsHeldAtLevelSpawn()) bKeepBrowserUntilSpawn = false;
     return true;
 }
 
@@ -8798,6 +9056,14 @@ void ARedFactionBrowserPlayerController::ContinueAfterMoviePurpose(const ERedFac
     case ERedFactionMovieContinuation::EnterLoadedLevel:
         EnterLoadedRedFactionLevel();
         break;
+    case ERedFactionMovieContinuation::ShowCredits:
+        if (MainMenuWidget.IsValid())
+        {
+            MainMenuWidget->ShowCreditsPanel();
+            UpdateInputModeForMenus();
+            FocusRedFactionRuntimeWidget();
+        }
+        break;
     case ERedFactionMovieContinuation::ResumeMenuPanel:
         if (MainMenuWidget.IsValid())
         {
@@ -8956,6 +9222,7 @@ void ARedFactionBrowserPlayerController::FocusRedFactionRuntimeWidget()
 
 void ARedFactionBrowserPlayerController::BeginRedFactionLevel(const FString& LogicalLevelFileName)
 {
+    SetGamePausedByMenu(false);
     FString IntroMovieFilename;
     bool bPlayCampaignIntro = false;
     if (MainMenuWidget.IsValid())
@@ -8969,6 +9236,8 @@ void ARedFactionBrowserPlayerController::BeginRedFactionLevel(const FString& Log
     }
 
     FString Error;
+    if (auto* Globals = GetGameInstance() ? GetGameInstance()->GetSubsystem<URedFactionNativeMissionGlobalsSubsystem>() : nullptr)
+        Globals->SharedMissionGoals.Reset();
     if (!LoadLevelPreview(LogicalLevelFileName, Error))
     {
         UE_LOG(LogRedFactionBrowser, Error, TEXT("Main Menu failed to load %s: %s"), *LogicalLevelFileName, *Error);
@@ -9026,6 +9295,7 @@ void ARedFactionBrowserPlayerController::ReturnFromRedFactionMainMenu()
 
 void ARedFactionBrowserPlayerController::QuitFromRedFactionMainMenu(const bool bQuitActiveSession)
 {
+    SetGamePausedByMenu(false);
     if (bQuitActiveSession)
     {
         if (IsLocalMultiplayerSession())
@@ -9038,6 +9308,7 @@ void ARedFactionBrowserPlayerController::QuitFromRedFactionMainMenu(const bool b
             return;
         }
         ClearPreviewActor();
+        if (auto* Campaign = URedFactionCampaignSubsystem::Get(this)) Campaign->End();
         if (MainMenuWidget.IsValid())
         {
             MainMenuWidget->ShowMainMenu();
@@ -9063,7 +9334,8 @@ bool ARedFactionBrowserPlayerController::HostLocalMultiplayerGame(
     const FString& LogicalLevelFileName, const FString& PlayerName,
     const int32 Port, const int32 MaxPlayers, FString& OutError,
     const int32 BotCount, const ERedFactionMultiplayerBotSkill BotSkill,
-    const int32 FragLimit, const int32 TimeLimitMinutes)
+    const int32 FragLimit, const int32 TimeLimitMinutes,
+    const ERedFactionMultiplayerHUDMode Mode, const int32 CaptureLimit, const bool bOffline)
 {
     URedFactionLocalMultiplayerSubsystem* Session = ResolveLocalMultiplayerSubsystem(this);
     if (!IsLocalPlayerController() || !Session)
@@ -9080,6 +9352,9 @@ bool ARedFactionBrowserPlayerController::HostLocalMultiplayerGame(
     Options.BotSkill = BotSkill;
     Options.FragLimit = FragLimit;
     Options.TimeLimitMinutes = TimeLimitMinutes;
+    Options.MatchMode = Mode;
+    Options.CaptureLimit = CaptureLimit;
+    Options.bOfflinePractice = bOffline;
     return Session->HostGame(Options, OutError);
 }
 
@@ -9138,11 +9413,19 @@ void ARedFactionBrowserPlayerController::RFOriginalAIDifficulty(const int32 Choi
 }
 
 void ARedFactionBrowserPlayerController::RFHostLAN(
-    const FString& LogicalLevelFileName, const int32 Port, const int32 MaxPlayers)
+    const FString& LogicalLevelFileName, const int32 Port, const int32 MaxPlayers, const int32 GameMode)
 {
     FString Error;
     const FString PlayerName = PlayerState ? PlayerState->GetPlayerName() : TEXT("Player");
-    if (!HostLocalMultiplayerGame(LogicalLevelFileName,PlayerName,Port,MaxPlayers,Error))
+    URedFactionLocalMultiplayerSubsystem* Session = ResolveLocalMultiplayerSubsystem(this);
+    FRedFactionLocalMultiplayerHostOptions Options;
+    Options.LogicalLevelFileName = LogicalLevelFileName;
+    Options.PlayerName = PlayerName;
+    Options.Port = Port;
+    Options.MaxPlayers = MaxPlayers;
+    Options.MatchMode = GameMode == 3 ? ERedFactionMultiplayerHUDMode::CaptureTheFlag
+        : GameMode == 2 ? ERedFactionMultiplayerHUDMode::TeamDeathmatch : ERedFactionMultiplayerHUDMode::Deathmatch;
+    if (!IsLocalPlayerController() || !Session || !Session->HostGame(Options, Error))
     {
         UE_LOG(LogRedFactionBrowser, Warning, TEXT("LAN host failed: %s"), *Error);
     }
@@ -9377,11 +9660,19 @@ void ARedFactionBrowserPlayerController::ToggleBrowser()
     }
     if (bShouldShow && MainMenuWidget.IsValid())
     {
+        bMainMenuUnderBrowser = IsRedFactionMainMenuVisible();
         MainMenuWidget->StopMainMenuMusic();
         MainMenuWidget->SetVisibility(EVisibility::Collapsed);
     }
 
     BrowserWidget->SetVisibility(bShouldShow ? EVisibility::Visible : EVisibility::Collapsed);
+    if (!bShouldShow && bMainMenuUnderBrowser && MainMenuWidget.IsValid() && !HasActiveRedFactionSession())
+    {
+        // Closed without a choice: back to the menu, not into an empty world.
+        MainMenuWidget->SetVisibility(EVisibility::Visible);
+        if (ActiveMoviePurpose == ERedFactionMoviePurpose::None &&
+            !GetWorldTimerManager().IsTimerActive(StartupTransitionTimerHandle)) MainMenuWidget->ShowMainMenu();
+    }
     UpdateInputModeForMenus();
 }
 
@@ -9551,6 +9842,7 @@ void ARedFactionBrowserPlayerController::ApplyGraphicsPipelineSelection(
 void ARedFactionBrowserPlayerController::HandleGraphicsPipelineChanged(
     const ERedFactionGraphicsPipeline NewGraphicsPipeline)
 {
+    if (IsLocalPlayerController()) FRedFactionGameSettings::ApplyUnrealBrightness(NewGraphicsPipeline == ERedFactionGraphicsPipeline::Unreal);
     GraphicsPipeline = NewGraphicsPipeline;
     Experience = ResolveExperienceFromGraphicsPipeline(GraphicsPipeline);
     if (!bApplyingExperienceSelection && IsLocalPlayerController())
@@ -9972,6 +10264,12 @@ void ARedFactionBrowserPlayerController::SetHideMarkersEnabled(const bool bEnabl
         bDevHideMarkers ? TEXT("true") : TEXT("false"));
 }
 
+void ARedFactionBrowserPlayerController::SetDamageKeptToGeoRegions(const bool bKept)
+{
+    bDamageKeptToGeoRegions = bKept;
+    if (auto* LevelActor = Cast<ARedFactionImportedLevelActor>(ActivePreviewActor.Get())) LevelActor->SetDamageKeptToGeoRegions(bKept);
+}
+
 void ARedFactionBrowserPlayerController::SetVisibleGeoRegionsEnabled(
     const bool bEnabled)
 {
@@ -10158,6 +10456,7 @@ void ARedFactionBrowserPlayerController::ApplyDevGraphicsSettingsToLevel(ARedFac
     LevelActor->SetAssetDestructionPipeline(AssetDestructionPipeline);
     LevelActor->SetMarkersHidden(bDevHideMarkers);
     LevelActor->SetGeoRegionsVisible(bDevVisibleGeoRegions);
+    LevelActor->SetDamageKeptToGeoRegions(bDamageKeptToGeoRegions);
     LevelActor->SetImportedSceneInteractionsEnabled(bDevBuildImportedSceneInteractions);
     LevelActor->SetGraphicsPipeline(GraphicsPipeline);
     LevelActor->SetImportedWorldPaused(bPauseWorldExceptPlayer);
@@ -10510,6 +10809,26 @@ void ARedFactionBrowserPlayerController::EnsureBrowser()
                     .AutoWrapText(true)
                     .Text(FText::FromString(TEXT("Off uses decoded Original AI. On enables advanced Unreal combat intelligence: sight/hearing/damage memory, threat and weapon scoring, NavMesh cover/flanking with squad spacing, blast/friendly-fire safety, and projectile lead. This setting is independent of Experience and applies to live and future enemies.")))
                 ]
+                + SVerticalBox::Slot()
+                .AutoHeight()
+                .Padding(0.0f, 6.0f, 0.0f, 0.0f)
+                [
+                    SNew(SCheckBox)
+                    .IsChecked_Lambda([]()
+                    {
+                        const IConsoleVariable* Shown = IConsoleManager::Get().FindConsoleVariable(TEXT("RF.ShowPathGrid"));
+                        return Shown && Shown->GetBool() ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+                    })
+                    .OnCheckStateChanged_Lambda([](const ECheckBoxState NewState)
+                    {
+                        if (IConsoleVariable* Shown = IConsoleManager::Get().FindConsoleVariable(TEXT("RF.ShowPathGrid")))
+                            Shown->Set(NewState == ECheckBoxState::Checked, ECVF_SetByConsole);
+                    })
+                    [
+                        SNew(STextBlock)
+                        .Text(FText::FromString(TEXT("Show path grid (green: walk, orange: drop or jump pad, yellow: where characters are heading)")))
+                    ]
+                ]
             ]
             + SVerticalBox::Slot()
             .AutoHeight()
@@ -10767,6 +11086,252 @@ void ARedFactionBrowserPlayerController::EnsureBrowser()
                                 }
                             }
                         })
+                    ]
+                ]
+                + SVerticalBox::Slot()
+                .AutoHeight()
+                .Padding(0.0f, 6.0f, 0.0f, 0.0f)
+                [
+                    SNew(SCheckBox)
+                    .IsChecked_Lambda([this]()
+                    {
+                        return URedFactionGraphicsPipelineSubsystem::IsPBREnabledFor(GraphicsPipeline)
+                            ? ECheckBoxState::Checked
+                            : ECheckBoxState::Unchecked;
+                    })
+                    .OnCheckStateChanged_Lambda([this](const ECheckBoxState NewState)
+                    {
+                        if (UGameInstance* GameInstance = GetGameInstance())
+                        {
+                            if (URedFactionGraphicsPipelineSubsystem* GraphicsSubsystem =
+                                    GameInstance->GetSubsystem<URedFactionGraphicsPipelineSubsystem>())
+                            {
+                                GraphicsSubsystem->SetPBREnabled(NewState == ECheckBoxState::Checked);
+                            }
+                        }
+                    })
+                    [
+                        SNew(STextBlock)
+                        .Text(FText::FromString(TEXT("PBR materials (remembered per Experience)")))
+                    ]
+                ]
+                + SVerticalBox::Slot()
+                .AutoHeight()
+                .Padding(0.0f, 6.0f, 0.0f, 0.0f)
+                [
+                    SNew(SCheckBox)
+                    .IsEnabled_Lambda([this]()
+                    {
+                        return GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal;
+                    })
+                    .IsChecked_Lambda([]()
+                    {
+                        return URedFactionGraphicsPipelineSubsystem::IsDismembermentEnabled()
+                            ? ECheckBoxState::Checked
+                            : ECheckBoxState::Unchecked;
+                    })
+                    .OnCheckStateChanged_Lambda([this](const ECheckBoxState NewState)
+                    {
+                        if (UGameInstance* GameInstance = GetGameInstance())
+                        {
+                            if (URedFactionGraphicsPipelineSubsystem* GraphicsSubsystem =
+                                    GameInstance->GetSubsystem<URedFactionGraphicsPipelineSubsystem>())
+                            {
+                                GraphicsSubsystem->SetDismembermentEnabled(NewState == ECheckBoxState::Checked);
+                            }
+                        }
+                    })
+                    [
+                        SNew(STextBlock)
+                        .Text(FText::FromString(TEXT("Dismemberment (Unreal graphics only)")))
+                    ]
+                ]
+                + SVerticalBox::Slot()
+                .AutoHeight()
+                .Padding(0.0f, 6.0f, 0.0f, 0.0f)
+                [
+                    SNew(SCheckBox)
+                    .IsEnabled_Lambda([this]()
+                    {
+                        return GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal;
+                    })
+                    .IsChecked_Lambda([]()
+                    {
+                        return FRedFactionGameSettings::IsOn(ERedFactionSetting::UnrealAnimation)
+                            ? ECheckBoxState::Checked
+                            : ECheckBoxState::Unchecked;
+                    })
+                    .OnCheckStateChanged_Lambda([](const ECheckBoxState NewState)
+                    {
+                        FRedFactionGameSettings::Set(
+                            ERedFactionSetting::UnrealAnimation, NewState == ECheckBoxState::Checked ? 1.0f : 0.0f);
+                    })
+                    [
+                        SNew(STextBlock)
+                        .Text(FText::FromString(TEXT("Unreal animation: feet, aim, weight, hits (Unreal graphics only)")))
+                    ]
+                ]
+                + SVerticalBox::Slot()
+                .AutoHeight()
+                .Padding(0.0f, 6.0f, 0.0f, 0.0f)
+                [
+                    SNew(SCheckBox)
+                    .IsEnabled_Lambda([this]()
+                    {
+                        return GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal &&
+                            GlassPipeline == ERedFactionGlassPipeline::Unreal;
+                    })
+                    .IsChecked_Lambda([]()
+                    {
+                        return URedFactionGlassPhysicsSubsystem::IsSettingOn() ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+                    })
+                    .OnCheckStateChanged_Lambda([](const ECheckBoxState NewState)
+                    {
+                        URedFactionGlassPhysicsSubsystem::SetSetting(NewState == ECheckBoxState::Checked);
+                    })
+                    [
+                        SNew(STextBlock)
+                        .Text(FText::FromString(TEXT("Glass physics: cracks, pieces and shards (Unreal graphics only)")))
+                    ]
+                ]
+                + SVerticalBox::Slot()
+                .AutoHeight()
+                .Padding(0.0f, 6.0f, 0.0f, 0.0f)
+                [
+                    SNew(SCheckBox)
+                    .IsEnabled_Lambda([this]()
+                    {
+                        return GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal;
+                    })
+                    .IsChecked_Lambda([]()
+                    {
+                        return FRedFactionUnrealAudio::IsEnabled() ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+                    })
+                    .OnCheckStateChanged_Lambda([](const ECheckBoxState NewState)
+                    {
+                        FRedFactionUnrealAudio::SetEnabled(NewState == ECheckBoxState::Checked);
+                    })
+                    [
+                        SNew(STextBlock)
+                        .Text(FText::FromString(TEXT("Room echo, muffling walls and underwater sound (Unreal graphics only)")))
+                    ]
+                ]
+                + SVerticalBox::Slot()
+                .AutoHeight()
+                .Padding(0.0f, 6.0f, 0.0f, 0.0f)
+                [
+                    SNew(SCheckBox)
+                    .IsEnabled_Lambda([this]()
+                    {
+                        return GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal;
+                    })
+                    .IsChecked_Lambda([]()
+                    {
+                        return FRedFactionSky::IsEnabled() ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+                    })
+                    .OnCheckStateChanged_Lambda([](const ECheckBoxState NewState)
+                    {
+                        FRedFactionSky::SetEnabled(NewState == ECheckBoxState::Checked);
+                    })
+                    [
+                        SNew(STextBlock)
+                        .Text(FText::FromString(TEXT("Real sky with sun, moon and stars (Unreal graphics only)")))
+                    ]
+                ]
+                + SVerticalBox::Slot()
+                .AutoHeight()
+                .Padding(0.0f, 6.0f, 0.0f, 0.0f)
+                [
+                    SNew(SCheckBox)
+                    .IsEnabled_Lambda([this]()
+                    {
+                        return GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal;
+                    })
+                    .IsChecked_Lambda([]()
+                    {
+                        return FRedFactionSky::AreCloudsEnabled() ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+                    })
+                    .OnCheckStateChanged_Lambda([](const ECheckBoxState NewState)
+                    {
+                        FRedFactionSky::SetCloudsEnabled(NewState == ECheckBoxState::Checked);
+                    })
+                    [
+                        SNew(STextBlock)
+                        .Text(FText::FromString(TEXT("Volumetric clouds and dust")))
+                    ]
+                ]
+                + SVerticalBox::Slot()
+                .AutoHeight()
+                .Padding(0.0f, 6.0f, 0.0f, 0.0f)
+                [
+                    SNew(SCheckBox)
+                    .IsEnabled_Lambda([this]()
+                    {
+                        return GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal;
+                    })
+                    .IsChecked_Lambda([]()
+                    {
+                        return FRedFactionSky::IsCycleEnabled() ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+                    })
+                    .OnCheckStateChanged_Lambda([](const ECheckBoxState NewState)
+                    {
+                        FRedFactionSky::SetCycleEnabled(NewState == ECheckBoxState::Checked);
+                    })
+                    [
+                        SNew(STextBlock)
+                        .Text(FText::FromString(TEXT("Day and night cycle")))
+                    ]
+                ]
+                + SVerticalBox::Slot()
+                .AutoHeight()
+                .Padding(0.0f, 6.0f, 0.0f, 0.0f)
+                [
+                    SNew(STextBlock)
+                    .Text_Lambda([]()
+                    {
+                        return FText::FromString(FString::Printf(TEXT("Move the sky clock: +%.1f hours"), FRedFactionSky::ClockShift()));
+                    })
+                ]
+                + SVerticalBox::Slot()
+                .AutoHeight()
+                .Padding(0.0f, 3.0f, 0.0f, 0.0f)
+                [
+                    SNew(SBox)
+                    .WidthOverride(250.0f)
+                    [
+                        SNew(SSlider)
+                        .IsEnabled_Lambda([this]()
+                        {
+                            return GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal;
+                        })
+                        .Value_Lambda([]() { return FRedFactionSky::ClockShift() / 24.0f; })
+                        .OnValueChanged_Lambda([](const float Value) { FRedFactionSky::SetClockShift(FMath::Clamp(Value, 0.0f, 0.999f) * 24.0f); })
+                    ]
+                ]
+                + SVerticalBox::Slot()
+                .AutoHeight()
+                .Padding(0.0f, 6.0f, 0.0f, 0.0f)
+                [
+                    SNew(STextBlock)
+                    .Text_Lambda([]()
+                    {
+                        return FText::FromString(FString::Printf(TEXT("Length of a full day: %.0f minutes"), FRedFactionSky::DayMinutes()));
+                    })
+                ]
+                + SVerticalBox::Slot()
+                .AutoHeight()
+                .Padding(0.0f, 3.0f, 0.0f, 0.0f)
+                [
+                    SNew(SBox)
+                    .WidthOverride(250.0f)
+                    [
+                        SNew(SSlider)
+                        .IsEnabled_Lambda([this]()
+                        {
+                            return GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal;
+                        })
+                        .Value_Lambda([]() { return (FRedFactionSky::DayMinutes() - 1.0f) / 59.0f; })
+                        .OnValueChanged_Lambda([](const float Value) { FRedFactionSky::SetDayMinutes(1.0f + Value * 59.0f); })
                     ]
                 ]
             ]
@@ -11172,6 +11737,21 @@ void ARedFactionBrowserPlayerController::EnsureBrowser()
             .Padding(0.0f, 4.0f, 0.0f, 0.0f)
             [
                 SNew(SCheckBox)
+                .IsChecked_Lambda([this]() { return bDamageKeptToGeoRegions ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+                .OnCheckStateChanged_Lambda([this](const ECheckBoxState NewState)
+                {
+                    SetMenuSetting(ERedFactionSetting::GeoRegionDamage, NewState == ECheckBoxState::Checked ? 1.0f : 0.0f);
+                })
+                [
+                    SNew(STextBlock)
+                    .Text(FText::FromString(TEXT("Keep level damage inside GeoRegions")))
+                ]
+            ]
+            + SVerticalBox::Slot()
+            .AutoHeight()
+            .Padding(0.0f, 4.0f, 0.0f, 0.0f)
+            [
+                SNew(SCheckBox)
                 .IsChecked_Lambda([this]()
                 {
                     return bDevBuildImportedSceneInteractions ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
@@ -11187,6 +11767,22 @@ void ARedFactionBrowserPlayerController::EnsureBrowser()
                 [
                     SNew(STextBlock)
                     .Text(FText::FromString(TEXT("Scene Interactions (Doors/Ladders)")))
+                ]
+            ]
+            + SVerticalBox::Slot()
+            .AutoHeight()
+            .Padding(0.0f, 4.0f, 0.0f, 0.0f)
+            [
+                SNew(SCheckBox)
+                .ToolTipText(FText::FromString(TEXT("On: the next start loads the last Red Faction folder you picked and plays the intros into the main menu. Off: the browse panel opens first.")))
+                .IsChecked(RedFactionSavedInstall::IsAutoLoadEnabled() ? ECheckBoxState::Checked : ECheckBoxState::Unchecked)
+                .OnCheckStateChanged_Lambda([](const ECheckBoxState NewState)
+                {
+                    RedFactionSavedInstall::SetAutoLoadEnabled(NewState == ECheckBoxState::Checked);
+                })
+                [
+                    SNew(STextBlock)
+                    .Text(FText::FromString(TEXT("Auto-Load Last Red Faction Folder At Start")))
                 ]
             ]
             + SVerticalBox::Slot()
@@ -11310,6 +11906,7 @@ void ARedFactionBrowserPlayerController::ApplyMenuInputSuppression(
 void ARedFactionBrowserPlayerController::UpdateInputModeForMenus()
 {
     const bool bMenuVisible = IsAnyMenuVisible();
+    if (!IsRedFactionMainMenuVisible()) SetGamePausedByMenu(false);
 
     ApplyMenuInputSuppression(bMenuVisible);
     SetShowMouseCursor(bMenuVisible);
@@ -11318,6 +11915,8 @@ void ARedFactionBrowserPlayerController::UpdateInputModeForMenus()
 
     if (bMenuVisible)
     {
+        // A menu swallows the release of the scoreboard key.
+        bRetailMultiplayerScoreboardHeld = false;
         FInputModeGameAndUI InputMode;
         InputMode.SetHideCursorDuringCapture(false);
         InputMode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
@@ -11708,6 +12307,7 @@ void ARedFactionBrowserPlayerController::SpawnAuthoredCharactersForLevel(
     }
     TSet<int64> SeenEntityUids;
     int32 SpawnedCount = 0;
+    int32 BodyCount = 0;
     for (int32 SerializedEntityOrdinal = 0; SerializedEntityOrdinal < ImportedLevel.Entities.Num(); ++SerializedEntityOrdinal)
     {
         if (!SpawnPhaseCurrent()) return;
@@ -11721,6 +12321,14 @@ void ARedFactionBrowserPlayerController::SpawnAuthoredCharactersForLevel(
             continue;
         }
         SeenEntityUids.Add(SourceEntity.EntityUid);
+        // The level places its cameras, vehicles and creatures itself.
+        if (ARedFactionCreatureActor::IsCreatureClass(SourceEntity.ClassName) || ARedFactionVehicleActor::IsVehicleClass(SourceEntity.ClassName) ||
+            ARedFactionSecurityCameraActor::IsCameraClass(SourceEntity.ClassName)) continue;
+        if (ARedFactionImportedLevelActor::IsAuthoredBody(SourceEntity))
+        {
+            BodyCount += LevelActor->PlaceAuthoredBody(SourceEntity) ? 1 : 0;
+            continue;
+        }
         TSharedPtr<const FRedFactionNativeConstructorRoomReceipt> ConstructorRoom;
         if (bNativeImportedPhase)
         {
@@ -11896,6 +12504,8 @@ void ARedFactionBrowserPlayerController::SpawnAuthoredCharactersForLevel(
             Character->SpawnDefaultController();
         }
         if (!BodyCurrent()) return;
+        LevelActor->EquipAuthoredCharacter(SourceEntity, *Character);
+        if (!BodyCurrent()) return;
         SpawnedEnemyCharacters.Add(Character);
         ++SpawnedCount;
     }
@@ -11918,8 +12528,8 @@ void ARedFactionBrowserPlayerController::SpawnAuthoredCharactersForLevel(
     }
     else LevelActor->CompleteImportedEntityInitialization(Generation);
     UE_LOG(LogRedFactionBrowser, Log,
-        TEXT("Created %d of %d authored Red Faction entities for %s (generation=%lld); unsupported bodies were reported individually."),
-        SpawnedCount, ImportedLevel.Entities.Num(), *ImportedLevel.LogicalFileName,
+        TEXT("Created %d and laid down %d of %d authored Red Faction entities for %s (generation=%lld); unsupported bodies were reported individually."),
+        SpawnedCount, BodyCount, ImportedLevel.Entities.Num(), *ImportedLevel.LogicalFileName,
         static_cast<long long>(Generation));
 }
 
@@ -11946,20 +12556,22 @@ void ARedFactionBrowserPlayerController::SpawnEnemyCharactersForLevel(ARedFactio
     {
         return;
     }
+    if (LevelActor->IsImportedCollisionCookPending())
+    {
+        PendingMultiplayerFillLevel = LevelActor;
+        return;
+    }
 
+    // Add the default number of bots. The first preferred point
+    // belongs to the local player, including when its body is not yet there.
     const int32 PreferredRespawnIndex = FindPreferredLevelRespawnIndex(LevelActor);
-    int32 SpawnedEnemyCount = 0;
-    TSet<int32> UsedLoadoutEntityIndices;
+    TArray<FVector> Anchors;
+    TArray<int32> AnchorRespawnIndices;
+    TArray<FVector> Reserved;
     for (int32 RespawnIndex = 0; RespawnIndex < ImportedLevel.RespawnPoints.Num(); ++RespawnIndex)
     {
-        if (RespawnIndex == PreferredRespawnIndex)
-        {
-            continue;
-        }
-
         const FRedFactionRespawnPoint& RespawnPoint = ImportedLevel.RespawnPoints[RespawnIndex];
-        const FRotator SpawnRotation(0.0f, RespawnPoint.Orientation.Rotation.Yaw, 0.0f);
-        if (RespawnPoint.Position.ContainsNaN() || SpawnRotation.ContainsNaN())
+        if (RespawnPoint.Position.ContainsNaN() || RespawnPoint.Orientation.Rotation.ContainsNaN())
         {
             UE_LOG(
                 LogRedFactionBrowser,
@@ -11969,8 +12581,24 @@ void ARedFactionBrowserPlayerController::SpawnEnemyCharactersForLevel(ARedFactio
                 RespawnIndex);
             continue;
         }
+        Anchors.Add(RespawnPoint.Position);
+        AnchorRespawnIndices.Add(RespawnIndex);
+        if (RespawnIndex == PreferredRespawnIndex)
+        {
+            Reserved.Add(RespawnPoint.Position);
+        }
+    }
+    const TArray<RedFactionMultiplayerSpawnSlots::FSlot> Slots = RedFactionMultiplayerSpawnSlots::Find(
+        World, Anchors, RedFactionRetailPlayerLimits::DefaultBots, nullptr, Reserved);
 
-        FTransform SpawnTransform(SpawnRotation, RespawnPoint.Position);
+    int32 SpawnedEnemyCount = 0;
+    TSet<int32> UsedLoadoutEntityIndices;
+    for (const RedFactionMultiplayerSpawnSlots::FSlot& Slot : Slots)
+    {
+        const int32 RespawnIndex = AnchorRespawnIndices[Slot.Anchor];
+        const FRedFactionRespawnPoint& RespawnPoint = ImportedLevel.RespawnPoints[RespawnIndex];
+        const FRotator SpawnRotation(0.0f, RespawnPoint.Orientation.Rotation.Yaw, 0.0f);
+        FTransform SpawnTransform(SpawnRotation, Slot.Foot);
         ARedFactionBrowserCharacter* EnemyCharacter = World->SpawnActorDeferred<ARedFactionBrowserCharacter>(
             ARedFactionBrowserCharacter::StaticClass(),
             SpawnTransform,
@@ -11988,15 +12616,16 @@ void ARedFactionBrowserPlayerController::SpawnEnemyCharactersForLevel(ARedFactio
             continue;
         }
 
-        EnemyCharacter->RequestedCharacterIndex = RespawnIndex;
-        EnemyCharacter->bUseRandomMultiplayerCharacter = true;
+        EnemyCharacter->RequestedCharacterIndex = ARedFactionBrowserCharacter::PickUnusedMultiplayerCharacter(World);
+        EnemyCharacter->bUseRandomMultiplayerCharacter = false;
+        EnemyCharacter->ConfigureFreePlayBot();
         EnemyCharacter->SetMultiplayerRules(ImportedLevel.LevelInfo.bMultiplayerLevel);
         EnemyCharacter->SetMultiplayerFallDamageEnabled(LevelActor->bFallDamage);
-        EnemyCharacter->ConfigureAsPreviewEnemy(AIPipeline);
+        EnemyCharacter->ConfigureAsPreviewEnemy(URedFactionAIPipelineSubsystem::ResolveMatchBotAIPipeline(this));
         EnemyCharacter->Tags.AddUnique(TEXT("RedFactionEnemy"));
 
         const float VerticalOffset = EnemyCharacter->GetSimpleCollisionHalfHeight() + 8.0f;
-        SpawnTransform.SetLocation(RespawnPoint.Position + FVector(0.0f, 0.0f, VerticalOffset));
+        SpawnTransform.SetLocation(Slot.Foot + FVector(0.0f, 0.0f, VerticalOffset));
         UGameplayStatics::FinishSpawningActor(EnemyCharacter, SpawnTransform);
         if (!IsValid(EnemyCharacter))
         {
@@ -12089,9 +12718,10 @@ void ARedFactionBrowserPlayerController::SpawnEnemyCharactersForLevel(ARedFactio
     UE_LOG(
         LogRedFactionBrowser,
         Log,
-        TEXT("Spawned %d Red Faction enemy characters across %d alternate respawns for level %s."),
+        TEXT("Spawned %d of %d Red Faction bots around %d authored respawns for level %s."),
         SpawnedEnemyCount,
-        FMath::Max(ImportedLevel.RespawnPoints.Num() - (PreferredRespawnIndex != INDEX_NONE ? 1 : 0), 0),
+        RedFactionRetailPlayerLimits::DefaultBots,
+        Anchors.Num(),
         *ImportedLevel.LogicalFileName);
 }
 
@@ -12100,6 +12730,7 @@ void ARedFactionBrowserPlayerController::ClearSpawnedEnemyCharacters()
     if (++AuthoredSpawnRevision == 0) ++AuthoredSpawnRevision;
     const uint64 ClearRevision = AuthoredSpawnRevision;
     PendingImportedAIStartup.Reset();
+    PendingMultiplayerFillLevel.Reset();
     TArray<TWeakObjectPtr<ARedFactionBrowserCharacter>> TargetCharacters;
     GatherTargetRespawnCharacters(TargetCharacters);
     for (const TWeakObjectPtr<ARedFactionBrowserCharacter>& SpawnedEnemyCharacter : TargetCharacters)

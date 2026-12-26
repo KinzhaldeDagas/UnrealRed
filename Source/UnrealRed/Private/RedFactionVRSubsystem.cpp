@@ -1,6 +1,9 @@
 #include "RedFactionVRSubsystem.h"
 
+#include "DynamicRHI.h"
 #include "Engine/GameInstance.h"
+#include "Engine/World.h"
+#include "GameFramework/Pawn.h"
 #include "Engine/GameViewportClient.h"
 #include "GenericPlatform/GenericPlatformMisc.h"
 #include "HAL/FileManager.h"
@@ -8,12 +11,17 @@
 #include "HAL/PlatformTime.h"
 #include "Misc/App.h"
 #include "Misc/Base64.h"
+#include "Misc/CoreDelegates.h"
 #include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Guid.h"
 #include "Misc/Paths.h"
 #include "Misc/Parse.h"
 #include "String/LexFromString.h"
+#include "RedFactionBrowserPlayerController.h"
+#include "RedFactionGraphicsPipeline.h"
+#include "RedFactionVRGovernor.h"
+#include "RedFactionVRLink.h"
 #include "UnrealClient.h"
 #include "Widgets/SWindow.h"
 #if PLATFORM_MAC
@@ -42,6 +50,35 @@ namespace
     TAutoConsoleVariable<FString> CVarDK2VRApp(TEXT("rf.VR.DK2VRApp"), TEXT(""),
         TEXT("DK2VR.app bundle or DK2VR executable. Empty searches standard app and local DK2 project locations."));
 
+    TAutoConsoleVariable<FString> CVarDK2Player(TEXT("rf.VR.DK2Player"), TEXT(""),
+        TEXT("Folder with dk2player and libDK2Bridge.dylib. Empty searches the local DK2 project."));
+
+    // Twenty degrees to each side without a headset, in a window on the Mac.
+    bool IsPretending() { return FParse::Param(FCommandLine::Get(), TEXT("RFVRPretend")); }
+
+    bool FindDK2Player(FString& OutPlayer, FString& OutBridge)
+    {
+        FString Folder;
+        FParse::Value(FCommandLine::Get(), TEXT("RFDK2Player="), Folder);
+        if (Folder.IsEmpty()) Folder = CVarDK2Player.GetValueOnGameThread();
+        const FString Home = FPlatformMisc::GetEnvironmentVariable(TEXT("HOME"));
+        TArray<FString> Folders;
+        if (!Folder.IsEmpty()) Folders.Add(Folder);
+        else if (!Home.IsEmpty()) Folders.Add(Home / TEXT("Documents/ChatGPT/DK2/psvr-mac/.build/release"));
+        for (const FString& Place : Folders)
+        {
+            OutPlayer = FPaths::ConvertRelativePathToFull(Place / TEXT("dk2player"));
+            OutBridge = FPaths::ConvertRelativePathToFull(Place / TEXT("libDK2Bridge.dylib"));
+            if (IFileManager::Get().FileExists(*OutPlayer) && IFileManager::Get().FileExists(*OutBridge)) return true;
+        }
+        return false;
+    }
+
+    // A little more than the headset's 85 degrees, for the turn between
+    // drawing a picture and seeing it.
+    const float EyeTanHalfWidth = FMath::Tan(FMath::DegreesToRadians(95.0f / 2.0f));
+    constexpr double PictureAheadSeconds = 0.03;
+
     FString FindDK2VR()
     {
         FString Override;
@@ -67,6 +104,104 @@ namespace
         }
         return FString();
     }
+}
+
+bool URedFactionVRSubsystem::StartLinkSession(FString& OutError)
+{
+#if PLATFORM_MAC
+    FString Player, Bridge;
+    if (!FindDK2Player(Player, Bridge))
+    {
+        if (!IsPretending()) return false;   // no such player: the older app may still do
+        Player.Reset();
+    }
+    const FString File = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() /
+        FString::Printf(TEXT("DK2Link-%u"), FPlatformProcess::GetCurrentProcessId()));
+    Link = MakeShared<FRedFactionVRLink>();
+    if (!Link->Open(Bridge, File, IsPretending(), OutError)) { Link.Reset(); return false; }
+    if (!Player.IsEmpty() && !IsPretending())
+    {
+        if (!FPlatformProcess::CreatePipe(OutputRead, OutputWrite) || !FPlatformProcess::CreatePipe(InputRead, InputWrite, false))
+        {
+            CloseSession();
+            OutError = TEXT("The DK2 player could not be reached.");
+            return false;
+        }
+        Process = FPlatformProcess::CreateProc(*Player, *FString::Printf(TEXT("--game-link \"%s\""), *File), false, false, false,
+            nullptr, 0, nullptr, OutputWrite, InputRead, OutputWrite);
+        FPlatformProcess::ClosePipe(nullptr, OutputWrite); OutputWrite = nullptr;
+        FPlatformProcess::ClosePipe(InputRead, nullptr); InputRead = nullptr;
+        if (!Process.IsValid())
+        {
+            CloseSession();
+            OutError = TEXT("The DK2 player could not be started.");
+            return false;
+        }
+    }
+    bLinkSession = true;
+    ClaimVRInstance(this);
+    UnrealRedDK2::RetireSession();
+    bOwnsStereoSession = true;
+    bStereoStarted = false;
+    PoseSequence = 0;
+    StampBits = 0;
+    PlayerMessage.Reset();
+    Governor = MakeShared<FRedFactionVRGovernor>();
+    AppliedSaving = 0;
+    URedFactionGraphicsPipelineSubsystem::SetHeadsetInUse(true, 0);
+    BeginFrameHandle = FCoreDelegates::OnBeginFrame.AddUObject(this, &URedFactionVRSubsystem::BeginLinkFrame);
+    StampWidget = MakeRedFactionVRStamp([this] { return StampBits; });
+    if (UGameViewportClient* Viewport = GetGameInstance()->GetGameViewportClient())
+        Viewport->AddViewportWidgetContent(StampWidget.ToSharedRef(), 100000);
+    State = EState::Capturing;
+    Status = TEXT("VR on. Allow Screen Recording if macOS asks for it.");
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool URedFactionVRSubsystem::WantsFlatPicture() const
+{
+    // Menus, films and other cameras are shown on a screen that stands still,
+    // which is easier to read and does not make one dizzy.
+    const auto* Player = Cast<ARedFactionBrowserPlayerController>(GetGameInstance()->GetFirstLocalPlayerController());
+    return !Player || !Player->GetPawn() || Player->GetViewTarget() != Player->GetPawn() || Player->IsAnyMenuVisible();
+}
+
+// The very start of a frame: one direction for the whole picture, so the
+// player knows exactly where it was drawn for.
+void URedFactionVRSubsystem::BeginLinkFrame()
+{
+#if PLATFORM_MAC
+    if (!bLinkSession || !Link) return;
+    UGameViewportClient* Client = GetGameInstance()->GetGameViewportClient();
+    const FViewport* Viewport = Client ? Client->Viewport : nullptr;
+    const FIntPoint Pixels = Viewport ? Viewport->GetSizeXY() : FIntPoint::ZeroValue;
+    StampBits = 0;
+    if (Pixels.X < 512 || Pixels.Y <= 0) return;
+    const TSharedPtr<SWindow> Window = Client->GetWindow();
+    const float Density = Window ? FMath::Max(Window->GetDPIScaleFactor(), 0.5f) : 1.0f;
+    Link->SetContentSize(FVector2f(Pixels) / Density);
+    if (Link->ConsumeRecenter()) UnrealRedDK2::Recenter();
+
+    const FRedFactionVRLink::FPose Head = Link->Sample(PictureAheadSeconds);
+    UnrealRedDK2::SubmitPose(++PoseSequence, FPlatformTime::Cycles64(), Head.Head.X, Head.Head.Y, Head.Head.Z, Head.Head.W);
+    if (!bStereoStarted) bStereoStarted = UnrealRedDK2::EnableStereo(true);
+    const bool bFlat = WantsFlatPicture();
+    UnrealRedDK2::SetFlat(bFlat);
+    const float EyeTanHalfHeight = EyeTanHalfWidth * Pixels.Y / (Pixels.X * 0.5f);
+    UnrealRedDK2::SetEyeField(EyeTanHalfWidth, EyeTanHalfHeight);
+
+    Governor->Tick(FPlatformTime::ToMilliseconds(RHIGetGPUFrameCycles()), static_cast<float>(FApp::GetDeltaTime() * 1000.0));
+    UnrealRedDK2::SetPictureScale(FRedFactionVRGovernor::ResolveWindowShare(Pixels), Governor->GetScale(), 1.0f);
+    if (Governor->GetSaving() != AppliedSaving)
+    {
+        AppliedSaving = Governor->GetSaving();
+        URedFactionGraphicsPipelineSubsystem::SetHeadsetInUse(true, AppliedSaving);
+    }
+    if (!bFlat && bStereoStarted) StampBits = FRedFactionVRLink::StampBits(Link->AddPicture(Head.Head, EyeTanHalfWidth, EyeTanHalfHeight));
+#endif
 }
 
 bool URedFactionVRSubsystem::IsEnabled() const
@@ -95,7 +230,7 @@ FText URedFactionVRSubsystem::GetStatusText() const
 void URedFactionVRSubsystem::SetEnabled(const bool bEnabled)
 {
     if (!bEnabled) { RequestStop(); return; }
-    if (Process.IsValid() || BridgeSocket >= 0 || !CanToggle()) return;
+    if (Process.IsValid() || BridgeSocket >= 0 || bLinkSession || !CanToggle()) return;
 #if PLATFORM_MAC
     bSessionFailed = false;
     if (OtherVRInstance(this))
@@ -116,6 +251,9 @@ void URedFactionVRSubsystem::SetEnabled(const bool bEnabled)
     {
         State = EState::Failed; Status = TEXT("This viewport does not allow stereo. Run UnrealRed in a standalone game window."); return;
     }
+    FString LinkError;
+    if (StartLinkSession(LinkError)) return;
+    if (!LinkError.IsEmpty()) { State = EState::Failed; Status = LinkError; return; }
     const FString SocketPath = FPaths::Combine(FPlatformMisc::GetEnvironmentVariable(TEXT("HOME")),
         TEXT("Library/Caches/local.dk2.vr/unrealred.sock"));
     BridgeSocket = RedFactionVRSocket::Connect(TCHAR_TO_UTF8(*SocketPath));
@@ -204,6 +342,7 @@ void URedFactionVRSubsystem::RequestStop()
 #endif
     if (!Process.IsValid() && BridgeSocket < 0)
     {
+        if (bLinkSession) CloseSession();
         State = EState::Off; Status = TEXT("VR off"); return;
     }
     if (State == EState::Stopping) return;
@@ -231,6 +370,19 @@ void URedFactionVRSubsystem::ConsumeOutput()
     else
 #endif
         PendingOutput += FPlatformProcess::ReadPipe(OutputRead);
+    if (bLinkSession)
+    {
+        // Plain lines for a person; the last one says why when it ends.
+        int32 End = INDEX_NONE;
+        while (PendingOutput.FindChar(TEXT('\n'), End))
+        {
+            const FString Said = PendingOutput.Left(End).TrimStartAndEnd().Left(300);
+            PendingOutput.RightChopInline(End + 1);
+            if (!Said.IsEmpty()) PlayerMessage = Said;
+        }
+        if (PendingOutput.Len() > 16384) PendingOutput.Reset();
+        return;
+    }
     const FString Prefix = TEXT("UNREALRED_DK2VR ") + Token + TEXT(" ");
     FString Line;
     int32 Newline = INDEX_NONE;
@@ -293,6 +445,16 @@ void URedFactionVRSubsystem::ConsumeOutput()
 void URedFactionVRSubsystem::CloseSession()
 {
     ReleaseVRInstance(this);
+    FCoreDelegates::OnBeginFrame.Remove(BeginFrameHandle);
+    BeginFrameHandle.Reset();
+    if (StampWidget)
+        if (UGameViewportClient* Viewport = GetGameInstance() ? GetGameInstance()->GetGameViewportClient() : nullptr)
+            Viewport->RemoveViewportWidgetContent(StampWidget.ToSharedRef());
+    StampWidget.Reset();
+    if (bLinkSession) URedFactionGraphicsPipelineSubsystem::SetHeadsetInUse(false, 0);
+    bLinkSession = false;
+    Link.Reset();
+    Governor.Reset();
 #if PLATFORM_MAC
     if (bOwnsStereoSession) UnrealRedDK2::RetireSession();
     RedFactionVRSocket::Close(BridgeSocket);
@@ -320,10 +482,14 @@ void URedFactionVRSubsystem::Tick(float)
         const bool bExitKnown = !bAttached && FPlatformProcess::GetProcReturnCode(Process, &ReturnCode);
         ConsumeOutput();
         const bool bUnexpected = State != EState::Stopping && (bAttached || !bExitKnown || ReturnCode != 0);
+        const bool bWasLink = bLinkSession;
         CloseSession();
         if (bSessionFailed || bUnexpected)
         {
-            if (!bSessionFailed) Status = TEXT("The DK2VR connection ended. Check the headset and Screen Recording permission.");
+            if (bWasLink) Status = PlayerMessage.IsEmpty()
+                ? FString(TEXT("The DK2 player ended. Check the headset and Screen Recording permission."))
+                : TEXT("The DK2 player ended: ") + PlayerMessage;
+            else if (!bSessionFailed) Status = TEXT("The DK2VR connection ended. Check the headset and Screen Recording permission.");
             State = EState::Failed;
         }
         else { State = EState::Off; Status = TEXT("VR off"); }
@@ -335,6 +501,7 @@ void URedFactionVRSubsystem::Tick(float)
         if (!bSessionFailed) Status = TEXT("VR off");
         return;
     }
+    if (bLinkSession) return;   // BeginLinkFrame does the rest
 #if PLATFORM_MAC
     if (State != EState::Stopping && bCaptureReady && !bStereoStarted && UnrealRedDK2::HasFreshPose())
     {

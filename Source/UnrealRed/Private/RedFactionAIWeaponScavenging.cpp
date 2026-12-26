@@ -3,6 +3,7 @@
 #include "Components/SphereComponent.h"
 #include "Engine/OverlapResult.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "NavigationData.h"
 #include "NavigationPath.h"
 #include "NavigationSystem.h"
@@ -17,6 +18,18 @@ namespace
     constexpr float ScavengingObservationInterval = 0.75f;
     constexpr float ScavengingMemorySeconds = 3.0f;
     constexpr float ScavengingMaximumPath = 3000.0f;
+    // With an enemy in view a bot only takes a short detour for something good.
+    constexpr float ScavengingCombatMaximumPath = 1000.0f;
+    constexpr float ScavengingCombatMinimumGain = 0.25f;
+    // A map item stays where it is, so one that could not be reached would
+    // otherwise be chosen again at once.
+    constexpr double ScavengingFailureSeconds = 20.0;
+    // Players know where the items of a level lie. A bot in need crosses the
+    // level for one, without having seen it first.
+    constexpr float SupplyMaximumPath = 9000.0f;
+    constexpr float SupplyRetreatMaximumPath = 6000.0f;
+    constexpr float SupplyMinimumGain = 0.20f;
+    constexpr double SupplyScanSeconds = 1.5;
 }
 
 bool ARedFactionAIController::CanObserveScavengingPickup(
@@ -24,7 +37,9 @@ bool ARedFactionAIController::CanObserveScavengingPickup(
 {
     const APawn* Body = GetPawn();
     if (!Body || !IsValid(Pickup) || !GetWorld() || Pickup->GetWorld() != GetWorld() ||
-        !Pickup->IsDynamicDroppedPickup() || !Pickup->IsPickupActive() || Pickup->IsPickupPaused())
+        (!Pickup->IsDynamicDroppedPickup() &&
+            !Pickup->IsMapItemForAltAIBot(Cast<ARedFactionBrowserCharacter>(Body))) ||
+        !Pickup->IsPickupActive() || Pickup->IsPickupPaused())
     {
         return false;
     }
@@ -64,10 +79,30 @@ void ARedFactionAIController::ClearUnrealWeaponScavenging()
     ScavengingClaimant.Reset();
     ScavengingLeaseGeneration = 0;
     bScavengingArrived = false;
+    bScavengingSupplyRun = false;
     if (OwnedRequest.IsValid() && GetCurrentMoveRequestID() == OwnedRequest)
     {
         StopMovement();
     }
+}
+
+bool ARedFactionAIController::IsUnrealScavengingRouteActive() const
+{
+    return ScavengingPickup.IsValid() && ScavengingClaimant.Get() == GetPawn() &&
+        (bScavengingArrived || (ScavengingMoveId.IsValid() && GetCurrentMoveRequestID() == ScavengingMoveId));
+}
+
+bool ARedFactionAIController::GetUnrealScavengingLookPoint(FVector& OutLookPoint) const
+{
+    const APawn* Body = GetPawn();
+    if (!Body || !IsUnrealScavengingRouteActive()) { return false; }
+    const FVector Velocity = Body->GetVelocity();
+    const FVector Direction = Velocity.SizeSquared2D() > FMath::Square(50.0f)
+        ? Velocity.GetSafeNormal2D()
+        : (ScavengingObservedLocation - Body->GetActorLocation()).GetSafeNormal2D();
+    if (Direction.IsNearlyZero()) { return false; }
+    OutLookPoint = Body->GetPawnViewLocation() + Direction * 500.0f;
+    return true;
 }
 
 bool ARedFactionAIController::UpdateUnrealWeaponScavenging()
@@ -106,16 +141,45 @@ bool ARedFactionAIController::UpdateUnrealWeaponScavenging()
         return GetCurrentMoveRequestID().IsValid() && GetMoveStatus() != EPathFollowingStatus::Idle;
     };
     if (AreUnrealMovementRequestsBlocked() || AIPipeline != ERedFactionAIPipeline::Unreal || !HasAuthority() || IsActorBeingDestroyed() || !World ||
-        !Body || !Body->IsEligibleForAltAIWeaponRecovery())
+        !Body || !Body->IsEligibleForAltAIItemCollection())
     {
         ClearUnrealWeaponScavenging();
         return HasNewerLiveDecision();
     }
     const double Now = World->GetTimeSeconds();
+    const bool bEnemyInView = Body->IsAltAIItemCollectingBot() && Body->HasVisibleAltAICombatTarget();
+    const bool bCollectsMapItems = Body->IsAltAIItemCollectingBot();
+    const bool bRetreats = bCollectsMapItems && Now < RetreatUntil;
+    const bool bSupplyScan = bCollectsMapItems && Now >= NextSupplyScanTime &&
+        (bRetreats || (!bEnemyInView && Body->NeedsAltAISupplies()));
+    const float MaximumPath = bSupplyScan ? (bRetreats ? SupplyRetreatMaximumPath : SupplyMaximumPath)
+        : bEnemyInView ? ScavengingCombatMaximumPath : ScavengingMaximumPath;
+    const float MinimumGain = bSupplyScan ? SupplyMinimumGain : bEnemyInView ? ScavengingCombatMinimumGain : 0.10f;
     if (ScavengingPickup.IsValid())
     {
         ARedFactionWeaponPickupActor* Pickup = ScavengingPickup.Get();
+        const auto RememberFailure = [&]()
+        {
+            if (Pickup->IsMapItemForAltAIBot(Body)) { FailedMapItems.Add(Pickup, Now + ScavengingFailureSeconds); }
+        };
+        // Judging the item is costly, and contact collects it anyway. A bot on
+        // its way only looks at it again a few times a second.
+        if (bCollectsMapItems && Pickup->IsPickupActive() && IsUnrealScavengingRouteActive() && !bScavengingArrived &&
+            Now < NextScavengingValueTime && Now < ScavengingDeadline)
+        {
+            return true;
+        }
+        NextScavengingValueTime = Now + 0.25;
+        if (bScavengingSupplyRun && !Pickup->bRestoresLife && bEnemyInView &&
+            FVector::DistSquared(Body->GetNavAgentLocation(), Pickup->GetActorLocation()) > FMath::Square(ScavengingCombatMaximumPath))
+        {
+            // First the fight, then the rest of the way.
+            ClearUnrealWeaponScavenging();
+            NextSupplyScanTime = Now + SupplyScanSeconds;
+            return HasNewerLiveDecision();
+        }
         float Gain = 0.0f;
+        if (Now >= ScavengingDeadline) { RememberFailure(); }
         if (ScavengingClaimant.Get() != Body || Now >= ScavengingDeadline ||
             Now - ScavengingLastSeenTime > ScavengingMemorySeconds ||
             !Pickup->IsReservedByAltAI(Body, ScavengingLeaseGeneration) ||
@@ -131,7 +195,7 @@ bool ARedFactionAIController::UpdateUnrealWeaponScavenging()
         {
             NextScavengingObservationTime = Now + ScavengingObservationInterval;
             ++ScavengingLastObservationChecks;
-            if (CanObserveScavengingPickup(Pickup))
+            if (bScavengingSupplyRun ? Pickup->IsMapItemForAltAIBot(Body) : CanObserveScavengingPickup(Pickup))
             {
                 ScavengingLastSeenTime = Now;
                 uint32 RenewedGeneration = 0;
@@ -156,6 +220,7 @@ bool ARedFactionAIController::UpdateUnrealWeaponScavenging()
         }
         if (bScavengingArrived || Now - ScavengingLastProgressTime > 3.0)
         {
+            RememberFailure();
             ClearUnrealWeaponScavenging();
             return HasNewerLiveDecision();
         }
@@ -171,36 +236,74 @@ bool ARedFactionAIController::UpdateUnrealWeaponScavenging()
     {
         return HasNewerLiveDecision();
     }
-    if (Now < NextScavengingObservationTime) { return false; }
+    if (Now < NextScavengingObservationTime && !(bRetreats && bSupplyScan)) { return false; }
+    if (bSupplyScan) { NextSupplyScanTime = Now + SupplyScanSeconds; }
     NextScavengingObservationTime = Now + ScavengingObservationInterval;
 
     struct FObservedPickup
     {
         ARedFactionWeaponPickupActor* Pickup = nullptr;
         float Gain = 0;
+        float EstimatedCost = 0; // Equal for everyone who does not rank first.
         FVector Destination = FVector::ZeroVector;
     };
     TArray<FOverlapResult> Overlaps;
     FCollisionObjectQueryParams Objects(ECC_WorldDynamic);
     FCollisionQueryParams Query(SCENE_QUERY_STAT(RedFactionAIWeaponDiscovery), false, Body);
     World->OverlapMultiByObjectType(Overlaps, Body->GetActorLocation(), FQuat::Identity,
-        Objects, FCollisionShape::MakeSphere(ScavengingRadius), Query);
+        Objects, FCollisionShape::MakeSphere(FMath::Min(ScavengingRadius, MaximumPath)), Query);
+    for (auto It = FailedMapItems.CreateIterator(); It; ++It)
+    {
+        if (!It.Key().IsValid() || Now >= It.Value()) { It.RemoveCurrent(); }
+    }
     TArray<FObservedPickup> Nearby;
     TSet<ARedFactionWeaponPickupActor*> Seen;
-    for (const FOverlapResult& Overlap : Overlaps)
+    TArray<AActor*> Around;
+    for (const FOverlapResult& Overlap : Overlaps) { Around.Add(Overlap.GetActor()); }
+    if (bSupplyScan)
     {
-        ARedFactionWeaponPickupActor* Pickup = Cast<ARedFactionWeaponPickupActor>(Overlap.GetActor());
-        if (!IsValid(Pickup) || !Pickup->IsDynamicDroppedPickup() || Seen.Contains(Pickup) ||
+        const FVector Here = Body->GetNavAgentLocation();
+        const FVector ToThreat = (RetreatThreat - Here).GetSafeNormal2D();
+        if (bRetreats) { Around.Reset(); }
+        for (TActorIterator<ARedFactionWeaponPickupActor> It(World); It; ++It)
+        {
+            const FVector Offset = It->GetActorLocation() - Here;
+            if (Offset.SizeSquared() > FMath::Square(MaximumPath) || !It->IsMapItemForAltAIBot(Body)) { continue; }
+            // Nobody runs for his life past the one who shoots, or for a gun.
+            if (bRetreats && (!(It->bRestoresLife || It->bRepairsArmor) ||
+                FVector::DistSquared(It->GetActorLocation(), RetreatThreat) < FMath::Square(600.0) ||
+                FVector::DotProduct(Offset.GetSafeNormal2D(), ToThreat) > 0.5)) { continue; }
+            Around.Add(*It);
+        }
+    }
+    for (AActor* Found : Around)
+    {
+        ARedFactionWeaponPickupActor* Pickup = Cast<ARedFactionWeaponPickupActor>(Found);
+        if (!IsValid(Pickup) || Seen.Contains(Pickup) || FailedMapItems.Contains(Pickup) ||
+            (!Pickup->IsDynamicDroppedPickup() && !Pickup->IsMapItemForAltAIBot(Body)) ||
             Pickup->GetActorLocation().ContainsNaN()) { continue; }
         Seen.Add(Pickup);
         Nearby.Add({Pickup});
     }
+    const FVector Feet = Body->GetNavAgentLocation();
+    if (bCollectsMapItems)
+    {
+        // A map holds dozens of items. Drop the useless ones first and try the
+        // most promising, by straight distance, before paying for any route.
+        for (FObservedPickup& Candidate : Nearby)
+        {
+            if (!Candidate.Pickup->TryEvaluateAltAIRecovery(Body, Candidate.Gain)) { Candidate.Gain = 0.0f; }
+            Candidate.EstimatedCost = FVector::Dist(Feet, Candidate.Pickup->GetActorLocation()) / MaximumPath * 0.35f -
+                FMath::Clamp(Candidate.Gain, 0.0f, 2.0f) * 0.60f;
+        }
+        Nearby.RemoveAll([MinimumGain](const FObservedPickup& Candidate) { return !(Candidate.Gain >= MinimumGain); });
+    }
     Nearby.Sort([](const FObservedPickup& A, const FObservedPickup& B)
     {
-        return A.Pickup->GetUniqueID() < B.Pickup->GetUniqueID();
+        return A.EstimatedCost != B.EstimatedCost ? A.EstimatedCost < B.EstimatedCost
+            : A.Pickup->GetUniqueID() < B.Pickup->GetUniqueID();
     });
     UNavigationSystemV1* Navigation = UNavigationSystemV1::GetCurrent(World);
-    const FVector Feet = Body->GetNavAgentLocation();
     const ANavigationData* NavData = Navigation ? Navigation->GetNavDataForProps(Body->GetNavAgentPropertiesRef(), Feet) : nullptr;
     if (!NavData) { return false; }
     const FSharedConstNavQueryFilter Filter = UNavigationQueryFilter::GetQueryFilter(*NavData, this, GetDefaultNavigationFilterClass());
@@ -212,10 +315,15 @@ bool ARedFactionAIController::UpdateUnrealWeaponScavenging()
     {
         return Candidate.Pickup->GetUniqueID() > ScavengingScanCursor;
     });
-    if (StartIndex == INDEX_NONE) { StartIndex = 0; }
+    if (StartIndex == INDEX_NONE || bCollectsMapItems) { StartIndex = 0; }
+    const int32 MaximumRoutes = bCollectsMapItems ? 2 : 4;
+    const auto RememberUnreachable = [&](ARedFactionWeaponPickupActor* Pickup)
+    {
+        if (Pickup->IsMapItemForAltAIBot(Body)) { FailedMapItems.Add(Pickup, Now + ScavengingFailureSeconds); }
+    };
     TArray<FRedFactionAltAIScavengeCandidate> Candidates;
     for (int32 Offset = 0; Offset < Nearby.Num() &&
-        ScavengingLastObservationChecks < 16 && ScavengingLastRouteAttempts < 4; ++Offset)
+        ScavengingLastObservationChecks < 16 && ScavengingLastRouteAttempts < MaximumRoutes; ++Offset)
     {
         const int32 Index = (StartIndex + Offset) % Nearby.Num();
         FObservedPickup& Candidate = Nearby[Index];
@@ -223,16 +331,17 @@ bool ARedFactionAIController::UpdateUnrealWeaponScavenging()
         ++ScavengingLastObservationChecks;
         // Every attempt uses a fresh eye observation before inventory or path
         // admission. The cursor never makes a remembered actor collectible.
-        if (!CanObserveScavengingPickup(Candidate.Pickup) ||
+        const bool bKnownPlace = bSupplyScan && Candidate.Pickup->IsMapItemForAltAIBot(Body);
+        if ((!bKnownPlace && !CanObserveScavengingPickup(Candidate.Pickup)) ||
             !Candidate.Pickup->TryEvaluateAltAIRecovery(Body, Candidate.Gain) ||
-            !FMath::IsFinite(Candidate.Gain) || Candidate.Gain < 0.10f)
+            !FMath::IsFinite(Candidate.Gain) || Candidate.Gain < MinimumGain)
         {
             continue;
         }
         ++ScavengingLastRouteAttempts;
         FNavLocation Projected;
         if (!Navigation->ProjectPointToNavigation(Candidate.Pickup->GetActorLocation(), Projected,
-            FVector(80, 80, 180), NavData, Filter)) { continue; }
+            FVector(80, 80, 180), NavData, Filter)) { RememberUnreachable(Candidate.Pickup); continue; }
         // A reached goal needs no route. Recast can return only one point
         // here, which UNavigationPath considers invalid despite no travel being
         // required. Final collection still requires real contact and visibility.
@@ -249,7 +358,7 @@ bool ARedFactionAIController::UpdateUnrealWeaponScavenging()
         {
             UNavigationPath* Path = UNavigationSystemV1::FindPathToLocationSynchronously(
                 World, Feet, Projected.Location, this, GetDefaultNavigationFilterClass());
-            if (!Path || !Path->IsValid() || Path->IsPartial()) { continue; }
+            if (!Path || !Path->IsValid() || Path->IsPartial()) { RememberUnreachable(Candidate.Pickup); continue; }
             PathLength = Path->GetPathLength();
         }
         Candidate.Destination = Projected.Location;
@@ -261,7 +370,7 @@ bool ARedFactionAIController::UpdateUnrealWeaponScavenging()
         Score.bEligible = true;
     }
     const int32 Selected = FRedFactionAltAIScavengeSelection::Select(
-        Candidates, ScavengingMaximumPath, ScavengingMemorySeconds).StableIdentifier;
+        Candidates, MaximumPath, ScavengingMemorySeconds).StableIdentifier;
     if (!Nearby.IsValidIndex(Selected)) { return false; }
     FObservedPickup& Choice = Nearby[Selected];
     uint32 Generation = 0;
@@ -300,7 +409,8 @@ bool ARedFactionAIController::UpdateUnrealWeaponScavenging()
             (!GetCurrentMoveRequestID().IsValid() || GetCurrentMoveRequestID() == BeforeClear);
     };
     if (!ClearOtherDecision([this]() { ClearUnrealInvestigation(); }) ||
-        !ClearOtherDecision([this]() { ClearUnrealCoverMove(); }))
+        !ClearOtherDecision([this]() { ClearUnrealCoverMove(); }) ||
+        !ClearOtherDecision([this]() { ClearUnrealSearch(); }))
     {
         ReleaseProvisionalLease();
         return HasNewerLiveDecision();
@@ -328,7 +438,8 @@ bool ARedFactionAIController::UpdateUnrealWeaponScavenging()
     ScavengingObservedLocation = ObservedLocation;
     ScavengingProgressLocation = Feet;
     ScavengingLastProgressTime = ScavengingLastSeenTime = Now;
-    ScavengingDeadline = Now + 12.0;
+    bScavengingSupplyRun = bSupplyScan && Choice.Pickup->IsMapItemForAltAIBot(Body);
+    ScavengingDeadline = Now + (bScavengingSupplyRun ? 28.0 : 12.0);
     // Location ownership prevents an unseen relocation from silently steering AI.
     FAIMoveRequest MoveRequest(Destination);
     MoveRequest.SetAcceptanceRadius(0.0f);

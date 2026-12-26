@@ -527,7 +527,8 @@ bool ValidateRedFactionUnrealGeoDetachedSolidGeometry(
     FUnrealGeoValidatedDetachedSolid& OutGeometry,
     FString& OutError,
     const bool bBuildCollisionGeometry,
-    const double MinimumNormalWindingDot)
+    const double MinimumNormalWindingDot,
+    const bool bOnlyWithKernel)
 {
     OutGeometry = FUnrealGeoValidatedDetachedSolid();
     if (Sections.IsEmpty() ||
@@ -810,7 +811,7 @@ bool ValidateRedFactionUnrealGeoDetachedSolidGeometry(
             OutGeometry.InteriorKernelPoint = KernelPoint;
             OutGeometry.bHasInteriorKernelPoint = true;
         }
-        else
+        else if (!bOnlyWithKernel)
         {
             FString DecompositionReason;
             if (!BuildVerifiedGeneralConvexDecomposition(

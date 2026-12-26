@@ -287,6 +287,30 @@ bool FRedFactionMovingGeometryWorldLifecycleTest::RunTest(const FString& Paramet
     const auto* Body = Mesh->GetBodySetup(); const FTransform BeforeRefresh = Mesh->GetRelativeTransform();
     if (!TestTrue(TEXT("Live graphics refresh"), Actor->RefreshMaterials(ERedFactionGraphicsPipeline::Unreal, Error))) AddError(Error);
     TestTrue(TEXT("Graphics switch preserves collision body"), Mesh->GetBodySetup() == Body);
+    {
+        FRedFactionMeshSection Baked; Baked.Positions = {FVector::ZeroVector}; Baked.VertexColors = {FColor(90, 90, 90)};
+        FRedFactionMeshSection Bare; Bare.Positions = {FVector::ZeroVector};
+        using AMover = ARedFactionMovingGeometryActor;
+        TestTrue(TEXT("Baked doors are shielded in Original"), AMover::IsShieldedFromCompatibilityLights({Baked}, ERedFactionGraphicsPipeline::Original));
+        TestFalse(TEXT("Baked doors stay lit in Unreal"), AMover::IsShieldedFromCompatibilityLights({Baked}, ERedFactionGraphicsPipeline::Unreal));
+        TestFalse(TEXT("Doors without baked light still need lights"), AMover::IsShieldedFromCompatibilityLights({Bare}, ERedFactionGraphicsPipeline::Original));
+        auto LitLevel = MakeWorldGeometry();
+        auto& Light = LitLevel.Lightmaps.AddDefaulted_GetRef();
+        Light.LightmapIndex = 0; Light.Width = Light.Height = 8; Light.RgbPixels.Init(90, 8 * 8 * 3);
+        auto& LitSolid = LitLevel.MovingSolids[0];
+        auto& Binding = LitSolid.LightmapBindings.AddDefaulted_GetRef();
+        Binding.BindingIndex = Binding.LightmapIndex = Binding.FaceIndex = 0;
+        LitSolid.Faces[0].LightmapDescriptorIndex = 0; LitSolid.Faces[0].RawUV1 = LitSolid.Faces[0].RawUV0;
+        auto* Door = Fixture.World->SpawnActor<AMover>();
+        if (!TestTrue(TEXT("Baked door builds"), Door->Initialize(LitLevel, false, ERedFactionGraphicsPipeline::Unreal, Error))) { AddError(Error); return false; }
+        const FLightingChannels& Channels = Door->FindSolid(301)->LightingChannels;
+        TestTrue(TEXT("Unreal door sits on the lit channel"), Channels.bChannel0 && !Channels.bChannel1);
+        if (!Door->RefreshMaterials(ERedFactionGraphicsPipeline::Original, Error)) AddError(Error);
+        TestTrue(TEXT("Switching to Original leaves the lit channel"), !Channels.bChannel0 && Channels.bChannel1);
+        if (!Door->RefreshMaterials(ERedFactionGraphicsPipeline::Unreal, Error)) AddError(Error);
+        TestTrue(TEXT("Switching back restores the lit channel"), Channels.bChannel0 && !Channels.bChannel1);
+        Door->Destroy();
+    }
     TestTrue(TEXT("Graphics switch preserves movement pose"), Mesh->GetRelativeTransform().Equals(BeforeRefresh));
     TestTrue(TEXT("Graphics switch preserves progress"), FMath::IsNearlyEqual(Actor->FindMover(101)->ElapsedSeconds, 0.5f));
     Actor->SetImportedWorldPaused(true); Actor->AdvanceMotion(5);
@@ -482,6 +506,9 @@ bool FRedFactionMoverEffectDeliveryTest::RunTest(const FString& Parameters)
     Level->ImportedLevel.MovingGroups[0].Keys[0].RawIntegerParameters[1] = 701;
     Level->ImportedLevel.MovingGroups[0].Keys[1].RawIntegerParameters[0] = 801;
     Level->AppliedImportedLevelDescriptor = Level->BuildImportedLevelDescriptor(1);
+    // Native item construction needs a live, published level.
+    Level->bImportedLevelReadyForNetworkGameplay = Level->bRuntimeGeometryPublished = true;
+    Level->RuntimeGeometryLevelGeneration = 1;
     auto& Event = Level->ImportedLevel.Events.AddDefaulted_GetRef();
     Event.EventUid = 801; Event.Kind = ERedFactionLevelEventKind::Message; Event.TypeName = TEXT("Message");
     Event.RawFloatParameter0 = -1; Event.ResolvedMessageText = TEXT("Lift arrived");
@@ -1229,6 +1256,7 @@ bool FRedFactionMissionUnHideTest::RunTest(const FString& Parameters)
     Pickup->SetOwner(Level); Pickup->ConfigureImportedPickup(0,702);
     Pickup->SetMoverPickupEnabled(false);
     Level->SpawnedWeaponPickups.Add(Pickup);
+    Level->InitializeRuntimePickupStates();
     auto* Character = Fixture.World->SpawnActor<ARedFactionBrowserCharacter>();
     Character->ConfigureAsPreviewEnemy(ERedFactionAIPipeline::Original); Character->ConfigureOriginalAIFromSourceEntity(Source);
     Character->bLifeInitialized = true; Character->MaximumLife = Character->CurrentLife = 100; Character->CurrentArmor = 0;

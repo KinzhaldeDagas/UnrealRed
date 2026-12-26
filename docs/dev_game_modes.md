@@ -10,7 +10,8 @@ The developer menu scrolls within the viewport so these controls remain usable
 alongside the other developer options.
 
 On an ordinary standalone multiplayer RFL, enabling a scored mode starts an
-offline match in the same game process with three normal-skill bots. This uses
+offline match in the same game process with 7 normal-skill bots (see **Initial
+bot fill** below). This uses
 the existing multiplayer lifecycle without a listen option or network driver.
 The initial transition uses world travel; subsequent mode changes and restarts
 use the existing imported-level generation/readiness protocol. On a LAN host,
@@ -83,7 +84,7 @@ longer consume the configured human player slots. The integer field accepts
 counts up to the engine integer representation. Applying a count reloads the
 round; reduced counts retire surplus bodies/controllers, increased counts reuse
 existing identities and add the missing RF multiplayer bots in batches of eight
-per tick. Offline matches use the selected count instead of a fixed three.
+per tick. Offline matches use the selected count, which defaults to 7.
 These are the existing RF multiplayer bot controllers with their existing RF
 body/loadout/respawn and combat adapter, not new native Original AI parity.
 Console equivalent: `RFBotCount <count>`. A plain level stores the selection for
@@ -93,3 +94,23 @@ Bot count validation: Mac Development build `Game_BotCount_20261218_02` passed.
 The extended headless probe passed 3 → 40 → 0 → 3, including exact bot
 controller/roster counts after each restart, in 14.44 seconds. See
 `Saved/BuildLogs/DevGameModes_20261218/bot_count_validation.json`.
+
+## Initial bot fill
+
+A new multiplayer level starts with 7 bots plus the player, 8 in total. PC Red
+Faction has no bots, so the number is a project choice. The retail player maximum
+is 32: the create-game selector table at **0x661EF8** ends there and
+`dedicated_server.txt` allows 2 to 32. `DefaultBots` and the maximum are in
+`RedFactionRetailPlayerLimits.h`.
+
+This applies to a directly loaded multiplayer RFL (preview bots) and is the
+default for the LAN host form, `RFHostLAN`, and the developer bot count. A host
+can still choose another count. Campaign RFLs keep their authored characters.
+
+Retail levels can author fewer respawns than a host asks for (8 on dm02).
+`RedFactionMultiplayerSpawnSlots` keeps each authored point when free and places
+the rest on connected floor beside them. A directly loaded level waits for its
+collision to cook before placing anyone.
+
+Tests: `UnrealRed.Multiplayer.Fill.DirectLoad` and `.OfflineMatch`, run with
+`-RFInstallDir="<install>"`.

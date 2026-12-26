@@ -6,12 +6,15 @@
 #include "RedFactionOriginalAIGoto.h"
 #include "RedFactionMultiplayerBotSkill.h"
 #include "RedFactionImportTypes.h"
+#include "RedFactionLimbCut.h"
+#include "RedFactionUnrealPose.h"
 #include "ProceduralMeshComponent.h"
 
 #include <initializer_list>
 
 #include "RedFactionTriggerGeometry.h"
 #include "RedFactionShadowReceiverState.h"
+#include "RedFactionMissionOrder.h"
 #include "RedFactionBrowserCharacter.generated.h"
 
 class UCameraComponent;
@@ -572,6 +575,13 @@ struct FRedFactionCorpsePresentationSnapshot
     UPROPERTY()
     bool bRagdollImpulseRadial = false;
 
+    // How many body parts this hit takes off, counted from the wound outwards.
+    // With SeverTears set, a hit on the trunk takes them too. Decided by
+    // authority, so that every peer cuts alike.
+    static constexpr uint8 SeverTears = 0x80;
+    UPROPERTY()
+    uint8 RagdollImpulseSeverCount = 0;
+
     UPROPERTY()
     FString DeathActionKey;
 
@@ -651,6 +661,8 @@ struct FRedFactionFpgunActionRecord
     ERedFactionFpgunActionRoute Route = ERedFactionFpgunActionRoute::DirectV3m;
     bool bFrozenAtEnd = false;
 };
+
+struct FRedFactionMuzzlePose;
 
 struct FRedFactionWeaponRuntimeProfile
 {
@@ -953,6 +965,10 @@ struct FRedFactionCharacterMetadata
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
     bool bNanoShieldEntityClass = false;
 
+    // entity.tbl $Material "flesh": bleeds and can lose limbs.
+    UPROPERTY()
+    bool bFleshEntityClass = false;
+
     // Native ignore_fire suppresses the successful ignition's AI panic request;
     // it does not make allocation or fire damage immune.
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
@@ -1137,6 +1153,21 @@ public:
     bool ApplyDecodedOriginalAIAlarmActivation(FString& OutError);
 
     bool IsEligibleForAltAIWeaponRecovery() const;
+    // LAN bots also use the items placed in the map, and collect while
+    // fighting. Campaign characters leave those to the player.
+    bool IsAltAIItemCollectingBot() const;
+    // Hurt, or short of guns: worth crossing the level for an item.
+    bool NeedsAltAISupplies() const;
+    ERedFactionMultiplayerBotSkill GetMatchBotSkill() const { return LocalMultiplayerBotSkill; }
+    const FVector& GetAltAICombatTargetLocation() const { return PreviewEnemyCombatTargetLocation; }
+    APawn* GetAltAICombatTarget() const { return PreviewEnemyCombatTargetPawn.Get(); }
+    bool IsEligibleForAltAIItemCollection() const
+    {
+        return IsAltAIItemCollectingBot() || IsEligibleForAltAIWeaponRecovery();
+    }
+    bool HasVisibleAltAICombatTarget() const { return bPreviewEnemyHasCombatTarget && bPreviewEnemyCombatHasLineOfSight; }
+    bool TryEvaluateAltAIMapItem(const class ARedFactionWeaponPickupActor& Pickup, float& OutUtilityGain) const;
+    bool AcquireAltAIMapItem(const class ARedFactionWeaponPickupActor& Pickup, FString& OutError);
     ARedFactionImportedLevelActor* GetAltAIWeaponRecoveryLevel() const;
     bool TryEvaluateAltAIWeaponRecovery(const FString& WeaponName, const FString& ItemClassName,
         int32 PickupCount, float& OutUtilityGain) const;
@@ -1148,6 +1179,10 @@ public:
 
     UFUNCTION(BlueprintCallable, Category="Red Faction|Player")
     bool AcquireArmorRepairPickup(int32 PickupCount, FString& OutError);
+
+    /** Pushes and cuts a dead body without touching its RF life. Unreal look only. */
+    void ShoveUnrealCorpse(float Damage, const FString& DamageTypeName, AActor* DamageSource,
+        const FRedFactionDecodedDamageContext& DamageContext);
 
     bool ApplyWeaponLoadout(
         const FString& PrimaryWeapon,
@@ -1248,6 +1283,9 @@ public:
         return bDeveloperInfiniteAmmoEnabled;
     }
     void SetDeveloperNoClipEnabled(bool bEnabled);
+    // Jump held: swims upward and leaps out at the surface.
+    bool bSwimAscendHeld = false;
+
     bool IsDeveloperNoClipEnabled() const
     {
         return bDeveloperNoClipEnabled;
@@ -1259,6 +1297,8 @@ public:
         return SuccessfulDrillerGeomodContactCount;
     }
     bool GetEquippedWeaponFireTransform(bool bAltFire, FTransform& OutWorldTransform, FString& OutAnchorName) const;
+    // False while the gun shows no flash: silenced, a melee weapon, or dead.
+    bool CaptureMuzzlePose(bool bAltFire, FRedFactionMuzzlePose& OutPose) const;
     void GetEquippedWeaponRuntimeProfile(bool bAltFire, FRedFactionWeaponRuntimeProfile& OutProfile) const;
     void GetRetailHUDStatusSnapshot(FRedFactionHUDStatusSnapshot& OutSnapshot) const;
     bool SetRetailHUDScreenTint(const FColor& NewColor, int32 NewAlpha);
@@ -1274,6 +1314,51 @@ public:
         bool bNativeArg3, FString& OutError);
     FRedFactionSpeechResult StopDecodedEntitySpeechVoice();
     void SetMissionDamageProtected(bool bProtected);
+    // Orders and effects of level events
+    // (RedFactionBrowserCharacterMissionOrder.cpp).
+    void GiveMissionOrder(FRedFactionMissionOrder&& Order);
+    // The route a level gives a character from the start. It never replaces another order.
+    void StartAuthoredRoute(FRedFactionMissionOrder&& Order);
+    // Something from clutter.tbl that a level puts into a hand.
+    void HoldAuthoredItem(bool bRight, const FString& MeshFileName);
+    // Somebody who already lies dead when the level starts.
+    static ARedFactionBrowserCharacter* SpawnAuthoredBody(class ARedFactionImportedLevelActor& Level,
+        const FRedFactionLevelEntity& Source, FString& OutError);
+    bool IsPlacedByLevel() const { return bPlacedByLevel; }
+    void SetPlacedBodyInactive(bool bInactive);
+    const FString& GetAuthoredSkin() const { return RequestedAuthoredSkin; }
+    // Where a stolen flag is carried, in world space.
+    bool GetFlagAttachTransform(FTransform& OutWorldTransform) const;
+    // A camera that this guard watches has seen the target.
+    bool ReceiveSecurityCameraAlert(APawn* Target);
+    void ClearMissionOrder();
+    const FRedFactionMissionOrder& GetMissionOrder() const { return MissionOrder; }
+    void FireMissionShot(bool bAltFire);
+    void ApplyMissionHealth(float LifeChange, float ArmorChange);
+    // The body and guns of the player in a saved game.
+    void CapturePlayerMemory(struct FRedFactionPlayerMemory& OutMemory) const;
+    bool RestorePlayerMemory(const struct FRedFactionPlayerMemory& Memory, FString& OutError);
+    class ARedFactionVehicleActor* GetVehicle() const { return RiddenVehicle.Get(); }
+    bool EnterVehicle(class ARedFactionVehicleActor& Vehicle);
+    // Fails when there is no room to get out, unless forced.
+    bool LeaveVehicle(bool bForced);
+    void HoldVehicleTrigger(const bool bSecondary, const bool bHeld) { bVehicleTrigger[bSecondary ? 1 : 0] = bHeld; }
+    bool MaySwimNow() const;
+    // A character of a level the player was in before.
+    float GetLifePoints() const { return CurrentLife; }
+    float GetArmorPoints() const { return CurrentArmor; }
+    void RestoreVitals(float Life, float Armor);
+    // Seats, shields and disguises; RedFactionBrowserCharacterMissionState.cpp.
+    void SitInVehicle(class ARedFactionVehicleActor* Vehicle);
+    bool IsSeatedAsCrew() const { return SeatVehicle.IsValid(); }
+    void SetMissionShield(bool bOn);
+    bool HasMissionShield() const { return bMissionShield; }
+    // An empty name is the player's own clothes and guns.
+    void WearUndercover(const FString& EntityClass, bool bFromEvent);
+    const FString& GetUndercoverClass() const { return UndercoverClass; }
+    void RestoreUndercover(const struct FRedFactionPlayerMemory& Memory);
+    void StripMissionWeapons();
+    void StartMissionCameraShake(float Amplitude, float DurationSeconds);
     bool IsMissionDamageProtected() const { return bMissionDamageProtected; }
     bool SetMissionInactive(bool bInactive);
     bool IsMissionInactive() const { return bMissionInactive; }
@@ -1327,6 +1412,13 @@ public:
         ERedFactionAIPipeline NewAIPipeline = ERedFactionAIPipeline::Original);
     void ConfigureLocalMultiplayerBotSkill(ERedFactionMultiplayerBotSkill Skill);
     bool IsLocalMultiplayerBot() const { return bLocalMultiplayerBot; }
+    // Bots of a multiplayer level opened without a match. They play like match
+    // bots: the whole level is theirs, and so are its items.
+    void ConfigureFreePlayBot();
+    bool IsFreePlayBot() const { return bFreePlayBot; }
+    bool PlaysLikeMatchBot() const { return bLocalMultiplayerBot || bFreePlayBot; }
+    // A random character of pc_multi.tbl that nobody in this world has yet.
+    static int32 PickUnusedMultiplayerCharacter(const UWorld* World, const APlayerState* Ignore = nullptr);
     ERedFactionMultiplayerBotSkill GetLocalMultiplayerBotSkill() const
     {
         return LocalMultiplayerBotSkill;
@@ -1437,6 +1529,10 @@ public:
             bLifeInitialized && (bNativeInventoryMode || CurrentLife > 0.0f) && !IsCombatDead() &&
             !bPreviewWorldPaused && !bRuntimeMemoryReleased && !bMultiplayerCorpsePresentation;
     }
+    // Same faction in a campaign level, or same team in Team Deathmatch.
+    bool IsAltAISquadMate(const ARedFactionBrowserCharacter* Other) const;
+    bool IsInSameLevelRoom(const ARedFactionBrowserCharacter* Other) const;
+    bool IsHostileToPlayersByFaction() const;
     bool GetAltAITacticalDestination(FVector& OutDestination) const
     {
         OutDestination = PreviewEnemyAltAITacticalDestination;
@@ -1467,6 +1563,8 @@ public:
     {
         return bEquippedWeaponScannerActive;
     }
+    // How much slower the view turns through a scope or scanner.
+    float GetWeaponLookScale() const;
     float GetEquippedWeaponZoomFactor() const
     {
         return EquippedWeaponZoomFactor;
@@ -1483,6 +1581,7 @@ public:
         float SweptRadius,
         FHitResult& OutHit) const;
     TConstArrayView<FRedFactionTriggerMotionSegment> GetImportedTriggerMotionSegments() const;
+    void MarkImportedTriggerMotionScanned() { bImportedTriggerMotionScanned = true; }
     UFUNCTION()
     void CaptureImportedTriggerMovement(float DeltaSeconds, FVector OldLocation, FVector OldVelocity);
     void NotifyPrimaryFire(bool bAltFire = false, bool bBurstContinuation = false);
@@ -1507,6 +1606,7 @@ protected:
     virtual void CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult) override;
     virtual void Tick(float DeltaSeconds) override;
     virtual void Landed(const FHitResult& Hit) override;
+    virtual void OnJumped_Implementation() override;
     virtual void OnStartCrouch(float HalfHeightAdjust, float ScaledHalfHeightAdjust) override;
     virtual void OnEndCrouch(float HalfHeightAdjust, float ScaledHalfHeightAdjust) override;
     virtual void SetupPlayerInputComponent(UInputComponent* PlayerInputComponent) override;
@@ -1541,6 +1641,7 @@ private:
     bool ActivateUnrealRagdoll();
     void DeactivateUnrealRagdoll(bool bRestoreOriginalAnimation);
     void UpdateUnrealRagdollVisual();
+    void SettleUnrealRagdoll(float DeltaSeconds);
     void ApplyUnrealRagdollPoseToVisualMesh();
     void ApplyUnrealRagdollImpulse(
         const FVector& WorldPoint,
@@ -1548,6 +1649,32 @@ private:
         float Strength,
         bool bRadial);
     void ApplyReplicatedUnrealRagdollImpulse();
+    // Dismemberment and blood (RedFactionBrowserCharacterGore.cpp).
+    uint8 ResolveUnrealSeverCount(const FString& DamageTypeName, float Damage, const AActor* DamageSource,
+        const FRedFactionDecodedDamageContext& DamageContext, bool bDeadBody);
+    FVector UnrealWearPoint = FVector::ZeroVector;
+    float UnrealWear = 0.0f;
+    double LastUnrealSeverSeconds = -1.0;
+    void PresentUnrealBloodHit(const FVector& Point, const FVector& Direction, float Damage, bool bBlast);
+    UFUNCTION(NetMulticast, Unreliable)
+    void MulticastUnrealBloodHit(FVector_NetQuantize Point, FVector_NetQuantizeNormal Direction, float Damage, bool bBlast);
+    void SeverUnrealRagdoll(const FVector& WorldPoint, const FVector& WorldDirection, float Strength, uint8 Count, uint32 Seed);
+    struct FUnrealSeveredLimb
+    {
+        int32 Body = INDEX_NONE;
+        FVector Push = FVector::ZeroVector;
+        float Speed = 0.0f;
+    };
+    void SeverUnrealRagdollBodies(TConstArrayView<FUnrealSeveredLimb> Limbs);
+    void DetachUnrealRagdollBody(int32 BodyIndex, const FVector& PushDirection, float Speed);
+    // Parts of the last cut that no skin follows.
+    TArray<int32> UnrealRagdollUncutBodies;
+    void ApplyUnrealRagdollCuts(TArray<FRedFactionMeshSection>& Sections);
+    void UpdateUnrealRagdollCaps();
+    void ClearUnrealRagdollCuts(bool bRestoreMesh);
+    void PresentUnrealBodyPools();
+    static bool ReadSkinInfluences(const FRedFactionMeshSection& Section, int32 VertexIndex,
+        FVector& OutPosition, FVector& OutNormal, TArray<TPair<int32, double>, TInlineAllocator<4>>& OutInfluences);
     bool UpdateDecodedCorpseRetirement();
     bool PrepareDecodedCorpseRetirementVisual();
     void ApplyDecodedCorpseRetirementVisualAlpha(float Alpha);
@@ -1587,6 +1714,18 @@ private:
     bool TryGetOriginalAISourceDirectionDotThreshold(float& OutDotThreshold) const;
     bool CaptureDecodedOriginalAIClassMaximumRotationalVelocity(float& OutRadiansPerSecond, FString& OutError) const;
     bool CanRequestPreviewEnemyHostSteering() const;
+    bool UpdateMissionOrder(float DeltaSeconds, FRedFactionMissionOrderStep& OutStep);
+    void StopMissionOrderMovement();
+    bool HasMissionOrderShot(const AActor* Target, const FVector& AimPoint) const;
+    void TickMissionOrderShot(const FVector& AimPoint);
+    bool TryFireMissionShot(const FVector& AimPoint, bool bAltFire, FString& OutError);
+    FQuat SampleMissionCameraShake(double NowSeconds);
+    FRedFactionMissionOrder MissionOrder;
+    float MissionCameraShakeAmplitude = 0.0f;
+    double MissionCameraShakeEndSeconds = -1.0;
+    double MissionCameraShakeSampleSeconds = -1.0;
+    FQuat MissionCameraShakeRotation = FQuat::Identity;
+    friend class FRedFactionMissionEffectsFixture;
     bool BuildLoadedCharacterMesh(FString& OutError);
     bool RefreshLoadedAnimationSet(bool bForceReload, FString& OutError);
     enum class EWeaponAcquisitionKind : uint8
@@ -1738,6 +1877,12 @@ private:
     void ResetOriginalAIPanicOwner(bool bPreserveConstructorOperands = false);
     bool ReleaseDecodedOriginalAIImportedStartupSuppressionForReconstruction();
     bool TickOriginalAIPanic(float DeltaSeconds);
+    bool CaptureOriginalProbeWeapon(bool& NoFireThrough, FString& Error) const;
+    bool TickDecodedOriginalAIEvasion();
+    bool ResolveOriginalCoverStance(bool Apply, bool& HasRecords, float& LowerBy, bool& Crouched, FString& Error);
+    bool QueryOriginalFilteredSegment(const FVector3f& Start, const FVector3f& End, float Radius,
+        uint32 Mask, const ARedFactionBrowserCharacter* Excluded, bool& Blocked, FString& Error) const;
+    bool ReadDecodedOriginalAICachedRoom(int32& OutRoom) const;
     bool TickDecodedOriginalAIAlarm(float DeltaSeconds);
     bool RefreshDecodedOriginalAIIdleVariantCooldown(FString& OutError);
     bool ArmDecodedOriginalAIAlarmDeadline(FString& OutError);
@@ -1836,9 +1981,17 @@ private:
     void UpdateFirstPersonWeaponSway(float DeltaSeconds);
     void UpdateEquippedWeaponZoom(float DeltaSeconds);
     void UpdateEquippedWeaponScanner();
+    // Infrared screen on the launcher view models (RedFactionBrowserCharacterMonitor.cpp).
+    void UpdateEquippedWeaponMonitor();
+    // Ammunition counter on the assault rifle's own display (RedFactionBrowserCharacterAmmoDigits.cpp).
+    void UpdateEquippedWeaponAmmoDigits();
+    bool ResolveEquippedWeaponAmmoDigit(int32 Digit, FTransform& OutModelTransform) const;
     void UpdateEquippedWeaponClipDrain();
     void UpdateEquippedWeaponReload();
     void QueueEquippedWeaponShellEjection(bool bAltFire);
+    void PresentMuzzleFlash(bool bAltFire);
+    UFUNCTION(NetMulticast, Unreliable)
+    void MulticastMuzzleFlash(bool bAltFire);
     void UpdateEquippedWeaponShellEjection();
     void PresentEquippedWeaponShellEjection();
     bool TryStartEquippedWeaponReload(uint64* OutNativeCounterRevision = nullptr, uint64* OutNativeSelectionMutation = nullptr);
@@ -1870,6 +2023,19 @@ private:
     void MoveVertical(float Value);
     void TurnAtRate(float Value);
     void LookUpAtRate(float Value);
+    // Controller (RedFactionPadInput.cpp).
+    void PadMoveForward(float Value) { PadMove.Y = Value; }
+    void PadMoveRight(float Value);
+    void PadTurn(float Value) { PadLook.X = Value; }
+    void PadLookUp(float Value);
+    void TogglePadCrouch();
+    float ResolvePadAimSlowdown(double Now);
+    FVector2D PadMove = FVector2D::ZeroVector;
+    FVector2D PadLook = FVector2D::ZeroVector;
+    float PadFullTurnSeconds = 0.0f;
+    float PadAimSlowdown = 1.0f;
+    double NextPadAimCheck = 0.0;
+    bool bPadStepTurnReady = true;
     void SampleRetailKeyboardTurn(float Value);
     void SampleRetailKeyboardLook(float Value);
     void UpdateRetailKeyboardLook(float DeltaSeconds);
@@ -1942,6 +2108,7 @@ private:
     friend class ARedFactionBrowserPlayerController;
 #if WITH_DEV_AUTOMATION_TESTS
     friend class FRedFactionWeaponShellEjectionRuntimeTest;
+    friend class FRedFactionDismembermentTest;
     friend class FRedFactionWeaponReloadClipPhysicsTest;
     friend class FRedFactionMissionPlayAnimationTest;
     friend class FRedFactionMissionScriptAnimationCleanupTest;
@@ -1956,10 +2123,13 @@ private:
     friend class FRedFactionAIExhaustionFallbackRuntimeTest;
     friend class FRedFactionAILauncherReloadRuntimeTest;
     friend class FRedFactionRadialOcclusionRuntimeTest;
+    friend class FRedFactionCombatLightRuntimeTest;
     friend class FRedFactionArmorDamageRuntimeTest;
     friend class FRedFactionCombatSnapshotCaptureRuntimeTest;
     friend class FRedFactionPlayerDeveloperToggleTest;
     friend class FRedFactionDeveloperAllWeaponsRuntimeTest;
+    friend class FRedFactionWeaponMonitorBindingTest;
+    friend class FRedFactionWeaponAmmoDigitsTest;
     friend class FRedFactionDeveloperAllWeaponsControllerRuntimeTest;
     friend class FRedFactionPreviewEnemyWeaponReadinessTest;
     friend class FRedFactionOriginalAISourceStateTest;
@@ -1979,6 +2149,10 @@ private:
     friend class FRedFactionAltAIWeaponRecoveryReceiptTest;
     friend class FRedFactionAltAIDroppedPickupTransactionTest;
     friend class FRedFactionAIWeaponScavengingRuntimeTest;
+    friend class FRedFactionAIMapItemRuntimeTest;
+    friend class FRedFactionBotCharactersTest;
+    friend class FRedFactionAIRouteObstacleRuntimeTest;
+    friend class FRedFactionRetailDoorNpcTest;
     friend class FRedFactionAICoverArrivalRuntimeTest;
     friend class FRedFactionAIReloadCoverHoldRuntimeTest;
     friend class FRedFactionAIShotAdmissionRuntimeTest;
@@ -1987,6 +2161,10 @@ private:
     friend class FRedFactionAltAITargetRetirementMovementRuntimeTest;
     friend class FRedFactionAltAIDestroyedTargetRuntimeTest;
     friend class FRedFactionAIInvestigationOwnershipRuntimeTest;
+    friend class FRedFactionAISearchRuntimeTest;
+    friend class FRedFactionPathGridRuntimeTest;
+    friend class FRedFactionAISquadAlertRuntimeTest;
+    friend class FRedFactionAIEvasionRuntimeTest;
     friend class FRedFactionAITacticalFixtureBody;
     friend class FRedFactionAIWeaponScavengingFairnessRuntimeTest;
     friend class FRedFactionAIWeaponScavengingOwnershipRuntimeTest;
@@ -2059,6 +2237,30 @@ private:
     bool CanRequestOriginalAIWeaponAction(const APawn* TargetPawn,
         const FVector& TargetBaseLocation) const;
     void DispatchRetailFootstepTrigger(int32 TriggerIndex);
+    FString ResolveRetailGroundMaterialName() const;
+    static FString ResolveRetailMaterialSoundSet(const TArray<FString>& SoundSetNames, const FString& MaterialName);
+    void PlayRetailBodySound(const FString& SoundSetName);
+    UFUNCTION(NetMulticast, Unreliable)
+    void MulticastElectricJolt();
+public:
+    // Heights above the liquid in cm; the maximum float stands for a dry room.
+    void UpdateLiquidSounds(float FeetHeight, float EyeHeight);
+private:
+    void SetLiquidLoop(TObjectPtr<UAudioComponent>& Voice, bool& bPlaying, bool bWanted, int32 Event, float Volume);
+    void StopLiquidLoops();
+    UPROPERTY(Transient) TObjectPtr<UAudioComponent> SwimVoice;
+    UPROPERTY(Transient) TObjectPtr<UAudioComponent> UnderwaterVoice;
+    float LastLiquidFeetHeight = TNumericLimits<float>::Max();
+    double NextLiquidSplashSeconds = -1.0;
+    double NextJoltSeconds = -1.0;
+    int32 LiquidSplashCount = 0;
+    int32 ElectricJoltCount = 0;
+    bool bLiquidFeetKnown = false;
+    bool bSwimLoop = false;
+    bool bUnderwaterLoop = false;
+    bool BeginWeaponSwitch(int32 WeaponIndex, FString& OutError);
+    void UpdatePendingWeaponSwitch();
+    void ClearPendingWeaponSwitch();
     void ReleaseRuntimeMemory();
     struct FPreviewEnemyRoomInfo
     {
@@ -2171,6 +2373,46 @@ private:
     TArray<FRedFactionMeshSectionMorphBinding> VisualMeshSectionMorphBindings;
     TArray<TArray<FLinearColor>> CorpseRetirementBaseVertexColors;
     FCharacterSkinningScratch CharacterSkinningScratch;
+    // What the Unreal look adds to the pose; RedFactionBrowserCharacterPose.cpp.
+    FRedFactionUnrealPose UnrealPose;
+    void RefineUnrealPose(float DeltaSeconds);
+    void PushUnrealPose(const FVector& WorldDirection, float Damage);
+
+    // Inside a vehicle; RedFactionBrowserCharacterVehicle.cpp.
+    friend class ARedFactionVehicleActor;
+    friend class ARedFactionCreatureActor;
+    struct FOnFootBody
+    {
+        float Radius = 0.0f, HalfHeight = 0.0f, WalkSpeed = 0.0f, SwimSpeed = 0.0f, FlySpeed = 0.0f, Acceleration = 0.0f,
+            WalkBraking = 0.0f, FlyBraking = 0.0f, SwimBraking = 0.0f, Friction = 0.0f, StepHeight = 0.0f, AirControl = 0.0f;
+        bool bWeaponHidden = false, bBodyHidden = false;
+    };
+    FOnFootBody OnFoot;
+    TWeakObjectPtr<class ARedFactionVehicleActor> RiddenVehicle;
+    FRotator VehicleTurn = FRotator::ZeroRotator;
+    FVector VehicleSlope = FVector::UpVector;
+    float VehicleRise = 0.0f;
+    double NextVehicleHurtSeconds = 0.0;
+    bool bVehicleRide = false;
+    bool bVehicleTrigger[2] = {false, false};
+    void TickVehicle(float DeltaSeconds);
+    void FollowLeadingVehicle(class ARedFactionVehicleActor& Vehicle);
+    bool bVehicleLed = false;
+
+    void CaptureUndercover(struct FRedFactionPlayerMemory& Out) const;
+    void LoadUndercoverBody(const FString& EntityClass);
+    FString ResolveUndercoverHand(const FString& TextureName) const;
+    bool ShieldTakesDamage(float Damage, const FVector& Point);
+    void ShowMissionShieldEffect(const TCHAR* Clip, const FVector& Place);
+    TWeakObjectPtr<class ARedFactionVehicleActor> SeatVehicle;
+    FString UndercoverClass;
+    TSharedPtr<struct FRedFactionPlayerMemory> UndercoverStash;
+    UPROPERTY(Transient) TObjectPtr<UProceduralMeshComponent> MissionShieldMesh;
+    double NextShieldFlashSeconds = 0.0;
+    bool bMissionShield = false;
+    bool DriveVehicle(float Forward, float Right);
+    void PlaceVehicleView(struct FMinimalViewInfo& View);
+    bool DamageVehicleInstead(float Damage, const FString& DamageType, AActor* Source, FString& OutError);
     FRedFactionMeshAsset EquippedWeaponMeshAsset;
     FRedFactionFaithfulBoneSystem EquippedWeaponBoneSystem;
     FRedFactionSharedAnimationAsset EquippedWeaponIdleAnimation;
@@ -2191,7 +2433,18 @@ private:
     TArray<TObjectPtr<UCapsuleComponent>> UnrealRagdollBodies;
     UPROPERTY(Transient)
     TArray<TObjectPtr<UPhysicsConstraintComponent>> UnrealRagdollConstraints;
-    TArray<int32> UnrealRagdollDriverBoneIndices;
+    TSharedPtr<struct FRedFactionRagdollRig> UnrealRagdollRig;
+    // Parts that came off, each named by its topmost body.
+    TArray<int32> UnrealRagdollSeveredBodies;
+    // The raw ends of every cut, skinned like the mesh they close.
+    UPROPERTY(Transient)
+    TObjectPtr<UProceduralMeshComponent> UnrealRagdollCapComponent;
+    TArray<FRedFactionLimbCap> UnrealRagdollCaps;
+    bool bUnrealBodyPoolsPresented = false;
+    // How far each joint may still pass its limit: Swing1, Swing2, twist.
+    TArray<FVector> UnrealRagdollJointSlack;
+    float UnrealRagdollAwakeSeconds = 0.0f;
+    float UnrealRagdollRestSeconds = 0.0f;
     TArray<int32> UnrealRagdollBoneToBodyIndices;
     TArray<FTransform> UnrealRagdollBoneRelativeToBodyTransforms;
     TArray<int32> BoneEvaluationOrder;
@@ -2219,6 +2472,13 @@ private:
     FRedFactionSharedAnimationAsset RunAnimation;
     UPROPERTY(Transient)
     FString RequestedAuthoredEntityClass;
+    // A set of textures of that class ($Skin).
+    FString RequestedAuthoredSkin;
+    FString AuthoredStateKey;
+    bool bPlacedByLevel = false;
+    UPROPERTY(Transient) TObjectPtr<UProceduralMeshComponent> HandItemMeshes[2];
+    void WearAuthoredSkin();
+    void RefreshHandItems();
 
     FString LoadedCharacterName;
     FString LoadedCharacterMeshFileName;
@@ -2243,6 +2503,13 @@ private:
     FVector DeathExplosionLocalOffsetRfUnits = FVector::ZeroVector;
     FVector LastDeathExplosionWorldLocation = FVector::ZeroVector;
     TArray<FString> FootstepSoundSetNames;
+    TArray<FString> LandSoundSetNames;
+    FString CrawlFootstepSoundSetName;
+    FString JumpSoundSetName;
+    // The player's old weapon goes down before this one comes up.
+    FString PendingSwitchWeaponName;
+    double PendingSwitchReadyTimeSeconds = -1.0;
+    double PendingSwitchDeadlineSeconds = 0.0;
     // RF Entity+0x810 bit8 suppresses only the ordinary cyclic-state scheduler.
     bool bScriptedStateSchedulerSuppressed = false;
     bool bScriptedCyclicBaseCleared = false;
@@ -2385,6 +2652,8 @@ private:
     TArray<FLinearColor> OriginalProjectedShadowCachedVertexColors;
     float VisualMeshLodSwitchHysteresis = 75.0f;
     float AnimationUpdateIntervalSeconds = 0.0f;
+    FVector UnrealReturnDirection = FVector::ZeroVector;
+    float UnrealReturnSeconds = 0.0f;
     float PreviewEnemyPauseSeconds = 0.0f;
     float PreviewEnemyRetargetSeconds = 0.0f;
     float PreviewEnemyStuckSeconds = 0.0f;
@@ -2398,6 +2667,7 @@ private:
     float PreviewEnemyAltAICoverHoldSeconds = 0.0f;
     float PreviewEnemyDesiredMoveSpeed = 340.0f;
     float DamageReactionCooldownSeconds = 0.0f;
+    FString OriginalDamageFlinchAction;
     float DamageFlinchCooldownSeconds = 0.0f;
     float DamageFlinchActionLockSeconds = 0.0f;
     float HUDDirectionalDamageAlpha[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -2440,6 +2710,11 @@ private:
     bool bUseMultiplayerWeaponRules = false;
     UPROPERTY(Replicated)
     bool bLocalMultiplayerBot = false;
+    bool bFreePlayBot = false;
+    bool bDeathCollisionRemoved = false;
+    double IgnoreUnseenTargetsUntil = 0.0;
+    float UnseenTargetStandSeconds = 0.0f;
+    int32 LocalBotBlockedSeconds = 0;
     UPROPERTY(Replicated)
     ERedFactionMultiplayerBotSkill LocalMultiplayerBotSkill = ERedFactionMultiplayerBotSkill::Normal;
     bool bPreviewEnemy = false;
@@ -2449,6 +2724,7 @@ private:
     bool bPreviewWorldPaused = false;
     uint64 ImportedTriggerMotionFrame = MAX_uint64;
     TArray<FRedFactionTriggerMotionSegment> ImportedTriggerMotionSegments;
+    bool bImportedTriggerMotionScanned = false;
     bool bRequestedPreviewWorldPaused = false;
     bool bMissionInactive = false;
     bool bRequestedActorHidden = false;
@@ -2481,6 +2757,8 @@ private:
     friend class FRedFactionMissionProtectionTest;
     friend class FRedFactionMissionUnHideTest;
     friend class FRedFactionTriggerGeometryWorldTest;
+    friend class FRedFactionLiquidSwimTest;
+    friend class FRedFactionSoundCorrectnessTest;
     friend class FRedFactionTriggerUseWorldTest;
     bool bCombatDead = false;
     bool bDeathPresentationFinalized = false;
@@ -2495,6 +2773,8 @@ private:
     uint32 UnrealRagdollPoseRevision = 0;
     uint32 LastAppliedUnrealRagdollImpulseSequence = 0;
     FVector LastDeathRagdollLinearVelocity = FVector::ZeroVector;
+    // Only the impulse fields are used: the hit that killed this character.
+    FRedFactionCorpsePresentationSnapshot LastDeathRagdollImpulse;
     float RetainedCorpseLife = 0.0f;
     double RetainedCorpseCreationTimeSeconds = -1.0;
     double RetainedCorpseRetirementStartServerTimeSeconds = -1.0;
@@ -2523,6 +2803,16 @@ private:
     bool bEquippedWeaponZoomingIn = false;
     bool bEquippedWeaponZoomingOut = false;
     bool bEquippedWeaponScannerActive = false;
+    UPROPERTY(Transient)
+    TObjectPtr<UProceduralMeshComponent> AmmoDigitsMeshComponent;
+    int32 AmmoDigitsShown = INDEX_NONE;
+    ERedFactionGraphicsPipeline AmmoDigitsPipeline{};
+    UPROPERTY(Transient)
+    TObjectPtr<class UTexture2D> WeaponMonitorTexture;
+    UPROPERTY(Transient)
+    TObjectPtr<class UMaterialInstanceDynamic> WeaponMonitorMaterial;
+    TArray<FColor> WeaponMonitorPixels;
+    bool bWeaponMonitorSkipFrame = false;
     bool bMachinePistolSpecialModeActive = false;
     uint8 SuccessfulDrillerGeomodContactCount = 0;
     uint32 LastAppliedCombatSnapshotRevision = 0;

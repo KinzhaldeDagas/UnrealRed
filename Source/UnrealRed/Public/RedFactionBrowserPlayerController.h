@@ -2,12 +2,15 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/PlayerController.h"
+#include "RedFactionGameSettings.h"
+#include "RedFactionMultiplayerState.h"
 #include "RedFactionAIPipeline.h"
 #include "RedFactionAssetDestructionPipeline.h"
 #include "RedFactionGlassPipeline.h"
 #include "RedFactionGraphicsPipeline.h"
 #include "RedFactionInstallSubsystem.h"
 #include "RedFactionMultiplayerBotSkill.h"
+#include "RedFactionRetailPlayerLimits.h"
 #include "RedFactionUnrealGeoPipeline.h"
 #include "RedFactionVirtualFileTypes.h"
 #include "RedFactionBrowserPlayerController.generated.h"
@@ -35,7 +38,8 @@ enum class ERedFactionMoviePurpose : uint8
     None,
     StartupLogo,
     CampaignIntro,
-    MenuTrailer
+    MenuTrailer,
+    CampaignEnd
 };
 
 UENUM(BlueprintType)
@@ -160,6 +164,8 @@ public:
 #endif
 
     FString GetCurrentInstallRoot() const;
+    FString GetSavedInstallRoot() const;
+    bool RememberInstallRoot(const FString& InstallRoot, FString& OutError) const;
     bool PickInstallRoot(FString& OutInstallRoot, FString& OutError) const;
     bool ApplyInstallRootOverride(const FString& InstallRoot, FString& OutError, bool bRefreshCharacterVisual = true);
     bool ScanImportableAssets(FRedFactionAssetScanResults& OutResults, FString& OutError) const;
@@ -172,18 +178,51 @@ public:
         bool bRequirePlayableSpawn = false);
     bool InspectTableAsset(const FString& LogicalTableFileName, FString& OutPreviewText, FString& OutError) const;
     bool StartRedFactionRuntime(FString& OutError);
+    // The level list (K): keeps a running match, or leaves it for a campaign level.
+    bool OpenLevelFromBrowser(const FString& LogicalLevelFileName, FString& OutError);
+    // The player waits at the spawn until the floor exists and the bots are in.
+    bool IsHeldAtLevelSpawn() const { return SpawnHoldLevel.IsValid(); }
     void SkipRedFactionStartupMovie();
     void PlayRedFactionMenuTrailer();
     void BeginRedFactionLevel(const FString& LogicalLevelFileName);
     void ReturnFromRedFactionMainMenu();
+    // Escape or Start: the main menu over the running game. A game of one's
+    // own stands still meanwhile; a match on the network goes on.
+    void TogglePauseMenu();
+    // The campaign (RedFactionCampaignFlow.cpp).
+    bool IsCampaignRunning() const;
+    bool CanSaveCampaign(FString& OutReason) const;
+    bool SaveCampaign(const FString& Slot, const FString& Name, FString& OutError);
+    bool LoadCampaign(const FString& Slot, FString& OutError);
+    FString DescribeCampaignLevel() const;
+    // The mission is lost, or won. Shows what endgame.tbl says about it.
+    void ShowEndgame(const FString& Name);
+    void LeaveEndgame();
+    // The nuke of the last level: SRedFactionBombScreen.
+    void ShowBomb();
+    void FinishBomb(bool bDefused);
+    void CloseBomb();
+    bool IsBombVisible() const { return BombWidget.IsValid(); }
+    static FString ReadEndgameText(const FString& Table, const FString& Name);
+    static bool FindCampaignArrival(const struct FRedFactionLevelGeometry& Level, const FString& EventName,
+        const FVector& Offset, FVector& OutLocation);
+    // What the settings pages show and change.
+    float GetMenuSetting(ERedFactionSetting Setting) const;
+    void SetMenuSetting(ERedFactionSetting Setting, float Value);
+    bool IsAnyMenuVisible() const;
+    bool IsPadInUse() const { return bPadInUse; }
+    static bool IsPadConnected();
+    virtual bool InputKey(const FInputKeyEventArgs& Params) override;
     void QuitFromRedFactionMainMenu(bool bQuitActiveSession);
     bool HasActiveRedFactionSession() const;
     bool IsRedFactionMainMenuVisible() const;
 
     bool HostLocalMultiplayerGame(const FString& LogicalLevelFileName,
         const FString& PlayerName, int32 Port, int32 MaxPlayers, FString& OutError,
-        int32 BotCount = 0, ERedFactionMultiplayerBotSkill BotSkill = ERedFactionMultiplayerBotSkill::Normal,
-        int32 FragLimit = 30, int32 TimeLimitMinutes = 30);
+        int32 BotCount = RedFactionRetailPlayerLimits::DefaultBots, ERedFactionMultiplayerBotSkill BotSkill = ERedFactionMultiplayerBotSkill::Normal,
+        int32 FragLimit = 30, int32 TimeLimitMinutes = 30,
+        ERedFactionMultiplayerHUDMode Mode = ERedFactionMultiplayerHUDMode::Deathmatch,
+        int32 CaptureLimit = 5, bool bOffline = false);
     bool JoinLocalMultiplayerGame(const FString& Address,
         const FString& PlayerName, FString& OutError);
     bool LeaveLocalMultiplayerGame(FString& OutError);
@@ -203,7 +242,8 @@ public:
     void RFOriginalAIDifficulty(int32 Choice);
 
     UFUNCTION(Exec)
-    void RFHostLAN(const FString& LogicalLevelFileName, int32 Port, int32 MaxPlayers);
+    // GameMode as in RFGameMode: 1 Deathmatch, 2 Team Deathmatch, 3 Capture the Flag.
+    void RFHostLAN(const FString& LogicalLevelFileName, int32 Port, int32 MaxPlayers, int32 GameMode = 1);
     UFUNCTION(Exec)
     void RFJoinLAN(const FString& Address);
     UFUNCTION(Exec)
@@ -313,10 +353,45 @@ public:
     int32 PlayerSelectedCharacterIndex = 0;
 
 private:
+    void SetGamePausedByMenu(bool bPause);
+    enum class ECampaignEntry : uint8 { Fresh, Walk, Load };
+    // Location is the distance from the event when there is one.
+    struct FCampaignArrival { FString EventName; FVector Location = FVector::ZeroVector; FRotator View = FRotator::ZeroRotator; };
+    // What the player drives into the next level.
+    FString CampaignVehicle;
+    float CampaignVehicleLife = 0.0f;
+    // Gets in or out. True when the Use key had to do with a vehicle.
+    bool TryUseVehicle(ARedFactionImportedLevelActor& Level);
+    struct FCampaignRestore { bool bPlayer = false; double Deadline = 0.0; };
+    void PrepareCampaignTransition(const FRedFactionImportedLevelTransitionRequest& Request);
+    void ApplyCampaignArrival(ARedFactionImportedLevelActor* Level);
+    void EnterCampaignLevel(ARedFactionImportedLevelActor* Level);
+    void TickCampaign(float DeltaTime);
+    bool TryReloadAfterCampaignDeath();
+    void ShowCampaignNote(const FString& Text);
+    void QuickSave();
+    void QuickLoad();
+    ECampaignEntry CampaignEntry = ECampaignEntry::Fresh;
+    TOptional<FCampaignArrival> CampaignArrival;
+    TOptional<FCampaignRestore> CampaignRestore;
+    bool bCampaignAutoSavePending = false;
+    float CampaignSettleSeconds = 0.0f;
+    TSharedPtr<class SWidget> EndgameWidget;
+    TSharedPtr<class SRedFactionBombScreen> BombWidget;
+    void RecenterVR();
+    void TickPadVibration(float DeltaTime);
+    bool bGamePausedByMenu = false;
+    bool bPadInUse = false;
+    TWeakObjectPtr<ARedFactionBrowserCharacter> VibrationBody;
+    FString VibrationWeapon;
+    float VibrationLife = 0.0f;
+    int32 VibrationAmmo = 0;
     TSharedRef<SWidget> BuildDevGameModeControls();
     FString DevGameModeStatus;
     TOptional<int32> DevBotCountOverride;
+    TOptional<int32> DevCaptureLimitOverride;
     int32 GetDevBotCount() const;
+    int32 GetDevCaptureLimit() const;
     void ApplyDevBotCount();
     friend class FRedFactionMenuInputSuppressionBalanceTest;
     friend class FRedFactionHUDPersonaWorldTest;
@@ -363,6 +438,7 @@ private:
     void InitializeRedFactionMenuAfterLegalLoading();
     void EnterRedFactionMainMenu();
     void RestoreInstallBrowserAfterStartupFailure(const FString& Error);
+    void StartRedFactionRuntimeNextTick();
     void EnterLoadedRedFactionLevel();
     bool ProcessImportedLevelTransitionRequest();
     void QueueImportedLevelTransitionRetry(
@@ -477,6 +553,23 @@ private:
     void HandleSceneInteract();
     ARedFactionImportedLevelActor* ResolveGameplayImportedLevelActor() const;
     void HandleSceneInteractForLevel(ARedFactionImportedLevelActor* LevelActor);
+public:
+    // Looking through the camera of a monitor. Use or fire ends it.
+    bool TryUseSecurityMonitor(const ARedFactionImportedLevelActor& Level);
+    void LeaveSecurityMonitor();
+    void TickSecurityMonitorView();
+    bool IsViewingSecurityMonitor() const { return bViewingSecurityMonitor; }
+    // Time left, then the result. Returns the sounds.tbl row to speak now, or INDEX_NONE.
+    static int32 ResolveMatchAnnouncement(int32 RemainingSeconds, uint32& InOutSpoken);
+    void SetDamageKeptToGeoRegions(bool bKept);
+    static bool IsStrictMatchWinner(int32 OwnScore, TConstArrayView<int32> OtherScores);
+private:
+    TWeakObjectPtr<class URedFactionSecurityMonitorComponent> ViewedSecurityMonitor;
+    float SecurityMonitorFieldOfView = 90.0f;
+    bool bViewingSecurityMonitor = false;
+    void TickMatchAnnouncer();
+    int32 AnnouncerRound = INDEX_NONE;
+    uint32 AnnouncerSpoken = 0;
     UFUNCTION(Server, Reliable)
     void ServerHandleSceneInteract(
         ARedFactionImportedLevelActor* RequestedLevelActor,
@@ -510,7 +603,6 @@ private:
     void ApplyDevGraphicsSettingsToLevel(ARedFactionImportedLevelActor* LevelActor);
     FText GetDevMenuExperienceStatusText() const;
     FText GetDevMenuActiveLevelText() const;
-    bool IsAnyMenuVisible() const;
     bool HandleGeomodFireInternal(
         bool bAltFire,
         ARedFactionImportedLevelActor* RequestedLevelActor = nullptr,
@@ -541,6 +633,17 @@ private:
     void ApplyPreviewEnvironmentFromLevel(const ARedFactionImportedLevelActor* LevelActor, const FBox& PreviewBounds);
     void ClearPreviewActor();
 
+    void StopStartupPresentation();
+    void HoldAtLevelSpawn(ARedFactionImportedLevelActor* LevelActor);
+    void UpdateLevelSpawnHold();
+    void ReleaseLevelSpawnHold();
+    TWeakObjectPtr<ARedFactionImportedLevelActor> SpawnHoldLevel;
+    TWeakObjectPtr<APawn> SpawnHoldPawn;
+    FVector SpawnHoldLocation = FVector::ZeroVector;
+    TEnumAsByte<EMovementMode> SpawnHoldMovementMode = MOVE_None;
+    double SpawnHoldDeadline = 0.0;
+    bool bKeepBrowserUntilSpawn = false;
+    bool bMainMenuUnderBrowser = false;
     TSharedPtr<SRedFactionAssetBrowser> BrowserWidget;
     TSharedPtr<SRedFactionMainMenu> MainMenuWidget;
     TSharedPtr<SOverlay> BrowserOverlayWidget;
@@ -578,6 +681,8 @@ private:
     struct FPendingImportedAIStartup;
     TSharedPtr<FPendingImportedAIStartup> PendingImportedAIStartup;
     uint64 AuthoredSpawnRevision = 0;
+    // A directly loaded multiplayer level fills once its floor can be traced.
+    TWeakObjectPtr<ARedFactionImportedLevelActor> PendingMultiplayerFillLevel;
     uint64 PlayerCorpseCleanupSequence = 0;
     bool bPlayerCorpseRetirementActive = false;
     bool bPlayerCorpseCleanupActive = false;
@@ -647,6 +752,7 @@ private:
     // components unless the developer explicitly asks to visualize them.
     bool bDevHideMarkers = true;
     bool bDevVisibleGeoRegions = false;
+    bool bDamageKeptToGeoRegions = true;
     bool bDevBuildImportedSceneInteractions = true;
     bool bDevDisableDestruction = false;
     bool bPauseWorldExceptPlayer = false;

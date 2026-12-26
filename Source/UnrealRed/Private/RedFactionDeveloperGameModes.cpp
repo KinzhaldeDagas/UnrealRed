@@ -1,4 +1,5 @@
 #include "RedFactionBrowserPlayerController.h"
+#include "RedFactionCaptureTheFlag.h"
 #include "RedFactionBrowserGameMode.h"
 #include "RedFactionImportedLevelActor.h"
 #include "RedFactionLocalMultiplayerSubsystem.h"
@@ -42,12 +43,15 @@ bool ARedFactionBrowserPlayerController::SetDevGameMode(
     }
     if (!URedFactionLocalMultiplayerSubsystem::IsSupportedMatchMode(Mode))
     {
-        OutError = TEXT("CTF flag objectives are not implemented. Select Free Play, Deathmatch or Team Deathmatch.");
+        OutError = TEXT("Select Free Play, Deathmatch, Team Deathmatch or Capture the Flag.");
         return false;
     }
+    if (Mode == ERedFactionMultiplayerHUDMode::CaptureTheFlag &&
+        !ARedFactionCaptureTheFlagMatch::IsSupportedLevel(ResolveGameplayImportedLevelActor(), OutError)) return false;
     auto* Session = GetGameInstance()->GetSubsystem<URedFactionLocalMultiplayerSubsystem>();
     if (Session->IsSessionActive())
     {
+        Session->SetHostCaptureLimit(GetDevCaptureLimit());
         auto* Game = GetWorld()->GetAuthGameMode<ARedFactionBrowserGameMode>();
         return Game && Game->RestartDeveloperMatch(this, Mode, OutError);
     }
@@ -60,6 +64,7 @@ bool ARedFactionBrowserPlayerController::SetDevGameMode(
     Options.MatchMode = Mode;
     Options.bOfflinePractice = true;
     Options.BotCount = GetDevBotCount();
+    Options.CaptureLimit = GetDevCaptureLimit();
     // Preflight uses the authored multiplayer respawns; campaign maps are
     // retained on failure instead of fabricating multiplayer spawn locations.
     return Session->HostGame(Options, OutError);
@@ -97,6 +102,11 @@ bool ARedFactionBrowserPlayerController::RestartDevGame(FString& OutError)
 void ARedFactionBrowserPlayerController::RFGameMode(const int32 Mode)
 {
     FString Error;
+    if (Mode < 0 || Mode > 3)
+    {
+        DevGameModeStatus = TEXT("0 = Free Play, 1 = Deathmatch, 2 = Team Deathmatch, 3 = Capture the Flag.");
+        return;
+    }
     ERedFactionMultiplayerHUDMode Selection = ERedFactionMultiplayerHUDMode::CaptureTheFlag;
     if (Mode == 0) Selection = ERedFactionMultiplayerHUDMode::Disabled;
     if (Mode == 1) Selection = ERedFactionMultiplayerHUDMode::Deathmatch;
@@ -114,7 +124,15 @@ int32 ARedFactionBrowserPlayerController::GetDevBotCount() const
 {
     if (DevBotCountOverride.IsSet()) return DevBotCountOverride.GetValue();
     const auto* Session = GetGameInstance() ? GetGameInstance()->GetSubsystem<URedFactionLocalMultiplayerSubsystem>() : nullptr;
-    return Session && Session->IsSessionActive() ? Session->GetHostOptions().BotCount : 3;
+    return Session && Session->IsSessionActive() ? Session->GetHostOptions().BotCount : RedFactionRetailPlayerLimits::DefaultBots;
+}
+
+int32 ARedFactionBrowserPlayerController::GetDevCaptureLimit() const
+{
+    if (DevCaptureLimitOverride.IsSet()) return DevCaptureLimitOverride.GetValue();
+    const auto* Session = GetGameInstance() ? GetGameInstance()->GetSubsystem<URedFactionLocalMultiplayerSubsystem>() : nullptr;
+    return Session && Session->IsSessionActive() ? Session->GetHostOptions().CaptureLimit
+        : FRedFactionLocalMultiplayerHostOptions().CaptureLimit;
 }
 
 void ARedFactionBrowserPlayerController::RFBotCount(int32 Count)
@@ -130,7 +148,7 @@ void ARedFactionBrowserPlayerController::ApplyDevBotCount()
     if (!CanChangeDevGameMode()) { DevGameModeStatus = TEXT("Wait for the level; only the host can set bots."); return; }
     auto* Session = GetGameInstance()->GetSubsystem<URedFactionLocalMultiplayerSubsystem>();
     if (!Session->IsSessionActive())
-    { DevGameModeStatus = TEXT("Bot count selected. Enable Deathmatch or Team Deathmatch to start bots."); return; }
+    { DevGameModeStatus = TEXT("Bot count selected. Enable a match mode to start bots."); return; }
     if (!Session->SetHostBotCount(GetDevBotCount(), Error) || !RestartDevGame(Error))
     { DevGameModeStatus = Error; return; }
     DevGameModeStatus = TEXT("Restarting round with selected bot count…");
@@ -181,10 +199,25 @@ TSharedRef<SWidget> ARedFactionBrowserPlayerController::BuildDevGameModeControls
     AddToggle(TEXT("Off / Free Play"), ERedFactionMultiplayerHUDMode::Disabled);
     AddToggle(TEXT("Deathmatch"), ERedFactionMultiplayerHUDMode::Deathmatch);
     AddToggle(TEXT("Team Deathmatch"), ERedFactionMultiplayerHUDMode::TeamDeathmatch);
+    AddToggle(TEXT("Capture the Flag (ctf01 to ctf07)"), ERedFactionMultiplayerHUDMode::CaptureTheFlag);
+    Modes->AddSlot().AutoHeight().Padding(0.0f, 4.0f)
+    [ SNew(STextBlock).Text(FText::FromString(TEXT("Captures to win (from the next round on)"))) ];
+    Modes->AddSlot().AutoHeight().Padding(0.0f, 4.0f)
+    [
+        SNew(SSpinBox<int32>).MinValue(1).MaxValue(URedFactionLocalMultiplayerSubsystem::MaximumCaptureLimit)
+        .MinSliderValue(1).MaxSliderValue(20)
+        .Value_Lambda([this]() { return GetDevCaptureLimit(); })
+        .OnValueChanged_Lambda([this](int32 Count)
+        {
+            DevCaptureLimitOverride = Count;
+            GetGameInstance()->GetSubsystem<URedFactionLocalMultiplayerSubsystem>()->SetHostCaptureLimit(Count);
+        })
+        .IsEnabled_Lambda([this]() { return CanChangeDevGameMode(); })
+    ];
     Modes->AddSlot().AutoHeight().Padding(0.0f, 4.0f)
     [
         SNew(STextBlock).AutoWrapText(true)
-        .Text(FText::FromString(TEXT("Changing mode immediately restarts this level. Match modes require a multiplayer RFL. Offline matches use the selected bot count; LAN players are preserved. Off disables scoring and the round timer. CTF objectives are not yet available.")))
+        .Text(FText::FromString(TEXT("Changing mode immediately restarts this level. Match modes require a multiplayer RFL. Offline matches use the selected bot count; LAN players are preserved. Off disables scoring and the round timer. Capture the Flag needs a level with flags.")))
     ];
     Modes->AddSlot().AutoHeight().Padding(0.0f, 4.0f)
     [

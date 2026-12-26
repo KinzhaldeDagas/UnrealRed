@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
+#include "RedFactionGlassPhysics.h"
 #include "RedFactionGlassPipeline.h"
 #include "RedFactionImportTypes.h"
 #include "RedFactionGlassShardActor.generated.h"
@@ -107,6 +108,23 @@ public:
         int32 BucketId,
         int32 RandomSeed);
 
+    // One piece of a cracked pane (RedFactionGlassPhysics.h).
+    static ARedFactionGlassShardActor* SpawnPiece(
+        ARedFactionImportedLevelActor* LevelActor,
+        const FRedFactionGlassShape& Shape,
+        const FRedFactionGlassPiece& Piece,
+        float ThicknessCentimeters,
+        const FVector& InitialVelocity,
+        const FVector& InitialAngularVelocityDegrees,
+        float LifetimeSeconds,
+        int32 BucketId,
+        int32 Generation);
+    const FRedFactionGlassShape& GetPieceShape() const { return PieceShape; }
+    const FRedFactionGlassPiece& GetPiece() const { return Piece; }
+    int32 GetPieceGeneration() const { return PieceGeneration; }
+    const FRedFactionMeshSection& GetShardSection() const { return ShardVisualSection; }
+    const FRedFactionMeshSection& GetEdgeSection() const { return EdgeSection; }
+
     static void DestroyOwnedShards(
         ARedFactionImportedLevelActor* LevelActor);
 
@@ -173,6 +191,13 @@ private:
         const FVector& InitialAngularVelocityDegrees,
         float LifetimeSeconds,
         FString& OutError);
+    void StartChaosBody(
+        const TArray<FVector>& CollisionConvex,
+        float AreaSquareCentimeters,
+        float ThicknessCentimeters,
+        const FVector& InitialVelocity,
+        const FVector& InitialAngularVelocityDegrees,
+        float LifetimeSeconds);
     bool BuildShardVisual(
         const FRedFactionMeshSection& Section,
         FString& OutError);
@@ -226,4 +251,8 @@ private:
     bool bShardAtRest = false;
     bool bOriginalContactDamageConsumed = false;
     bool bUsesBoundedGlassRegistry = false;
+    FRedFactionGlassShape PieceShape;
+    FRedFactionGlassPiece Piece;
+    FRedFactionMeshSection EdgeSection;
+    int32 PieceGeneration = INDEX_NONE; // Only pieces of a cracked pane have one.
 };

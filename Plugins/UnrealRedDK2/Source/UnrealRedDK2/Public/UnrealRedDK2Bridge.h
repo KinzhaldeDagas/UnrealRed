@@ -12,4 +12,14 @@ namespace UnrealRedDK2
     UNREALREDDK2_API bool EnableStereo(bool bEnable);
     UNREALREDDK2_API void RetireSession();
     UNREALREDDK2_API void Recenter();
+    // One eye at a time off and on again without losing the direction: a menu
+    // is an ordinary flat picture meanwhile.
+    UNREALREDDK2_API void SetFlat(bool bFlat);
+    // Tangents of half the width and height one eye's picture shows. Zero
+    // brings back the headset's own field.
+    UNREALREDDK2_API void SetEyeField(float TanHalfWidth, float TanHalfHeight);
+    // Share of the window's width the 3D picture is built at (Window), and the
+    // share of that rendered now (Scale) and at most (MaxScale) before the
+    // engine sharpens it up. Zero leaves it to the engine.
+    UNREALREDDK2_API void SetPictureScale(float Window, float Scale, float MaxScale);
 }

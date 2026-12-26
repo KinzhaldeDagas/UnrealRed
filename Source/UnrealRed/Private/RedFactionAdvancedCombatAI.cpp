@@ -197,6 +197,7 @@ FRedFactionAltAIWeaponSelection FRedFactionAltAIWeaponSelection::Select(
             0.0f,
             1.0f) * 0.24f;
         UtilityCost -= Candidate.bCurrentWeapon ? 0.14f : 0.0f;
+        UtilityCost -= Candidate.Preference;
         if (!Candidate.bCanFireNow)
         {
             // Ready sidearms can bridge a reload, without making an unusable
@@ -339,6 +340,129 @@ FRedFactionAltAIScavengeSelection FRedFactionAltAIScavengeSelection::Select(
     return Selection;
 }
 
+FRedFactionAltAISearchSelection FRedFactionAltAISearchSelection::Select(
+    const TConstArrayView<FRedFactionAltAISearchCandidate> Candidates,
+    const float MaximumPathLengthCentimeters)
+{
+    constexpr float SearchedRadius = 300.0f;
+    constexpr float PeerSpacing = 600.0f;
+    FRedFactionAltAISearchSelection Selection;
+    if (!FMath::IsFinite(MaximumPathLengthCentimeters) || MaximumPathLengthCentimeters <= 0.0f)
+    {
+        return Selection;
+    }
+    for (const FRedFactionAltAISearchCandidate& Candidate : Candidates)
+    {
+        if (Candidate.StableIdentifier == INDEX_NONE ||
+            !IsFiniteNonNegative(Candidate.PathLengthCentimeters) ||
+            Candidate.PathLengthCentimeters > MaximumPathLengthCentimeters ||
+            !FMath::IsFinite(Candidate.HeadingDot) ||
+            !IsFiniteNonNegative(Candidate.NearestSearchedDistanceCentimeters) ||
+            Candidate.NearestSearchedDistanceCentimeters < SearchedRadius ||
+            !IsFiniteNonNegative(Candidate.NearestPeerDistanceCentimeters))
+        {
+            continue;
+        }
+        const float Cost =
+            Candidate.PathLengthCentimeters / MaximumPathLengthCentimeters * 0.8f -
+            FMath::Clamp(Candidate.HeadingDot, -1.0f, 1.0f) * 0.7f +
+            (Candidate.bAlreadyInView ? 0.9f : 0.0f) +
+            FMath::Max(1.0f - Candidate.NearestPeerDistanceCentimeters / PeerSpacing, 0.0f) * 1.5f;
+        if (Cost < Selection.UtilityCost ||
+            (Cost == Selection.UtilityCost && Candidate.StableIdentifier < Selection.StableIdentifier))
+        {
+            Selection.StableIdentifier = Candidate.StableIdentifier;
+            Selection.UtilityCost = Cost;
+        }
+    }
+    return Selection;
+}
+
+FRedFactionAltAIPatrolSelection FRedFactionAltAIPatrolSelection::Select(
+    const TConstArrayView<FRedFactionAltAIPatrolCandidate> Candidates,
+    const float PreferredPathLengthCentimeters,
+    const float MaximumPathLengthCentimeters)
+{
+    constexpr float ForgottenSeconds = 120.0f;
+    constexpr float PeerSpacing = 1200.0f;
+    FRedFactionAltAIPatrolSelection Selection;
+    if (!FMath::IsFinite(MaximumPathLengthCentimeters) || MaximumPathLengthCentimeters <= 0.0f ||
+        !IsFiniteNonNegative(PreferredPathLengthCentimeters))
+    {
+        return Selection;
+    }
+    for (const FRedFactionAltAIPatrolCandidate& Candidate : Candidates)
+    {
+        if (Candidate.StableIdentifier == INDEX_NONE ||
+            !IsFiniteNonNegative(Candidate.PathLengthCentimeters) ||
+            Candidate.PathLengthCentimeters > MaximumPathLengthCentimeters ||
+            !IsFiniteNonNegative(Candidate.SecondsSinceVisit) ||
+            !FMath::IsFinite(Candidate.HeadingDot) ||
+            !IsFiniteNonNegative(Candidate.NearestPeerDistanceCentimeters) ||
+            !FMath::IsFinite(Candidate.Openness) || !FMath::IsFinite(Candidate.Bias))
+        {
+            continue;
+        }
+        const float Cost =
+            FMath::Abs(Candidate.PathLengthCentimeters - PreferredPathLengthCentimeters) / MaximumPathLengthCentimeters * 0.8f -
+            FMath::Min(Candidate.SecondsSinceVisit / ForgottenSeconds, 1.0f) * 1.6f -
+            FMath::Clamp(Candidate.HeadingDot, -1.0f, 1.0f) * 0.35f -
+            FMath::Clamp(Candidate.Openness, 0.0f, 1.0f) * 0.25f +
+            FMath::Max(1.0f - Candidate.NearestPeerDistanceCentimeters / PeerSpacing, 0.0f) +
+            Candidate.Bias;
+        if (Cost < Selection.UtilityCost ||
+            (Cost == Selection.UtilityCost && Candidate.StableIdentifier < Selection.StableIdentifier))
+        {
+            Selection.StableIdentifier = Candidate.StableIdentifier;
+            Selection.UtilityCost = Cost;
+        }
+    }
+    return Selection;
+}
+
+FRedFactionAltAIEvasionSelection FRedFactionAltAIEvasionSelection::Select(
+    const TConstArrayView<FRedFactionAltAIEvasionCandidate> Candidates,
+    const float MaximumPathLengthCentimeters,
+    const float CurrentClearanceCentimeters)
+{
+    constexpr float PeerSpacing = 200.0f;
+    constexpr float MinimumImprovement = 100.0f;
+    FRedFactionAltAIEvasionSelection Selection;
+    if (!FMath::IsFinite(MaximumPathLengthCentimeters) || MaximumPathLengthCentimeters <= 0.0f ||
+        !FMath::IsFinite(CurrentClearanceCentimeters))
+    {
+        return Selection;
+    }
+    for (const FRedFactionAltAIEvasionCandidate& Candidate : Candidates)
+    {
+        const bool bSafe = Candidate.BlastClearanceCentimeters >= 0.0f;
+        if (Candidate.StableIdentifier == INDEX_NONE ||
+            !IsFiniteNonNegative(Candidate.PathLengthCentimeters) ||
+            Candidate.PathLengthCentimeters > MaximumPathLengthCentimeters ||
+            !FMath::IsFinite(Candidate.BlastClearanceCentimeters) ||
+            !IsFiniteNonNegative(Candidate.ApproachCentimeters) ||
+            !IsFiniteNonNegative(Candidate.NearestPeerDistanceCentimeters) ||
+            (!bSafe && Candidate.BlastClearanceCentimeters < CurrentClearanceCentimeters + MinimumImprovement))
+        {
+            continue;
+        }
+        // Any safe place beats every unsafe one. Farther out hurts less, so an
+        // unsafe place is only worth its distance from the explosive.
+        const float Cost =
+            Candidate.PathLengthCentimeters / MaximumPathLengthCentimeters +
+            Candidate.ApproachCentimeters / 200.0f +
+            FMath::Max(1.0f - Candidate.NearestPeerDistanceCentimeters / PeerSpacing, 0.0f) * 0.3f +
+            (bSafe ? 0.0f : 1000.0f - Candidate.BlastClearanceCentimeters / 50.0f);
+        if (Cost < Selection.UtilityCost ||
+            (Cost == Selection.UtilityCost && Candidate.StableIdentifier < Selection.StableIdentifier))
+        {
+            Selection.StableIdentifier = Candidate.StableIdentifier;
+            Selection.UtilityCost = Cost;
+        }
+    }
+    return Selection;
+}
+
 FRedFactionAltAICombatDecision FRedFactionAltAICombatDecision::Evaluate(
     const FRedFactionAltAICombatContext& Context)
 {
@@ -439,6 +563,30 @@ FRedFactionAltAICombatDecision FRedFactionAltAICombatDecision::Evaluate(
     Decision.MovementSpeedScale = Context.bTargetMoving ? 0.78f : 0.66f;
     Decision.bPreferCover = Context.bUnderRecentFire;
     return Decision;
+}
+
+FRedFactionAltAICombatDecision FRedFactionAltAICombatDecision::WithoutPosition(
+    const FRedFactionAltAICombatDecision& Decision)
+{
+    FRedFactionAltAICombatDecision Fallback = Decision;
+    switch (Decision.Intent)
+    {
+        case ERedFactionAltAITacticalIntent::TakeCover:
+        case ERedFactionAltAITacticalIntent::Retreat:
+            Fallback.LateralDirection = Decision.LateralDirection < 0 ? -1 : 1;
+            break;
+        case ERedFactionAltAITacticalIntent::FlankLeft:
+        case ERedFactionAltAITacticalIntent::FlankRight:
+            Fallback.LateralDirection =
+                Decision.Intent == ERedFactionAltAITacticalIntent::FlankLeft ? 1 : -1;
+            break;
+        default:
+            return Fallback;
+    }
+    Fallback.Intent = Fallback.LateralDirection < 0
+        ? ERedFactionAltAITacticalIntent::FlankLeft
+        : ERedFactionAltAITacticalIntent::FlankRight;
+    return Fallback;
 }
 
 bool FRedFactionAltAIFireDecision::ShouldFire(
@@ -1047,6 +1195,93 @@ bool FRedFactionAltAIScavengePolicyTest::RunTest(const FString& Parameters)
         FRedFactionAltAIScavengeSelection::Select(Candidates, 1600.0f,
             std::numeric_limits<float>::infinity()).StableIdentifier, INDEX_NONE);
     return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRedFactionAltAISearchPolicyTest,
+    "UnrealRed.AI.Alt.SearchPolicy",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRedFactionAltAISearchPolicyTest::RunTest(const FString& Parameters)
+{
+    static_cast<void>(Parameters);
+    FRedFactionAltAISearchCandidate Ahead;
+    Ahead.StableIdentifier = 1;
+    Ahead.PathLengthCentimeters = 900.0f;
+    Ahead.HeadingDot = 1.0f;
+    FRedFactionAltAISearchCandidate Behind = Ahead;
+    Behind.StableIdentifier = 0;
+    Behind.PathLengthCentimeters = 450.0f;
+    Behind.HeadingDot = -1.0f;
+    const TArray<FRedFactionAltAISearchCandidate> Initial = {Behind, Ahead};
+    TArray<FRedFactionAltAISearchCandidate> Candidates = Initial;
+    const auto Select = [&Candidates]()
+    {
+        return FRedFactionAltAISearchSelection::Select(Candidates, 2400.0f).StableIdentifier;
+    };
+    TestEqual(TEXT("The heading of the lost target is searched first"), Select(), 1);
+    Candidates[0].HeadingDot = 0.0f;
+    Candidates[1].bAlreadyInView = true;
+    TestEqual(TEXT("A hidden place beats one already in view"), Select(), 0);
+    Candidates = Initial;
+    Candidates[1].NearestSearchedDistanceCentimeters = 299.0f;
+    TestEqual(TEXT("A searched place is not visited again"), Select(), 0);
+    Candidates = Initial;
+    Candidates[1].NearestPeerDistanceCentimeters = 0.0f;
+    TestEqual(TEXT("A place covered by a squad mate is left to them"), Select(), 0);
+    Candidates = Initial;
+    Candidates[1].PathLengthCentimeters = 2400.01f;
+    TestEqual(TEXT("A long detour is not searched"), Select(), 0);
+    Candidates = {Ahead, Ahead};
+    Candidates[0].StableIdentifier = 5;
+    TestEqual(TEXT("Equal places have a stable order"), Select(), 1);
+    Candidates = {Ahead};
+    Candidates[0].HeadingDot = std::numeric_limits<float>::quiet_NaN();
+    TestEqual(TEXT("Nonfinite input is rejected"), Select(), INDEX_NONE);
+    return !HasAnyErrors();
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+    FRedFactionAltAIEvasionPolicyTest,
+    "UnrealRed.AI.Alt.EvasionPolicy",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRedFactionAltAIEvasionPolicyTest::RunTest(const FString& Parameters)
+{
+    static_cast<void>(Parameters);
+    FRedFactionAltAIEvasionCandidate Near;
+    Near.StableIdentifier = 0;
+    Near.PathLengthCentimeters = 300.0f;
+    Near.BlastClearanceCentimeters = 10.0f;
+    FRedFactionAltAIEvasionCandidate Far = Near;
+    Far.StableIdentifier = 1;
+    Far.PathLengthCentimeters = 900.0f;
+    Far.BlastClearanceCentimeters = 400.0f;
+    const TArray<FRedFactionAltAIEvasionCandidate> Initial = {Near, Far};
+    TArray<FRedFactionAltAIEvasionCandidate> Candidates = Initial;
+    const auto Select = [&Candidates]()
+    {
+        return FRedFactionAltAIEvasionSelection::Select(Candidates, 1800.0f, -400.0f).StableIdentifier;
+    };
+    TestEqual(TEXT("The quickest safe place wins"), Select(), 0);
+    Candidates[0].BlastClearanceCentimeters = -50.0f;
+    TestEqual(TEXT("A safe place beats a closer unsafe one"), Select(), 1);
+    Candidates[1].PathLengthCentimeters = 1801.0f;
+    TestEqual(TEXT("With no safe place, distance from the blast still helps"), Select(), 0);
+    Candidates[0].BlastClearanceCentimeters = -350.0f;
+    TestEqual(TEXT("A move that barely helps is not worth making"), Select(), INDEX_NONE);
+    Candidates = Initial;
+    Candidates[0].ApproachCentimeters = 300.0f;
+    TestEqual(TEXT("Nobody runs past the explosive when another way is open"), Select(), 1);
+    Candidates = {Near, Near};
+    Candidates[0].StableIdentifier = 5;
+    TestEqual(TEXT("Equal places have a stable order"), Select(), 0);
+    Candidates[1].NearestPeerDistanceCentimeters = 0.0f;
+    TestEqual(TEXT("Squad mates do not crowd one place"), Select(), 5);
+    Candidates = {Near};
+    Candidates[0].BlastClearanceCentimeters = std::numeric_limits<float>::quiet_NaN();
+    TestEqual(TEXT("Nonfinite input is rejected"), Select(), INDEX_NONE);
+    return !HasAnyErrors();
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(

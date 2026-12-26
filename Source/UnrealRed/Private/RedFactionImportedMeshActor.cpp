@@ -27,6 +27,16 @@ namespace
     constexpr float RetailUnitsToUnrealCentimeters = 100.0f;
     constexpr float RetailClutterCorpseSwapDelaySeconds = 0.075f;
 
+    // Level lights sit inside or against their fixture model, so a fixture
+    // that casts shadows blacks out the wall behind it. Stock fixtures say what
+    // they are in their file name (the wide wedge lamp is the exception).
+    bool IsLampFixtureModel(const FString& VirtualMeshFileName)
+    {
+        const FString Name = FPaths::GetBaseFilename(VirtualMeshFileName);
+        return Name.Contains(TEXT("light"), ESearchCase::IgnoreCase) ||
+            Name.StartsWith(TEXT("wedge_wide"), ESearchCase::IgnoreCase);
+    }
+
     bool IsValidDecodedCollisionSphere(const FRedFactionMeshCollisionSphere& CollisionSphere)
     {
         return FMath::IsFinite(CollisionSphere.Radius) &&
@@ -1198,6 +1208,10 @@ bool ARedFactionImportedMeshActor::BuildFromDecodedMeshAsset(
         LodIndex,
         ActiveSkin,
         VisualSections);
+    for (FRedFactionMeshSection& Section : VisualSections)
+    {
+        Section.bOriginalNonWorldVertexLighting = !Section.bFullBright;
+    }
     if (!URedFactionImportLibrary::BuildProceduralMeshFromSections(
             this,
             ProceduralMeshComponent,
@@ -1208,6 +1222,11 @@ bool ARedFactionImportedMeshActor::BuildFromDecodedMeshAsset(
         return false;
     }
     DecodedVisualSections = VisualSections;
+    // Only ever switch shadows off: debris pieces set their own per pipeline.
+    if (IsLampFixtureModel(VirtualMeshFileName))
+    {
+        ProceduralMeshComponent->SetCastShadow(false);
+    }
     if (OutVisualSections)
     {
         *OutVisualSections = VisualSections;
@@ -1394,7 +1413,7 @@ bool ARedFactionImportedMeshActor::ApplyDecodedWeaponDamage(
     const float DamageFactor = ResolveClutterDamageFactor(
         ClutterDamageTypeFactors,
         DamageTypeName);
-    const float AppliedDamage = Damage * DamageFactor;
+    const float AppliedDamage = Damage * DamageFactor * GetHitFactor(DamageTypeName, WorldImpactPoint);
     if (!FMath::IsFinite(AppliedDamage) || AppliedDamage < 0.001f)
     {
         OutError.Reset();
@@ -1403,6 +1422,7 @@ bool ARedFactionImportedMeshActor::ApplyDecodedWeaponDamage(
 
     const float PreviousClutterLife = CurrentClutterLife;
     CurrentClutterLife = FMath::Max(CurrentClutterLife - AppliedDamage, 0.0f);
+    HandleHurt(AppliedDamage, DamageSource);
     if (CurrentClutterLife <= 0.0f)
     {
         if (BeginDecodedClutterDestruction(
@@ -1714,8 +1734,10 @@ bool ARedFactionImportedMeshActor::BeginDecodedClutterDestruction(
         return false;
     }
 
+    const bool bHasPieces = SourceGeometryHash > 0 && !SourceFractureSections.IsEmpty();
     if (ResolveClutterAssetDestructionPipeline(*this) ==
-        ERedFactionAssetDestructionPipeline::UnrealGeo)
+            ERedFactionAssetDestructionPipeline::UnrealGeo && !LeavesBody() &&
+        (bHasPieces || !BreaksWithoutPieces()))
     {
         return EnterUnrealGeoAssetDestroyedState(
             DamageTypeName,
@@ -1852,7 +1874,7 @@ bool ARedFactionImportedMeshActor::EnterDecodedClutterDestroyedState(
     bCombatDestroyed = true;
     CurrentClutterLife = 0.0f;
     SetCanBeDamaged(false);
-    VirtualMeshFileName = DestroyedVisual;
+    if (!LeavesBody()) VirtualMeshFileName = DestroyedVisual;
 
     const bool bUsingCorpseMesh =
         !CorpseClutterMeshFilename.IsEmpty() &&
@@ -1862,7 +1884,11 @@ bool ARedFactionImportedMeshActor::EnterDecodedClutterDestroyedState(
     bCreateCollision = bUsingCorpseMesh && bCorpseClutterCollision;
     bCurrentClutterObjectCollision =
         bUsingCorpseMesh && bCorpseClutterObjectCollision;
-    if (DestroyedVisual.IsEmpty() || bUsingDebrisVisual)
+    if (LeavesBody())
+    {
+        ConfigureCurrentCollision(false);
+    }
+    else if (DestroyedVisual.IsEmpty() || bUsingDebrisVisual)
     {
         ClearDecodedClutterVisual();
     }
@@ -2640,6 +2666,17 @@ void ARedFactionImportedMeshActor::RefreshGraphicsPipelineVisual(
             *GetNameSafe(this),
             *Error);
     }
+    else if (GraphicsPipeline != ERedFactionGraphicsPipeline::Original)
+    {
+        ApplyNonWorldLighting(nullptr);
+    }
+}
+
+void ARedFactionImportedMeshActor::ApplyNonWorldLighting(
+    const ARedFactionImportedLevelActor* OriginalLighting)
+{
+    ARedFactionImportedLevelActor::ApplyNonWorldVertexColors(
+        ProceduralMeshComponent, DecodedVisualSections, OriginalLighting);
 }
 
 void ARedFactionImportedMeshActor::HandleGraphicsPipelineChanged(

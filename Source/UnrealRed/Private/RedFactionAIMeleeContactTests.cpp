@@ -2,6 +2,7 @@
 #include "RedFactionAIShotPlan.h"
 #include "RedFactionBrowserCharacter.h"
 #include "RedFactionImportedLevelActor.h"
+#include "RedFactionRealLevelTestFixture.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "AI/NavigationSystemBase.h"
@@ -75,6 +76,10 @@ bool FRedFactionAltAIMeleeContactRuntimeTest::RunTest(const FString& Parameters)
     World->InitializeActorsForPlay(FURL());
     World->BeginPlay();
     World->GetWorldSettings()->NotifyBeginPlay();
+    // COMMON body identities need an imported level with published geometry.
+    FString DisplacedLevelError;
+    if (!TestNotNull(TEXT("A displaced retail level publishes COMMON ownership"),
+        RedFactionRealLevelTest::SpawnDisplacedRetailLevel(World, DisplacedLevelError))) { AddError(DisplacedLevelError); return false; }
     FActorSpawnParameters Spawn;
     Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
     auto* Body = World->SpawnActor<ARedFactionBrowserCharacter>(FVector(0, 0, 96), FRotator::ZeroRotator, Spawn);

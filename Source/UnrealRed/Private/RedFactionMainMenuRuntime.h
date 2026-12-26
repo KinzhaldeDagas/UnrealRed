@@ -9,6 +9,7 @@ enum class ERedFactionMainMenuEntry : uint8
     Save,
     Multiplayer,
     Options,
+    Graphics,
     Return,
     Extras,
     Quit,

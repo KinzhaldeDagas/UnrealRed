@@ -189,3 +189,6 @@ ERedFactionNativeGeometrySweepStatus BuildRedFactionNativeGeometryFaceCache(
     const FVector3f& Minimum, const FVector3f& Maximum,
     FRedFactionNativeGeometryFaceCache& Cache, FString& OutError);
 void ClearRedFactionNativeGeometryFaceCache(FRedFactionNativeGeometryFaceCache& Cache);
+
+bool QueryRedFactionMode12Cover(const TSharedPtr<const FRedFactionNativeGeometryScene>& Scene,
+    const FVector3f& Start, const FVector3f& End, bool& Blocked, FString& Error, uint32 Mask = 17);

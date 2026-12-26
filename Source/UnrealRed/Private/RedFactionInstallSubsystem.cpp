@@ -10,6 +10,7 @@
 #include "Misc/ScopeLock.h"
 #include "RedFactionImportLibrary.h"
 #include "RedFactionInstallSettings.h"
+#include "RedFactionSavedInstall.h"
 #include "RedFactionVppMountOrder.h"
 #include "RedFactionVirtualFileSourceIdentity.h"
 #include "RedFactionInstallSourceSnapshot.h"
@@ -550,6 +551,7 @@ namespace
 void URedFactionInstallSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
     Super::Initialize(Collection);
+    SavedInstallRoot = RedFactionSavedInstall::GetRoot();
     bInstallSourceDeinitialized = false;
 
     const URedFactionInstallSettings* Settings = GetDefault<URedFactionInstallSettings>();
@@ -672,6 +674,29 @@ bool URedFactionInstallSubsystem::SetRuntimeInstallRootOverride(const FString& A
     URedFactionImportLibrary::ResetRuntimePreviewCaches();
     OutError.Reset();
     return true;
+}
+
+bool URedFactionInstallSubsystem::RememberInstallRoot(const FString& InstallRoot, FString& OutError) const
+{
+    FString NormalizedRoot;
+    if (!TryNormalizeInstallRoot(InstallRoot, NormalizedRoot, &OutError)) return false;
+    RedFactionSavedInstall::SetRoot(NormalizedRoot);
+    OutError.Reset();
+    return true;
+}
+
+bool URedFactionInstallSubsystem::ConsumeStartupAutoLoad(const bool bUnattended, const FString& CommandLine)
+{
+    if (bStartupAutoLoadConsumed) return false;
+    bStartupAutoLoadConsumed = true;
+    if (bUnattended || SavedInstallRoot.IsEmpty() || !RedFactionSavedInstall::IsAutoLoadEnabled() ||
+        FParse::Param(*CommandLine, TEXT("RFNoAutoLoad")) || FParse::Param(*CommandLine, TEXT("RFAutoStart")))
+    {
+        return false;
+    }
+    // A different folder on the command line was chosen for this run only.
+    const FString Root = ResolveInstallRoot(nullptr);
+    return Root.IsEmpty() || FPaths::IsSamePath(Root, SavedInstallRoot);
 }
 
 bool URedFactionInstallSubsystem::EnumerateInstallFiles(const FString& RelativeDirectory, bool bRecursive, TArray<FString>& OutFiles, FString& OutError) const
@@ -1775,6 +1800,15 @@ FString URedFactionInstallSubsystem::ResolveInstallRoot(FString* OutError) const
     // host adaptation (see saved source-ownership-20260930 IDA evidence).
     auto ResolveSelected = [this, OutError](const TCHAR* SourceLabel, const FString& Candidate)
     {
+        // Asking the disk again for every lookup of a frame made a character
+        // changing its gun cost a long frame. The stamps of the files are still
+        // compared wherever a physical check is forced.
+        if (!GIsAutomationTesting && IsInGameThread() && RootCheckedInFrame == GFrameCounter &&
+            RootCheckedCandidate.Equals(Candidate, ESearchCase::CaseSensitive))
+        {
+            if (OutError) OutError->Reset();
+            return RootCheckedResult;
+        }
         FString ResolvedRoot;
         FString Error;
         if (!TryNormalizeInstallRoot(Candidate, ResolvedRoot, &Error))
@@ -1788,6 +1822,12 @@ FString URedFactionInstallSubsystem::ResolveInstallRoot(FString* OutError) const
         if (OutError)
         {
             OutError->Reset();
+        }
+        if (IsInGameThread())
+        {
+            RootCheckedInFrame = GFrameCounter;
+            RootCheckedCandidate = Candidate;
+            RootCheckedResult = ResolvedRoot;
         }
         return ResolvedRoot;
     };
@@ -1805,6 +1845,10 @@ FString URedFactionInstallSubsystem::ResolveInstallRoot(FString* OutError) const
     if (!EnvInstallRoot.IsEmpty())
     {
         return ResolveSelected(TEXT("Environment variable"), EnvInstallRoot);
+    }
+    if (!SavedInstallRoot.IsEmpty())
+    {
+        return ResolveSelected(TEXT("Saved folder"), SavedInstallRoot);
     }
     const FString SettingsRoot = GetDefault<URedFactionInstallSettings>()->InstallRoot.Path;
     if (!SettingsRoot.IsEmpty())

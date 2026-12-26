@@ -5,6 +5,7 @@
 #include "RedFactionPushRegion.h"
 #include "RedFactionNativeMissionImportLease.h"
 #include "RedFactionNativeGeometryShapeSweep.h"
+#include "RedFactionNativeGeometryScene.h"
 #include "RedFactionNativeGeometryWorldContacts.h"
 #include "RedFactionInstallSubsystem.h"
 #include "RedFactionMultiplayerState.h"
@@ -154,7 +155,8 @@ bool ARedFactionImportedLevelActor::ResolveWeaponDropSupportFromHostFloor(
     OutHasSupportObject = false;
     if (!IsImportedRuntimeGeometryPublished() || !IsValid(FloorComponent) ||
         FloorComponent->GetWorld() != GetWorld()) return false;
-    if (FloorComponent == ProceduralMeshComponent.Get()) return true;
+    if (FloorComponent == ProceduralMeshComponent.Get() ||
+        FloorComponent == LiquidCollisionComponent.Get()) return true;
     const AActor* FloorActor = FloorComponent->GetOwner();
     if (!IsValid(FloorActor) || FloorActor->IsActorBeingDestroyed()) return false;
     // 4D9960 distinguishes world solid from a resolved common support object.
@@ -217,6 +219,18 @@ bool ARedFactionImportedLevelActor::QueryImportedNativePickupObstruction(
     return true;
 }
 
+bool ARedFactionImportedLevelActor::QueryImportedNativeRoomAtWorldPoint(const FVector& Point,int32& OutRoom) const
+{
+    OutRoom=INDEX_NONE;
+    if(Point.ContainsNaN() || !EnsureImportedRuntimeGeometry())return false;
+    const int64 Gen=GetImportedLevelGeneration();const uint64 Pub=GetImportedRuntimeGeometryPublicationEpoch();
+    const FTransform Frame=GetActorTransform();const FVector P=Frame.InverseTransformPosition(Point)/100.0;
+    int32 Room=INDEX_NONE;
+    if(!RuntimeGeometry.QueryNativeRoomRF(FVector3f(P.X,P.Z,-P.Y),Room) || !IsImportedRuntimeGeometryPublished() ||
+        GetImportedLevelGeneration()!=Gen || GetImportedRuntimeGeometryPublicationEpoch()!=Pub || !GetActorTransform().Equals(Frame,0.0))return false;
+    OutRoom=Room;return true;
+}
+
 bool ARedFactionImportedLevelActor::QueryImportedOriginalAIAcquisitionGeometry(
     const FVector& WorldStart, const FVector& WorldEnd, int32& OutStartRoom, int32& OutEndRoom,
     bool& OutObstructed, FString& OutError) const
@@ -252,8 +266,27 @@ bool ARedFactionImportedLevelActor::QueryImportedOriginalAIAcquisitionGeometry(
     OutError.Reset(); return true;
 }
 
+bool ARedFactionImportedLevelActor::QueryImportedNativeMode12CoverRF(
+    const FVector3f& Start, const FVector3f& End, bool& Blocked, FString& Error) const
+{
+    return QueryNativeAIObstructionRF(Start, End, 17, Blocked, Error);
+}
+
 bool ARedFactionImportedLevelActor::QueryImportedNativeAISightObstructionRF(
-    const FVector3f& RawStart, const FVector3f& RawEnd, bool& OutObstructed, FString& OutError) const
+    const FVector3f& Start, const FVector3f& End, bool& Blocked, FString& Error) const
+{
+    return QueryNativeAIObstructionRF(Start, End, 3, Blocked, Error);
+}
+
+bool ARedFactionImportedLevelActor::QueryImportedProbeGeometryRF(
+    const FVector3f& Start, const FVector3f& End, uint32 Mask, bool& Blocked, FString& Error) const
+{
+    if (Mask != 0x21 && Mask != 0x27) return false;
+    return QueryNativeAIObstructionRF(Start, End, Mask, Blocked, Error);
+}
+
+bool ARedFactionImportedLevelActor::QueryNativeAIObstructionRF(
+    const FVector3f& RawStart, const FVector3f& RawEnd, uint32 Mask, bool& OutObstructed, FString& OutError) const
 {
     OutObstructed = false;
     if (RawStart.ContainsNaN() || RawEnd.ContainsNaN() || (RawEnd - RawStart).ContainsNaN() ||
@@ -273,14 +306,21 @@ bool ARedFactionImportedLevelActor::QueryImportedNativeAISightObstructionRF(
     if (Moving)
     {
         if (!IsValid(Moving) || !Moving->GetActorTransform().Equals(Frame, 0.0) ||
-            !Moving->QueryNativeAISightSegmentObstructionRF(RawStart, RawEnd, Generation, bHit, OutError) || !Current())
+            !(Mask != 3 ? Moving->QueryNativeMode12CoverRF(RawStart, RawEnd, Generation, bHit, OutError, Mask) :
+                Moving->QueryNativeAISightSegmentObstructionRF(RawStart, RawEnd, Generation, bHit, OutError)) || !Current())
             return false;
         if (bHit) { OutObstructed = true; OutError.Reset(); return true; }
     }
     else if (!ImportedLevel.MovingSolids.IsEmpty())
     { OutError = TEXT("Native sight has authored type9 solids without a current provider."); return false; }
-    if (!EnsureImportedRuntimeGeometry() || !Current() ||
-        !RuntimeGeometry.QueryNativeAISightSegmentObstructionRF(RawStart, RawEnd, bHit) || !Current())
+    if (!EnsureImportedRuntimeGeometry() || !Current()) return false;
+    if (Mask != 3)
+    {
+        TSharedPtr<const FRedFactionNativeGeometryScene> Scene;
+        if (!RuntimeGeometry.CaptureNativeScene(Scene) || !Current() ||
+            !QueryRedFactionMode12Cover(Scene, RawStart, RawEnd, bHit, OutError, Mask) || !Current()) return false;
+    }
+    else if (!RuntimeGeometry.QueryNativeAISightSegmentObstructionRF(RawStart, RawEnd, bHit) || !Current())
     { OutError = TEXT("The committed native world sight query provider is unavailable."); return false; }
     OutObstructed = bHit;
     OutError.Reset();

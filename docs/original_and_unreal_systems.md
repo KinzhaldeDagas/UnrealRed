@@ -33,6 +33,8 @@ The [correction plan](../reversed/reports/unrealred_correction_pass_plan_rf_i64_
 
 The [Unreal graphics implementation](../reversed/reports/unrealred_unreal_graphics_pipeline_implementation_20260905.md) adds current-pose shading, texture-group sampling, normal-aware roughness processing, corrected modern light transforms and budgets, and hardware-aware indirect lighting. Its report records engine, content and runtime validation separately from RF fidelity.
 
+The Unreal look holds a frame rate by adjusting its internal rendering resolution between 50 and 100 percent of the window; TSR scales the picture up. `RF.UnrealFrameRate` sets the target (60 by default) and 0 renders in full. Original always renders in full. A dynamic-resolution value typed into the console keeps precedence.
+
 The [Unreal combat AI guide](unreal_combat_ai.md) describes the improved Alt AI weapon decisions, perception, tactical movement and synchronization. Its [implementation report](../reversed/reports/unrealred_unreal_ai_implementation_20260905.md) records the shared runtime navigation correction and integrated validation.
 
 The [weapon recovery extension](../reversed/reports/unrealred_unreal_ai_scavenging_implementation_20260905.md) adds visible, reachable dropped-weapon decisions for free-roaming Alt AI enemies and corrects shared drop lifetime and reload/pickup transactions. Authored mission loadouts remain excluded from autonomous recovery.

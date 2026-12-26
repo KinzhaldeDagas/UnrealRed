@@ -191,6 +191,16 @@ public:
         const FString& EmitterName,
         FString& OutError);
 
+    // An emitter that stands in the level. It lives as long as the level does.
+    bool ConfigureLevelEmitter(
+        ARedFactionImportedLevelActor* InLevelActor,
+        const struct FRedFactionLevelParticleEmitter& Emitter,
+        bool bEnabled,
+        FString& OutError);
+    bool SetLevelEmitterEnabled(bool bEnabled);
+    static FRedFactionWeaponParticleEmitterDefinition MakeLevelEmitterDefinition(
+        const struct FRedFactionLevelParticleEmitter& Emitter);
+
     bool ConfigureImpact(
         ARedFactionImportedLevelActor* InLevelActor,
         const TArray<FString>& ImpactVclipNames,
@@ -227,7 +237,8 @@ public:
         float RadiusCentimeters,
         float LifeSeconds,
         const FLinearColor& Color,
-        FString& OutError);
+        FString& OutError,
+        bool bGlow = false);
 
     static bool ResolveImpactFoleySoundSets(
         UObject* WorldContextObject,
@@ -329,7 +340,8 @@ private:
         float RadiusCentimeters,
         float LifeSeconds,
         const FLinearColor& Color,
-        FString& OutError);
+        FString& OutError,
+        bool bGlow = false);
     bool ApplyDirectVfxFrame(
         FString LogicalFileName,
         int32 FrameIndex,
@@ -362,6 +374,8 @@ private:
     void UpdateParticles(float DeltaSeconds);
     void UpdateDirectVfx();
     void RebuildParticleMesh();
+    // Unreal look: glowing particles light what is around them.
+    void RequestGlowLight();
     void HandleGraphicsPipelineChanged(ERedFactionGraphicsPipeline NewPipeline);
     bool HasPendingEmission() const;
     float RandomRange(float Minimum, float Maximum);
@@ -393,6 +407,7 @@ private:
     bool bConfigured = false;
     bool bEmitterTickInProgress = false;
     bool bTrailEffect = false;
+    bool bLevelEmitter = false;
     bool bManualBurnPresentation = false;
     bool bBurnPresentationBound = false;
     uint64 ManualBurnPublicationEpoch = 0;

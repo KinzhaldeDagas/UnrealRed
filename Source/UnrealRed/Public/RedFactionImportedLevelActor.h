@@ -29,6 +29,8 @@ struct FRedFactionNativeGeometryShapeSweepResult;
 enum class ERedFactionNativeGeometrySweepStatus : uint8;
 enum class ERedFactionNativePushRegionStatus : uint8;
 struct FRedFactionMoverOccupancyState;
+class ARedFactionSkyActor;
+enum class ERedFactionSkyKind : uint8;
 class ARedFactionMovingGeometryActor;
 class FRedFactionOriginalAINavigationScene;
 class UProceduralMeshComponent;
@@ -43,6 +45,7 @@ class UMaterialInstanceDynamic;
 class USoundWaveProcedural;
 class ARedFactionBrowserCharacter;
 class ARedFactionWeaponPickupActor;
+class ARedFactionVfxItemActor;
 struct FRedFactionNativeMissionImportLease;
 struct FRedFactionDroppedWeaponPickup;
 class ARedFactionImportedMeshActor;
@@ -407,6 +410,17 @@ struct FRedFactionRuntimePushRegionState
 
 // UID-keyed mission owner state is independent of presentation arrays. The
 // generation prevents a late payload from being interpreted against another RFL.
+USTRUCT()
+struct FRedFactionMissionMusicState
+{
+    GENERATED_BODY()
+
+    UPROPERTY() int64 LevelGeneration = 0;
+    UPROPERTY() int32 EventIndex = INDEX_NONE;
+    // Counts the music events of the level, so that the same track can repeat.
+    UPROPERTY() int32 Revision = 0;
+};
+
 USTRUCT(BlueprintType)
 struct FRedFactionRuntimeMissionStatePayload
 {
@@ -866,6 +880,9 @@ public:
 
     UFUNCTION(BlueprintPure, Category="Red Faction|Import")
     bool IsImportedLevelReadyForNetworkGameplay() const;
+    // True while imported geometry exists but its collision is still cooking.
+    bool IsImportedCollisionCookPending() const;
+    bool IsInsideJumpPad(const FVector& WorldPosition) const;
 
     UFUNCTION(BlueprintPure, Category="Red Faction|Import")
     int64 GetImportedLevelGeneration() const
@@ -876,6 +893,10 @@ public:
     // Availability is separate from an unowned room or a valid trace miss.
     // Query-free publication gate for existing spatial-owner caches.
     bool IsImportedRuntimeGeometryPublished() const;
+    /** Whether the player looks from below the surface of a liquid. */
+    bool IsViewUnderLiquid() const { return bUnrealFogViewSubmerged; }
+    /** How much of the painted light counts here: all of it, except under a real sky. */
+    float PaintedLightShareAt(const FVector& WorldPosition) const;
     bool IsNativeMovingSolidBirthCurrent(const FRedFactionNativeMovingSolidBirthCohort& Cohort,
         FString& OutError) const;
     // Retained geometry owners must also match the original import source.
@@ -901,8 +922,18 @@ public:
     bool QueryImportedNativePickupObstruction(const FVector& WorldStart, const FVector& WorldEnd,
         bool& OutObstructed, FString& OutError) const;
     //402160->4D0220mask3, geometry only. Points are raw level RF coordinates.
+    bool QueryImportedNativeRoomAtWorldPoint(const FVector& Point,int32& OutRoom) const;
+    // Rooms whose lamps matter to a view that sees the rooms in Seen.
+    static TBitArray<> ResolveRoomsLitForView(const FRedFactionLevelGeometry& Level,
+        const TBitArray<>& Seen, int32 ViewRoom, TConstArrayView<FSphere> Holes);
+    // Leaves out lamps that reach none of them. Without Seen, all lamps are drawn.
+    void PresentLampsForView(const TBitArray<>* Seen, int32 ViewRoom);
     bool QueryImportedOriginalAIAcquisitionGeometry(const FVector& WorldStart, const FVector& WorldEnd,
         int32& OutStartRoom, int32& OutEndRoom, bool& OutObstructed, FString& OutError) const;
+    bool QueryImportedProbeGeometryRF(const FVector3f& Start, const FVector3f& End,
+        uint32 Mask, bool& Blocked, FString& Error) const;
+    bool QueryImportedNativeMode12CoverRF(const FVector3f& Start, const FVector3f& End,
+        bool& Blocked, FString& Error) const;
     bool QueryImportedNativeAISightObstructionRF(const FVector3f& RawStart,
         const FVector3f& RawEnd, bool& OutObstructed, FString& OutError) const;
     bool CaptureNativeConstructorRoomReceipt(int32 SerializedOrdinal,
@@ -1183,6 +1214,7 @@ public:
         float& OutRemainingSeconds,
         float& OutTotalSeconds) const;
     bool GetOrdinaryHUDMessage(FRedFactionHUDMessageState& OutState) const;
+    void ShowOrdinaryNote(const FString& Text, float Seconds);
     bool GetPersonaHUDMessage(FRedFactionHUDMessageState& OutState) const;
     bool RetirePersonaHUDMessage(uint64 Sequence, int64 LevelGeneration);
     bool AllowsPersonaHUD(bool bPersonaFlagEnabled) const;
@@ -1212,6 +1244,36 @@ public:
     UFUNCTION(BlueprintCallable, Category="Red Faction|Runtime")
     void SetImportedWorldPaused(bool bPaused);
 
+    // Where a security camera entity looks from, in world space.
+    bool ResolveImportedMonitorCamera(int64 EntityUid, FTransform& OutWorldTransform) const;
+    class ARedFactionSecurityCameraActor* FindImportedSecurityCamera(int64 EntityUid) const;
+    class ARedFactionVehicleActor* FindImportedVehicle(int64 EntityUid) const;
+    bool OrderImportedVehicle(int64 Uid, struct FRedFactionMissionOrder&& Order);
+    // Animals, robots and automatic turrets (RedFactionImportedLevelActorCreatures.cpp).
+    class ARedFactionCreatureActor* FindImportedCreature(int64 EntityUid) const;
+    // The height of the surface above a point in water, or false outside.
+    bool FindLiquidSurface(const FVector& WorldPoint, double& OutSurface) const;
+    // A way through the air or water along the navigation points of the level.
+    bool FindImportedRoute(const FVector& From, const FVector& To, float Radius, TArray<FVector>& OutPoints) const;
+    bool FillImportedWaypoints(const FString& ListName, const FString& Method, struct FRedFactionMissionOrder& Order) const;
+    // Characters with something special in the level file
+    // (RedFactionImportedLevelActorCharacters.cpp).
+    static bool IsAuthoredBody(const FRedFactionLevelEntity& Entity);
+    bool PlaceAuthoredBody(const FRedFactionLevelEntity& Entity);
+    ARedFactionBrowserCharacter* FindPlacedBody(int64 Uid) const;
+    void EquipAuthoredCharacter(const FRedFactionLevelEntity& Entity, ARedFactionBrowserCharacter& Character);
+    bool StartAuthoredRoute(int64 Uid, ARedFactionBrowserCharacter& Character) const;
+    class ARedFactionVehicleActor* FindUsableVehicle(const FVector& Eye, const FVector& Direction) const;
+    bool BoardImportedVehicle(ARedFactionBrowserCharacter& Player, class ARedFactionVehicleActor& Vehicle);
+    // Tells the level that the player wants out; the level may refuse.
+    bool MayLeaveImportedVehicle();
+    // The vehicle the player drove out of the last level.
+    void BringImportedVehicle(ARedFactionBrowserCharacter& Player, const FString& ClassName, float Life);
+    // A saved game: the vehicle the player sat in stands where it stood.
+    bool bKeepsRiddenVehicle = false;
+    // The monitor in reach that the player looks at, if its camera works.
+    class URedFactionSecurityMonitorComponent* FindUsableSecurityMonitor(const FVector& Eye, const FVector& Direction) const;
+
     UFUNCTION(BlueprintPure, Category="Red Faction|Runtime")
     bool IsImportedWorldPaused() const
     {
@@ -1229,6 +1291,12 @@ public:
 
     UFUNCTION(BlueprintCallable, Category="Red Faction|UnrealGeo")
     void SetGeoRegionsVisible(bool bVisible);
+
+    // For the Unreal way of destruction, which otherwise cuts anywhere. A level
+    // without regions keeps to its own hardness, as in the original.
+    void SetDamageKeptToGeoRegions(const bool bKept) { bDamageKeptToGeoRegions = bKept; }
+    bool IsDamageKeptToGeoRegions() const { return bDamageKeptToGeoRegions; }
+    bool IsImportedCutscenePlaying() const { return ImportedCutscene.IsSet(); }
 
     UFUNCTION(BlueprintPure, Category="Red Faction|UnrealGeo")
     bool AreGeoRegionsVisible() const
@@ -1250,6 +1318,9 @@ public:
     int64 GetClutterExplosionClockMilliseconds() const { return ClutterExplosionClock.Now(); }
     void QueueImportedClutterCommonObjectRemoval(ARedFactionImportedMeshActor* Actor, float DelaySeconds);
     FString ResolveImpactTextureName(const FHitResult& ImpactResult) const;
+
+    /** The hit is on an invisible opening to the sky, where nothing may land. */
+    bool IsSkyImpact(const FHitResult& ImpactResult) const;
     bool BuildOriginalProjectedShadowReceiverMesh(
         const FVector& SourceEntityPosition,
         const FVector& SourceEntityRoot,
@@ -1281,6 +1352,12 @@ public:
         FColor& OutColor,
         TConstArrayView<FRedFactionOriginalNonWorldPointLight> TransientPointLights = {});
 
+    // Writes Original's per-vertex lighting into a mesh's non-world sections, or
+    // puts their source colours back when no lighting level is given.
+    static void ApplyNonWorldVertexColors(
+        UProceduralMeshComponent* Component,
+        const TArray<FRedFactionMeshSection>& Sections,
+        const ARedFactionImportedLevelActor* OriginalLighting);
     bool BuildOriginalNonWorldVertexColors(
         const TArray<FVector>& WorldPositions,
         const TArray<FVector>& WorldNormals,
@@ -1635,19 +1712,33 @@ public:
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, SaveGame, ReplicatedUsing=OnRep_RuntimeMissionStates, Category="Red Faction|Mission")
     FRedFactionRuntimeMissionStatePayload RuntimeMissionStatePayload;
 
+    // A level the player comes back to must not run its opening scripts again.
+    bool bOpensFromMemory = false;
+    bool CaptureLevelMemory(struct FRedFactionLevelMemory& OutMemory) const;
+    // False while its characters are still being made.
+    bool CanRestoreLevelMemory() const;
+    bool RestoreLevelMemory(const struct FRedFactionLevelMemory& Memory, FString& OutError);
+
 private:
+    bool QueryNativeAIObstructionRF(const FVector3f& Start, const FVector3f& End, uint32 Mask,
+        bool& Blocked, FString& Error) const;
     void UpdateDecodedClutterDeaths(float DeltaSeconds);
     FRedFactionClutterExplosionClock ClutterExplosionClock;
     int64 ClutterExplosionClockGeneration = -1;
+    friend class URedFactionGlassPhysicsSubsystem;
+    friend class FRedFactionSkyRetailTest;
     friend class FRedFactionAltAIDroppedPickupTransactionTest;
+    friend class FRedFactionLevelOverlayRetailTest;
     friend class FRedFactionAIWeaponScavengingRuntimeTest;
     friend class FRedFactionAIWeaponScavengingFairnessRuntimeTest;
     friend class FRedFactionAltAIProjectileOriginRuntimeTest;
+    friend class FRedFactionAIEvasionRuntimeTest;
     friend class FRedFactionAltAIProjectileAdmissionRuntimeTest;
     friend class FRedFactionAltAIMeleeContactRuntimeTest;
     friend class FRedFactionAltAITargetRetirementRuntimeTest;
     friend class FRedFactionAIWeaponScavengingOwnershipRuntimeTest;
     friend class FRedFactionAIWeaponScavengingContactRuntimeTest;
+    friend class FRedFactionAIMapItemRuntimeTest;
     friend class FRedFactionAltAIReloadCoverRuntimeTest;
     friend class FRedFactionDroppedWeaponOwnershipRuntimeTest;
     friend class FRedFactionImportedNavigationRuntimeTest;
@@ -1703,6 +1794,9 @@ private:
     UFUNCTION()
     void OnRep_GlassBreakHistory();
 
+    UFUNCTION(NetMulticast, Unreliable)
+    void MulticastStrikeGlassPieces(FVector Start, FVector End, float ImpulseStrength);
+
     UFUNCTION(NetMulticast, Reliable)
     void MulticastReactivateOriginalGlassShards(
         FVector WorldOrigin,
@@ -1717,6 +1811,14 @@ private:
 
     UFUNCTION(NetMulticast, Reliable)
     void MulticastDecodedClutterExplosion(int64 Generation, int32 ClutterIndex, int64 ClutterUid);
+
+    // Mission music and sounds of a LAN match, by event index and direction.
+    UFUNCTION(NetMulticast, Reliable)
+    void MulticastImportedMissionSound(int64 Generation, int32 EventIndex, bool bForward);
+    // The current track. Players who join later start it, too.
+    UPROPERTY(Replicated)
+    FRedFactionMissionMusicState MissionMusicState;
+    int32 PresentedMissionMusicRevision = 0;
 
     UFUNCTION()
     void OnRep_RuntimePickupStates();
@@ -1763,6 +1865,16 @@ private:
     void ClearAuthoredSkyMesh();
     bool RebuildAuthoredSkyMesh(FString& OutError);
     void UpdateAuthoredSky(float DeltaSeconds);
+
+    // The real sky of the Unreal look (RedFactionImportedLevelActorSky.cpp).
+    bool HasRealSky() const;
+    float GetSkyHour() const;
+    void ResolveSkyOpenings();
+    void ClearRealSky();
+    void UpdateRealSky(const FQuat& StarRotation);
+    void ApplyRealSkyToLevelLight();
+    void SharePaintedLight(float Share);
+    void NoteSkyRoomsInView(const TBitArray<>* Lit);
     bool BeginNativeMissionImport(FString& OutError);
     bool PublishNativeMissionImport(int64 Generation, FString& OutError);
     void RetireNativeMissionImport();
@@ -1770,6 +1882,7 @@ private:
     void ReleaseRuntimeMemory();
     void RebuildMarkers();
     void RebuildSpawnedWeaponPickups();
+    void SpawnImportedTeamBanner(const FRedFactionLevelItem& Item);
     void InitializeRuntimePickupStates();
     bool ValidateRuntimePickupStates() const;
     void ApplyRuntimePickupStates();
@@ -1787,6 +1900,38 @@ private:
         bool bDedicatedAutoUse = false, bool bDeferredAirlock = false, bool bSuppressMovers = false);
     void UpdatePendingImportedTriggerActivations();
     void RebuildSpawnedClutterActors();
+    void SpawnImportedSecurityCameras();
+    // Vehicles (RedFactionImportedLevelActorVehicles.cpp).
+    void SpawnImportedVehicles();
+    class ARedFactionVehicleActor* SpawnImportedVehicle(const FString& ClassName, int64 Uid, int32 Index,
+        const FTransform& Place, float Life, int32 Friendliness, const FString& Weapon = FString());
+    void DispatchImportedVehicleEvents(ERedFactionLevelEventKind Kind);
+    void CaptureVehicleMemory(struct FRedFactionLevelMemory& Out) const;
+    void RestoreVehicleMemory(const struct FRedFactionLevelMemory& Memory);
+    void SpawnImportedCreatures();
+    void CaptureCreatureMemory(struct FRedFactionLevelMemory& Out) const;
+    void RestoreCreatureMemory(const struct FRedFactionLevelMemory& Memory);
+    void UpdateImportedSecurityCameras(float DeltaSeconds);
+    // Movers' passengers, vehicle crews and the events about them:
+    // RedFactionImportedLevelActorMissionObjects.cpp.
+    struct FImportedRider
+    {
+        FTransform Record;
+        FTransform Pose;
+    };
+    TMap<int64, FImportedRider> ImportedRiders;
+    TSet<int64> DetachedRiderUids;
+    void ClearPlacedBodies();
+    TMap<int64, TWeakObjectPtr<ARedFactionBrowserCharacter>> PlacedBodies;
+    TMap<FString, FString> ClutterModelsByClass;
+    int64 ImportedRiderGeneration = INDEX_NONE;
+    float SecondsUntilCrewLook = 0.0f;
+    void ResetImportedRiders();
+    void UpdateImportedRiders(float DeltaSeconds);
+    void SeatImportedVehicleCrews();
+    void DetachImportedRider(int64 Uid);
+    void ApplyImportedObjectEffect(const FRedFactionLevelEvent& Event, bool bForward);
+    void RaiseImportedSecurityCameraAlert(ARedFactionSecurityCameraActor& Camera, ARedFactionBrowserCharacter& Player);
     void RebuildRetailHUDTargetRegistry(
         const TMap<FString, const FRedFactionClutterClassDefinition*>& DefinitionsByClass);
     void InitializeRuntimeClutterStates(
@@ -1796,6 +1941,14 @@ private:
     bool ToggleImportedClutterSkin(int32 ClutterIndex);
     void UpdateImportedTriggerClutterResets(double NowSeconds, int32 OnlyTriggerIndex = INDEX_NONE);
     void RebuildSpawnedLevelLights();
+    bool KeepRuntimeLightsForView(const FVector& ViewLocation, int32 ViewRoomIndex);
+    bool bLampsLeftOut = false;
+    // One solid piece of the level for lamp shadows.
+    void RefreshShadowShape();
+    UPROPERTY(Transient)
+    TObjectPtr<UProceduralMeshComponent> ShadowShapeMeshComponent;
+    uint32 ShadowShapeFingerprint = 0;
+    float ResolveUnrealLightFillPressure(int32 ViewRoomIndex, int32 LightCount) const;
     void RefreshOriginalRuntimeLightReceiversAfterGeometryMutation();
     void ClearOriginalDynamicLightMesh();
     bool RebuildOriginalDynamicLightMesh(FString& OutError);
@@ -1809,6 +1962,9 @@ private:
     void UnregisterOriginalNonWorldLightingReceiver(
         ARedFactionBrowserCharacter* Character, int64 ExpectedLevelGeneration);
     void FlushOriginalNonWorldLightingReceivers();
+    // Pickups and mesh objects are lit the way characters are.
+    void RelightOriginalNonWorldProps(float DeltaSeconds);
+    float OriginalPropRelightSeconds = 0.0f;
     int32 CountEligibleOriginalTransientWorldPointLights() const;
     bool RebuildOriginalTransientDynamicLightMesh(FString& OutError);
     void RefreshOriginalTransientDynamicLightMesh();
@@ -1833,6 +1989,9 @@ private:
     void ApplyRuntimeMissionStatePresentation();
     void CommitRuntimeMissionStateChanges();
     bool ApplyImportedPushRegionState(const FRedFactionLevelEvent& Event, bool bEnabled);
+    void TickJumpPads();
+    // Characters already inside a pad, so its sound plays once per launch.
+    TSet<TWeakObjectPtr<ACharacter>> JumpPadRiders;
     bool ValidateImportedPushRegionStateTargets(
         const FRedFactionLevelEvent& Event, bool bForward, FString& OutError) const;
     bool ApplyRuntimeAmbientSoundPresentationByUid(int64 SoundUid, bool bEnabled);
@@ -1946,6 +2105,8 @@ private:
     void ClearGeoRegionVisualization();
     void RebuildGeoRegionVisualization();
 
+    bool bDamageKeptToGeoRegions = false;
+
     UPROPERTY(Transient)
     bool bGeoRegionsVisible = false;
 
@@ -1963,6 +2124,9 @@ private:
 
     UPROPERTY(Transient)
     TArray<TObjectPtr<ARedFactionWeaponPickupActor>> SpawnedWeaponPickups;
+
+    UPROPERTY(Transient)
+    TArray<TObjectPtr<ARedFactionVfxItemActor>> SpawnedTeamBanners;
     // Host construction/retirement fence; a nested rebuild supersedes old IO.
     uint64 NativeItemRebuildSerial = 0;
     TSharedPtr<FRedFactionNativeMissionImportLease> NativeMissionImportLease;
@@ -2015,6 +2179,21 @@ private:
     UPROPERTY(Transient)
     TObjectPtr<ASkyAtmosphere> ImportedEnvironmentSkyAtmosphere;
 
+    UPROPERTY(Transient)
+    TObjectPtr<ARedFactionSkyActor> RealSky;
+
+    TArray<int32> SkyOpeningRooms;
+    TSet<int32> OutdoorRooms;
+    // The whole painted light of each outdoor material.
+    TMap<TWeakObjectPtr<UMaterialInstanceDynamic>, float> PaintedLight;
+    float PaintedLightShare = 1.0f;
+    double NextPaintedLightSeconds = 0.0;
+    ERedFactionSkyKind RealSkyKind{};
+    bool bSkyInView = true;
+    float UnderSky = 0.0f;
+    bool bViewUnderOpenSky = false;
+    bool bVolumetricFogHeldBack = false;
+
     uint32 ImportedEnvironmentSkyCaptureSignature = 0;
     uint32 ImportedEnvironmentManualSkyRecaptureCount = 0;
     bool bHasImportedEnvironmentSkyCaptureSignature = false;
@@ -2058,6 +2237,56 @@ private:
     FUnrealGeoTopologySnapshot UnrealGeoTopologySnapshot;
     FUnrealGeoTopologySnapshot ImportedBaseUnrealGeoTopologySnapshot;
     mutable FRedFactionRuntimeGeometry RuntimeGeometry;
+
+    // Liquid is not solid to players: its authored faces collide on a twin
+    // component they pass through (traces and AI still hit it), and they swim.
+    void UpdateLiquidCollision();
+    void UpdateLiquidSwimming();
+    void UpdateLiquidSounds();
+    // Water that rises or falls (Set_Liquid_Depth): the rooms' uids, the new
+    // depth in centimeters and how long it takes.
+    struct FImportedLiquidMove
+    {
+        int64 Generation = 0;
+        int32 RoomIndex = INDEX_NONE;
+        float From = 0.0f;
+        float To = 0.0f;
+        float Seconds = 0.0f;
+        float Elapsed = 0.0f;
+    };
+    TArray<FImportedLiquidMove> ImportedLiquidMoves;
+    TMap<int32, float> MovedLiquidDepths;
+    int64 MovedLiquidGeneration = 0;
+    void MoveImportedLiquid(int64 RoomUid, float Depth, float Seconds);
+    void StopImportedLiquid(int64 RoomUid);
+    void UpdateImportedLiquidMoves(float DeltaSeconds);
+    bool IsLiquidSurfaceSection(int32 SectionIndex) const;
+    UPROPERTY(Transient)
+    TObjectPtr<UProceduralMeshComponent> LiquidCollisionComponent;
+    UPROPERTY(Transient)
+    TObjectPtr<class APhysicsVolume> LiquidWaterVolume;
+    TArray<int32> LiquidCollisionSections;
+    uint64 LiquidCollisionKey = 0;
+
+    // Water and lava surfaces, drawn by the Unreal pipeline only.
+    void UpdateUnrealLiquidSurfaces();
+    UPROPERTY(Transient)
+    TObjectPtr<UProceduralMeshComponent> UnrealLiquidMeshComponent;
+    TArray<int32> UnrealLiquidRooms;
+    uint64 UnrealLiquidSurfaceKey = 0;
+    // Pictures the designer put on the walls, and the bags of sandbag walls.
+    void UpdateLevelOverlays();
+    UPROPERTY(Transient)
+    TObjectPtr<UProceduralMeshComponent> LevelDecalMeshComponent;
+    UPROPERTY(Transient)
+    TObjectPtr<UProceduralMeshComponent> SandbagMeshComponent;
+    // Placed blood that the Unreal look draws wet.
+    UPROPERTY(Transient)
+    TArray<TObjectPtr<class UDecalComponent>> LevelBloodDecals;
+    uint64 LevelOverlayKey = 0;
+
+    // Authored opaque liquid faces that the drawn surface replaces.
+    TArray<int32> UnrealLiquidHiddenSections;
     TSharedPtr<const FRedFactionNativeMovingSolidBirthCohort> NativeMovingSolidBirth;
     uint64 MovingGeometryBuildSequence = 0;
     bool PrepareNativeMovingSolidBirth(const TSharedPtr<const FRedFactionNativeGeometryScene>& InitialStaticScene,
@@ -2086,7 +2315,12 @@ private:
         Unsupported,
         Character,
         AmbientSound,
-        Light
+        Light,
+        Event,
+        Trigger,
+        LevelEffect,
+        // Known to the level, but not (or no longer) in the world.
+        Absent
     };
     struct FImportedRemoveObjectTarget
     {
@@ -2141,11 +2375,24 @@ private:
     bool IsImportedTriggerRetired(int32 TriggerIndex) const;
     friend class FRedFactionTriggerAttachmentWorldTest;
     TSet<int32> ForwardEnabledTriggerScanIndices;
+    // Events deleted by Remove_Object. The deletion is deferred to the next
+    // drain, like that of every other common object.
+    TSet<int64> PendingRemovedImportedEventUids;
+    TSet<int64> RemovedImportedEventUids;
+    int64 RemovedImportedEventGeneration = INDEX_NONE;
+    bool IsImportedEventRemoved(int64 EventUid) const;
+    void QueueImportedEventRemoval(int64 EventUid);
+    bool QueueImportedTriggerRemoval(int32 TriggerIndex);
+    // Links a trigger cannot run are skipped and reported once.
+    TSet<TPair<int64, int64>> ReportedUnsupportedTriggerLinks;
+    TMap<int32, double> UnsupportedTriggerRetryTimes;
+    void ReportUnsupportedTriggerLink(const TCHAR* Source, int64 TriggerUid, int64 TargetUid, const FString& Reason);
     void RegisterImportedClutterCommonObject(ARedFactionImportedMeshActor* Actor);
     bool EnableImportedTriggerByUid(int64 TriggerUid, bool bEnable = true);
     void UpdateForwardEnabledTriggerScans();
     bool IsActorInsideRuntimeTrigger(int32 TriggerIndex, const AActor* Actor) const;
     void UpdateImportedTriggerMovementScans();
+    void UpdateSharedMissionTriggerScans(int64 Generation);
     void AdvanceImportedTriggerClock(float DeltaSeconds);
     void InitializeImportedAirlocks();
     bool AdmitImportedAirlockQuery(int32 TriggerIndex, AActor* Activator, bool bExplicitUse, bool& bOutDelayed);
@@ -2172,6 +2419,8 @@ private:
     int64 AutoTriggerBindingGeneration = INDEX_NONE;
     friend class FRedFactionTriggerUseWorldTest;
     friend class FRedFactionTriggerUseRetailTest;
+    friend class FRedFactionRetailDoorAutoOpenTest;
+    friend class FRedFactionRetailDoorNpcTest;
     friend class FRedFactionTriggerInsideTimeWorldTest;
     friend class FRedFactionTriggerInsideTimeRetailTest;
     friend class FRedFactionTriggerGeometryWorldTest;
@@ -2223,6 +2472,81 @@ private:
     TMap<int64, int64> MissionProtectionDeadlines;
     TMap<int64, bool> MissionCommonProtectionOverrides;
     TArray<TWeakObjectPtr<AActor>> MissionProtectionActors;
+    // Sound, damage, item, AI-order and logic events
+    // (RedFactionImportedLevelActorMissionEvents.cpp).
+    friend class FRedFactionMissionEffectsFixture;
+    struct FImportedMissionVoice
+    {
+        TWeakObjectPtr<UAudioComponent> Component;
+        float ReverseAfterSeconds = 0.0f;
+        bool bPaused = false;
+    };
+    struct FImportedCyclicTimer
+    {
+        bool bEnabled = false;
+        int32 FiredCount = 0;
+        float RemainingSeconds = 0.0f;
+    };
+    static bool IsImportedMissionEffectSharedInMultiplayer(ERedFactionLevelEventKind Kind);
+    // Emitters, bolts and cutscenes (RedFactionImportedLevelActorEffects.cpp).
+    struct FImportedCutsceneRun
+    {
+        int32 SceneIndex = INDEX_NONE;
+        int32 ShotIndex = INDEX_NONE;
+        float ShotSeconds = 0.0f;
+        bool bPlayerWasHidden = false;
+        TWeakObjectPtr<class ACameraActor> Camera;
+        TWeakObjectPtr<ARedFactionBrowserCharacter> Player;
+    };
+    TOptional<FImportedCutsceneRun> ImportedCutscene;
+    TMap<int64, TWeakObjectPtr<AActor>> LevelEffectActors;
+    // Emitters and bolts switched by the mission, and people whose death no
+    // longer ends the game.
+    TMap<int64, bool> MissionSwitches;
+    int64 LevelEffectGeneration = INDEX_NONE;
+    bool bMissionLost = false;
+    void SpawnImportedLevelEffects();
+    void DestroyImportedLevelEffects();
+    void SetImportedLevelEffectEnabled(int64 Uid, bool bEnabled);
+    bool StartImportedCutscene(int64 EventUid);
+    void BeginImportedCutsceneShot();
+    void UpdateImportedCutscene(float DeltaSeconds);
+    void StopImportedCutscene(bool bTellLevel);
+    void EndImportedGame(const FString& Name);
+    void UpdateImportedEndgameDeaths();
+    void SetImportedAlarmSiren(const FRedFactionLevelEvent& Event, bool bOn);
+    // Returns whether the event's own targets are activated afterwards.
+    bool ApplyImportedMissionEffect(const FRedFactionLevelEvent& Event, bool bForward);
+    void ApplyImportedMonitorState(const FRedFactionLevelEvent& Event);
+    void ApplyImportedMissionOrder(const FRedFactionLevelEvent& Event, bool bForward);
+    void UpdateImportedMissionEffects(float DeltaSeconds);
+    void ResetImportedMissionEffects();
+    void EnsureImportedMissionEffectGeneration();
+    void PresentImportedMissionSound(const FRedFactionLevelEvent& Event, bool bForward);
+    bool StartImportedMissionVoice(const FRedFactionLevelEvent& Event, const FString& FileName, float ReverseAfterSeconds);
+    void SetImportedMissionSoundsPaused(bool bPaused);
+    void ApplyImportedMissionDamage(AActor* Target, float Damage, const FString& DamageTypeName, bool bContinuous);
+    void ApplyImportedMissionExplosion(const FRedFactionLevelEvent& Event);
+    void GiveImportedMissionItem(const FRedFactionLevelEvent& Event);
+    void SetImportedNavigationPointEnabled(int64 PointUid, bool bEnabled);
+    void DispatchImportedMissionEventFromUpdate(int32 EventIndex);
+    // Characters and clutter by common UID. The position also covers events,
+    // items, triggers, target markers and movers.
+    AActor* ResolveImportedMissionActor(int64 Uid) const;
+    bool ResolveImportedMissionPosition(int64 Uid, FVector& OutWorldPosition) const;
+    void ForEachImportedMissionActor(const FRedFactionLevelEvent& Event, TFunctionRef<void(int64, AActor*)> Visit) const;
+    ARedFactionBrowserCharacter* GetImportedMissionPlayer() const;
+    int64 MissionEffectGeneration = INDEX_NONE;
+    TMap<int64, FImportedMissionVoice> MissionVoicesByEventUid;
+    TWeakObjectPtr<UAudioComponent> MissionMusic;
+    TMap<int64, FImportedCyclicTimer> MissionCyclicTimers;
+    TMap<int64, float> MissionWatchedHealthByUid;
+    TSet<int64> FiredMissionMonitorUids;
+    TMap<FString, int32> MissionGoals;
+    TMap<int32, float> MissionNavigationPointRadii;
+    TOptional<float> MissionPreviousGravityZ;
+    float MissionLastCountdownSeconds = 0.0f;
+    TWeakObjectPtr<AActor> ActiveMissionActivator;
     int64 WhenDeadMonitorGeneration = INDEX_NONE;
     TSet<int64> FiredWhenDeadEventUids;
     TSet<int64> ReportedUnsupportedWhenDeadEventUids;
@@ -2256,6 +2580,7 @@ private:
         bool bMissionGraphDispatch = false;
         int64 TriggerUid = -1;
         bool bForward = true;
+        TWeakObjectPtr<AActor> Activator;
     };
     TArray<FPendingImportedLightingEvent> PendingImportedLightingEvents;
     TMap<TWeakObjectPtr<ACharacter>, int32> ActiveLadderCharacters;
@@ -2280,10 +2605,20 @@ private:
     bool bHasOriginalFogViewState = false;
     int32 LastOriginalFogViewRoomIndex = INDEX_NONE;
     bool bLastOriginalFogViewUsesLiquid = false;
+    bool bUnrealFogViewSubmerged = false;
     int32 ActiveRuntimeLightCount = 0;
     int32 ViewRelevantRuntimeLightCount = 0;
+    float LastRuntimeLightFillPressure = 0.0f;
+    bool bAllRuntimeLightsActive = false;
     int32 LastAppliedMaxRuntimeLights = INDEX_NONE;
     int32 LastAppliedMaxShadowedRuntimeLights = INDEX_NONE;
+    // Previous selection, used as hysteresis so lights near the cutoff do not flip each refresh.
+    TSet<int32> PreviousSelectedRuntimeLightIndices;
+    TSet<int32> PreviousShadowedRuntimeLightIndices;
+    // Place of every level light in the Unreal look, clear of walls. W is the
+    // length of a tube light.
+    TArray<FVector4> UnrealLightPlacements;
+    void UpdateUnrealLightPlacements();
     float LastAppliedRuntimeLightMaxDrawDistance = -1.0f;
     bool bHasAppliedRuntimeLightConfiguration = false;
     uint64 RuntimeLightStateGeneration = 0;
@@ -2295,8 +2630,20 @@ private:
         TWeakObjectPtr<AActor> LightActor;
         float IntensityPerMultiplier = 0.0f;
         float MaximumIntensity = 0.0f;
+        double LastInReachSeconds = -1000.0;
     };
     TMap<int32, FRuntimeLightPresentationBinding> RuntimeLightPresentationByIndex;
+    // Unreal pipeline only: eases intensity after a reselection so lights that
+    // enter, or move between shadowed and fill roles, do not snap.
+    struct FRuntimeLightFade
+    {
+        float StartIntensity = 0.0f;
+        float TargetIntensity = 0.0f;
+        float ElapsedSeconds = 0.0f;
+    };
+    TMap<int32, FRuntimeLightFade> RuntimeLightFadesByIndex;
+    void UpdateRuntimeLightFades(float DeltaSeconds);
+    void UpdateRuntimeShadowSelection();
     // Bit positions preserve RF's frame-local active-list order. Section masks
     // are the receiver broad phase. The outer triangle-mask array remains
     // section-aligned; empty inner arrays are zero-mask non-receivers.
@@ -2366,6 +2713,8 @@ private:
     bool bImportedLevelCollisionBuildRequested = false;
     FDelegateHandle GraphicsPipelineChangedHandle;
     FDelegateHandle OriginalGammaChangedHandle;
+    FDelegateHandle PBRChangedHandle;
+    void HandlePBRChanged();
     bool bPendingWorldReentryGraphicsRefresh = false;
     TArray<FRedFactionGlassBreakRecord> PendingReplicatedGlassBreakHistory;
     TSet<int32> PendingGlassPresentationSequences;

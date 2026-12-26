@@ -52,6 +52,15 @@ public:
     UFUNCTION(BlueprintCallable, Category="Red Faction|Install")
     bool SetRuntimeInstallRootOverride(const FString& AbsoluteInstallRoot, FString& OutError);
 
+    // Checks the folder and keeps it for the next start. The current source does not change.
+    bool RememberInstallRoot(const FString& InstallRoot, FString& OutError) const;
+
+    // The folder that was saved when this game started.
+    const FString& GetSavedInstallRoot() const { return SavedInstallRoot; }
+
+    // True once per game start, when the saved folder should load without the browse panel.
+    bool ConsumeStartupAutoLoad(bool bUnattended, const FString& CommandLine);
+
     UFUNCTION(BlueprintCallable, Category="Red Faction|Install")
     bool EnumerateInstallFiles(const FString& RelativeDirectory, bool bRecursive, TArray<FString>& OutFiles, FString& OutError) const;
 
@@ -147,6 +156,8 @@ private:
 
     UPROPERTY(Transient)
     FString RuntimeInstallRootOverride;
+    FString SavedInstallRoot;
+    bool bStartupAutoLoadConsumed = false;
 
     // One normalized candidate per subsystem; directory contents are reused
     // only while both native metadata observations remain current.
@@ -163,6 +174,10 @@ private:
     mutable TMap<FString, FRedFactionVirtualFileLocation> CachedVppVirtualFiles;
     mutable TMap<FString, FRedFactionInstallSourceFileStamp> CachedVirtualSourceStamps;
     mutable uint64 LastVirtualSourceSnapshotFrame = MAX_uint64;
+    // The last installation folder found to be there, and in which frame.
+    mutable uint64 RootCheckedInFrame = MAX_uint64;
+    mutable FString RootCheckedCandidate;
+    mutable FString RootCheckedResult;
     mutable FCriticalSection VirtualFileCacheCriticalSection;
     mutable TMap<FString, FRedFactionVirtualFileCacheEntry> CachedVirtualFileBytes;
     mutable int64 CachedVirtualFileBytesTotal = 0;

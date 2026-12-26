@@ -117,6 +117,8 @@ public:
     }
 
     UFUNCTION(BlueprintCallable, Category="Red Faction|Graphics")
+    // Null restores the source vertex colours.
+    void ApplyNonWorldLighting(const class ARedFactionImportedLevelActor* OriginalLighting);
     void RefreshGraphicsPipelineVisual();
     void RefreshGraphicsPipelineVisual(ERedFactionGraphicsPipeline GraphicsPipeline);
 
@@ -141,6 +143,9 @@ public:
 
     bool TryEvaluateAltAIRecovery(const ARedFactionBrowserCharacter* Character, float& OutUpgradeUtilityGain) const;
     // Contact/visibility query only; acquisition and collection still validate source and authority.
+    // An item placed in the map that this LAN bot may use.
+    bool SharesItemRules(const ARedFactionBrowserCharacter& Character) const;
+    bool IsMapItemForAltAIBot(const ARedFactionBrowserCharacter* Character) const;
     bool HasPhysicalAltAICollectionContact(const ARedFactionBrowserCharacter* Character) const;
     bool TryReserveForAltAI(ARedFactionBrowserCharacter* Character, float LeaseSeconds, uint32& OutGeneration);
     bool IsReservedByAltAI(const ARedFactionBrowserCharacter* Character, uint32 Generation) const;
@@ -160,6 +165,8 @@ private:
     friend class FRedFactionPickupMaterialOnlyPipelineTransitionTest;
     friend class FRedFactionAltAIDroppedPickupTransactionTest;
     friend class FRedFactionPickupReentryRuntimeTest;
+    friend class FRedFactionAIMapItemRuntimeTest;
+    friend class FRedFactionSoundCorrectnessTest;
     friend class FRedFactionMoverEffectDeliveryTest;
     friend class FRedFactionMissionUnHideTest;
 #endif
@@ -180,6 +187,8 @@ private:
     void ReactivatePickup();
     void ReactivateReplicatedPickupPresentation();
     void PresentPickupRespawnSound();
+    void PresentPickupSound(UObject* SoundOwner);
+    int32 ResolveDefaultPickupSoundEvent() const;
     void InvalidateAltAIReservation();
     void QueueMoverCollectionCheck();
     void QueueDecodedDropPublication();
@@ -189,6 +198,8 @@ private:
     void UpdateDecodedNativeItemRespawn();
     void RefreshDecodedDropVisual(TOptional<ERedFactionGraphicsPipeline> GraphicsPipelineOverride);
     bool HasCurrentAltAIReservation() const;
+    bool CollectMapItemByAltAIBot(ARedFactionBrowserCharacter* Character, FString& OutError);
+    void FinishCompatibilityPickup(ARedFactionBrowserCharacter* Character);
 
     UFUNCTION()
     void OnRep_DroppedPickupConfiguration();

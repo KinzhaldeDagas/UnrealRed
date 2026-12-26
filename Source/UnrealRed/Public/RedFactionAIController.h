@@ -14,6 +14,7 @@ class UAISenseConfig_Hearing;
 class UAISenseConfig_Sight;
 struct FCollisionQueryParams;
 class ARedFactionWeaponPickupActor;
+class ARedFactionWeaponProjectileActor;
 class ARedFactionBrowserCharacter;
 
 UCLASS()
@@ -36,7 +37,7 @@ class UNREALRED_API ARedFactionAIController : public AAIController
     GENERATED_BODY()
 
 public:
-    ARedFactionAIController();
+    explicit ARedFactionAIController(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
 
     void SetAIPipeline(ERedFactionAIPipeline NewPipeline);
     APawn* ResolveUnrealCombatTarget(
@@ -63,6 +64,48 @@ public:
     // Investigate only a current sensory memory, never an unseen actor goal.
     bool UpdateUnrealInvestigation(const APawn* Target, float AcceptanceRadius);
     void ClearUnrealInvestigation();
+    // Tell squad mates in the same room about a target this character has seen.
+    // Returns how many were told. Does nothing until a new sighting is due.
+    int32 UpdateUnrealSquadAlert(const APawn* Target);
+    // Told where the target is, as if heard.
+    bool ReceiveSecurityCameraAlert(APawn* Target);
+    // Leave the blast of a live timed explosive this character has noticed.
+    // True while evasion owns movement, including waiting in safety.
+    bool UpdateUnrealEvasion();
+    void ClearUnrealEvasion();
+    bool GetUnrealEvasionLookPoint(FVector& OutLookPoint) const;
+    bool GetUnrealEvasionDestination(FVector& OutDestination) const;
+    // Path grid (RedFactionAIPathGrid.cpp). All of these fail until the grid
+    // of the level is ready; the callers then use their own simpler choice.
+    // A place to walk to that this character has not been to lately. Without a
+    // home radius the whole level counts.
+    bool ChooseUnrealPatrolPoint(const FVector& Home, float HomeRadius, FVector& OutDestination);
+    float GetUnrealPatrolLength() const { return PatrolLength; }
+    // From a crate or ledge back to the walkable area. False when already on it.
+    bool GetUnrealReturnDirection(FVector& OutDirection) const;
+    // In flight from a jump pad: picks a place to land on, rather one it has
+    // not been to, and steers there. True while such a flight lasts.
+    bool SteerUnrealFlight();
+    // A step to either side while shooting, on walkable ground and with the
+    // target still in view. False where there is no room.
+    bool GetUnrealSidestep(const FVector& ThreatLocation, const AActor* ThreatActor, FVector& OutDirection);
+    // Walk around, out of the target's view where possible, to its side.
+    bool StartUnrealFlank(const FVector& ThreatLocation, const APawn* Target,
+        const FRedFactionAltAICombatDecision& Decision);
+    // True while the flank owns movement.
+    bool UpdateUnrealFlank();
+    void ClearUnrealFlank();
+    bool IsUnrealFlanking() const { return Flank.bActive; }
+    bool GetUnrealFlankLookPoint(FVector& OutLookPoint) const;
+    // For the debug view: where the path grid is leading this character.
+    bool GetUnrealPathGridRoute(TArray<FVector>& OutPoints) const;
+    // After an investigation reaches its observation without finding the target,
+    // look around and check nearby hidden places. Uses remembered evidence only.
+    // Pass no target to continue a search after combat memory has expired.
+    bool UpdateUnrealSearch(const APawn* RememberedTarget);
+    void ClearUnrealSearch();
+    bool GetUnrealSearchDestination(FVector& OutDestination) const;
+    bool GetUnrealSearchLookPoint(FVector& OutLookPoint) const;
     // True also means a synchronous observer owns newer movement; callers must
     // inspect GetUnrealCoverMoveState before publishing a cover destination.
     bool RequestUnrealCoverMove(const FVector& Destination, float AcceptanceRadius);
@@ -71,6 +114,12 @@ public:
     bool IsUnrealCoverAtCurrentLocation(const FVector& ThreatLocation, const AActor* ThreatActor) const;
     bool UpdateUnrealWeaponScavenging();
     void ClearUnrealWeaponScavenging();
+    bool IsUnrealScavengingRouteActive() const;
+    bool GetUnrealScavengingLookPoint(FVector& OutLookPoint) const;
+    // Badly hurt match bots may break off a fight. True while running away.
+    bool UpdateUnrealRetreat();
+    // Runs to a distant place the enemy cannot see. The flank route code moves it.
+    bool StartUnrealRetreat();
 
     ERedFactionAIPipeline GetAIPipeline() const
     {
@@ -102,11 +151,18 @@ protected:
 private:
     friend class FRedFactionAIControllerPerceptionLifecycleTest;
     friend class FRedFactionAIInvestigationOwnershipRuntimeTest;
+    friend class FRedFactionAISearchRuntimeTest;
+    friend class FRedFactionPathGridRuntimeTest;
+    friend class FRedFactionAISquadAlertRuntimeTest;
+    friend class FRedFactionAIEvasionRuntimeTest;
     friend class FRedFactionAltAIReloadCoverRuntimeTest;
     friend class FRedFactionAICoverArrivalRuntimeTest;
     friend class FRedFactionAIControllerObservationTest;
     friend class FRedFactionAIControllerTacticalRuntimeTest;
     friend class FRedFactionAIWeaponScavengingRuntimeTest;
+    friend class FRedFactionAISupplyRunTest;
+    friend class FRedFactionAIMapItemRuntimeTest;
+    friend class FRedFactionAIRouteObstacleRuntimeTest;
     friend class FRedFactionAIWeaponScavengingFairnessRuntimeTest;
     friend class FRedFactionAIWeaponScavengingOwnershipRuntimeTest;
     friend class FRedFactionAIWeaponScavengingContactRuntimeTest;
@@ -126,10 +182,78 @@ private:
         double LastSensedTimeSeconds = -1.0;
         double LastVisibleTimeSeconds = -1.0;
         double LastDamageTimeSeconds = -1.0;
+        double SquadAlertTimeSeconds = -1.0;
         float AccumulatedDamage = 0.0f;
         float LastKnownHealthFraction = 1.0f;
         bool bCurrentlyVisible = false;
     };
+
+    static constexpr double UnrealSearchLookSeconds = 1.2;
+    static constexpr double UnrealSquadAlertDelaySeconds = 0.5;
+    struct FUnrealSearch
+    {
+        TWeakObjectPtr<APawn> Pawn;
+        TWeakObjectPtr<const APawn> Target;
+        FVector Observation = FVector::ZeroVector;
+        FVector Heading = FVector::ForwardVector;
+        FVector Destination = FVector::ZeroVector;
+        TArray<FVector, TInlineAllocator<6>> Searched;
+        FAIRequestID MoveId;
+        double ObservationTime = -1.0;
+        double Deadline = 0.0;
+        double NextStepTime = 0.0;
+        int32 PointsVisited = 0;
+        bool bActive = false;
+    };
+    struct FKnownExplosive
+    {
+        TWeakObjectPtr<const ARedFactionWeaponProjectileActor> Explosive;
+        double ReactTime = 0.0;
+        double IgnoreTime = 0.0;
+    };
+    struct FKnownBlast
+    {
+        FVector Origin = FVector::ZeroVector;
+        float Radius = 0.0f;
+    };
+    struct FUnrealEvasion
+    {
+        FVector Destination = FVector::ZeroVector;
+        FVector BlastOrigin = FVector::ZeroVector;
+        FAIRequestID MoveId;
+        double NextQueryTime = 0.0;
+        bool bActive = false;
+    };
+    struct FUnrealFlank
+    {
+        TWeakObjectPtr<const APawn> Target;
+        FVector ThreatLocation = FVector::ZeroVector;
+        TArray<FVector> Points;
+        FAIRequestID MoveId;
+        double Deadline = 0.0;
+        int32 Next = 0;
+        bool bActive = false;
+        bool bRetreat = false;
+    };
+    double RetreatUntil = 0.0;
+    double NextRetreatDecisionTime = 0.0;
+    double NextRetreatRouteTime = 0.0;
+    FVector RetreatThreat = FVector::ZeroVector;
+    double NextSupplyScanTime = 0.0;
+    bool bScavengingSupplyRun = false;
+    void EndUnrealFlank();
+    bool MoveUnrealFlank();
+    // Hidden places close by, nearest walk first.
+    void FindUnrealGridCover(const FVector& ThreatLocation, const AActor* ThreatActor,
+        const FCollisionQueryParams& Query, TArray<FVector>& OutPlaces) const;
+    void ObserveUnrealExplosives();
+    // Distance outside the nearest unshielded blast. Negative means in danger.
+    float GetUnrealBlastClearance(const FVector& BodyLocation,
+        TConstArrayView<FKnownBlast> Blasts, const FCollisionQueryParams& Query) const;
+    bool FindUnrealEvasionPoint(TConstArrayView<FKnownBlast> Blasts,
+        const FCollisionQueryParams& Query, FVector& OutDestination) const;
+    void EndUnrealSearch();
+    bool FindUnrealSearchPoint(FVector& OutDestination) const;
 
     UFUNCTION()
     void HandleTargetPerceptionUpdated(AActor* Actor, FAIStimulus Stimulus);
@@ -170,6 +294,21 @@ private:
     double NextInvestigationQueryTime = 0.0;
     float InvestigationAcceptanceRadius = 0.0f;
     bool bInvestigationArrived = false;
+    bool bInvestigationUnreachable = false;
+    FUnrealSearch Search;
+    FUnrealEvasion Evasion;
+    FUnrealFlank Flank;
+    double NextFlankTime = 0.0;
+    TMap<FIntVector, double> PatrolVisits; // Path grid keys.
+    FVector FlightLanding = FVector::ZeroVector;
+    double SidestepUntil = 0.0;
+    int32 SidestepSide = 0;
+    bool bFlying = false;
+    FVector PatrolDestination = FVector::ZeroVector;
+    double PatrolTime = -1000.0;
+    float PatrolLength = 0.0f;
+    TArray<FKnownExplosive> KnownExplosives;
+    double NextExplosiveScanTime = 0.0;
     TWeakObjectPtr<APawn> CoverMovePawn;
     FVector CoverMoveDestination = FVector::ZeroVector;
     FAIRequestID CoverMoveId;
@@ -192,12 +331,14 @@ private:
     uint32 ScavengingLeaseGeneration = 0;
     double NextScavengingObservationTime = 0.0;
     double ScavengingLastSeenTime = 0.0;
+    double NextScavengingValueTime = 0.0;
     double ScavengingDeadline = 0.0;
     double ScavengingLastProgressTime = 0.0;
     bool bScavengingArrived = false;
     uint64 ScavengingStateRevision = 0;
     // Scheduling only: no cached pickup eligibility, source or path authority.
     uint32 ScavengingScanCursor = 0;
+    TMap<TWeakObjectPtr<ARedFactionWeaponPickupActor>, double> FailedMapItems;
     int32 ScavengingLastObservationChecks = 0;
     int32 ScavengingLastRouteAttempts = 0;
 };

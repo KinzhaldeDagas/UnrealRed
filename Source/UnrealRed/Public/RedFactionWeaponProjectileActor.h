@@ -212,6 +212,12 @@ public:
     // Room ownership is a separate retained-query cache of UE movement, not
     // GeoMod impact ownership or a claim of native RF physics parity. A valid
     // frame can have no room. This getter never performs a geometry query.
+    // A live explosive with a fuse or detonator, as opposed to one that goes
+    // off on contact. Reports where and how far its blast would reach now.
+    bool GetPendingTimedBlast(FVector& OutOrigin, float& OutRadius) const;
+    static bool IsBlastOccluded(UWorld* World, const FVector& Origin,
+        const FVector& TargetLocation, const struct FCollisionQueryParams& Query);
+
     bool GetParticleEmitterParentFrame(
         FTransform& OutNativeFrame, int32& OutRoomIndex) const;
 
@@ -368,6 +374,8 @@ private:
     bool bImpactFoleyPendingCharacterResolution = false;
     bool bPendingOriginalContactGlowComponentRelease = false;
     bool bMovementPaused = false;
+    FVector LastGlassPosition = FVector::ZeroVector;
+    bool bHasLastGlassPosition = false;
     bool bExplodesOnImpact = false;
     bool bRemoteCharge = false;
     bool bSticksOnImpact = false;

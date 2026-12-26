@@ -28,7 +28,9 @@ public class UnrealRed : ModuleRules
         PrivateDependencyModuleNames.AddRange(
             new[]
             {
+                "AnimationCore",
                 "AudioExtensions",
+                "AudioMixer",
                 "CoreOnline",
                 "RHI",
                 "RenderCore",
@@ -52,7 +54,7 @@ public class UnrealRed : ModuleRules
         {
             PrivateDependencyModuleNames.Add("UnrealRedDK2");
             PrivateDependencyModuleNames.Add("ApplicationCore");
-            PublicFrameworks.Add("AppKit");
+            PublicFrameworks.AddRange(new[] { "AppKit", "CoreHaptics", "GameController" });
         }
     }
 }

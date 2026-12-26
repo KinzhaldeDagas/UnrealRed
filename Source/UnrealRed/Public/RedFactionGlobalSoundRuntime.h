@@ -94,6 +94,12 @@ public:
         float Volume,
         float Rolloff = 1.0f);
 
+    // RF 0x568050: heard at the same loudness wherever the listener stands.
+    static bool Play2DEvent(UObject* WorldContextObject, int32 EventIndex, FString& OutError);
+
+    // Unattenuated and looping until the caller stops it. Null without an audio device.
+    static UAudioComponent* Start2DLoop(UObject* WorldContextObject, int32 EventIndex, float VolumeMultiplier, FString& OutError);
+
     static bool PlayPositionedEvent(
         UObject* WorldContextObject,
         int32 EventIndex,

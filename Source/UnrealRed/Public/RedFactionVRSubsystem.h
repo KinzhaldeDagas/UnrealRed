@@ -6,6 +6,9 @@
 #include "Tickable.h"
 #include "RedFactionVRSubsystem.generated.h"
 
+class FRedFactionVRGovernor;
+class FRedFactionVRLink;
+class SWidget;
 class SWindow;
 
 // Local DK2VR capture session. It survives map travel and never replicates to
@@ -22,7 +25,7 @@ public:
     void Recenter();
     virtual void Deinitialize() override;
     virtual void Tick(float DeltaTime) override;
-    virtual bool IsTickable() const override { return !IsTemplate() && (Process.IsValid() || BridgeSocket >= 0); }
+    virtual bool IsTickable() const override { return !IsTemplate() && (Process.IsValid() || BridgeSocket >= 0 || bLinkSession); }
     virtual bool IsTickableWhenPaused() const override { return true; }
     virtual TStatId GetStatId() const override;
     virtual UWorld* GetTickableGameObjectWorld() const override { return GetWorld(); }
@@ -47,6 +50,21 @@ private:
     FText PreviousWindowTitle;
     FString CaptureWindowTitle;
 
+    // The player of the DK2 project that takes the head's direction with every
+    // picture (--game-link). It keeps the headset at its own rate.
+    TSharedPtr<FRedFactionVRLink> Link;
+    TSharedPtr<FRedFactionVRGovernor> Governor;
+    TSharedPtr<SWidget> StampWidget;
+    FDelegateHandle BeginFrameHandle;
+    FString PlayerMessage;
+    bool bLinkSession = false;
+    uint64 PoseSequence = 0;
+    uint32 StampBits = 0;
+    int32 AppliedSaving = 0;
+
+    bool StartLinkSession(FString& OutError);
+    void BeginLinkFrame();
+    bool WantsFlatPicture() const;
     void RequestStop();
     void ConsumeOutput();
     void RestoreWindowTitle();

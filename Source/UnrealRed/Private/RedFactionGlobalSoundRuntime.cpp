@@ -1,5 +1,8 @@
 #include "RedFactionGlobalSoundRuntime.h"
 
+#include "RedFactionGameSettings.h"
+#include "Sound/SoundClass.h"
+
 #include "Components/AudioComponent.h"
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
@@ -9,6 +12,7 @@
 #include "RedFactionFinitePcmSoundWave.h"
 #include "RedFactionVirtualFileSourceIdentity.h"
 #include "RedFactionEntitySpeechResources.h"
+#include "RedFactionUnrealAudio.h"
 #include "Sound/SoundAttenuation.h"
 #include "Sound/SoundWaveProcedural.h"
 #include "UObject/StrongObjectPtr.h"
@@ -752,10 +756,18 @@ bool FRedFactionGlobalSoundRuntime::CreateStreamedSoundWave(
         return false;
     }
 
+    // The game's music has its own volume.
+    FRedFactionVirtualFileLocation Source;
+    FString SourceError;
+    USoundClass* const MusicClass = InstallSubsystem->ResolveVirtualFileLocation(FileName, Source, SourceError) &&
+            FRedFactionGameSettings::ResolveSoundGroup(Source.SourceArchivePath) == ERedFactionSoundGroup::Music
+        ? FRedFactionGameSettings::GetSoundClass(ERedFactionSoundGroup::Music) : nullptr;
     if (!bLooping)
     {
-        return CreateFinitePcm16SoundWave(SoundOuter ? SoundOuter : WorldContextObject,
+        const bool bCreated = CreateFinitePcm16SoundWave(SoundOuter ? SoundOuter : WorldContextObject,
             Pcm16,ChannelCount,SampleRate,OutSoundWave,OutError);
+        if (bCreated && OutSoundWave && MusicClass) OutSoundWave->SoundClassObject = MusicClass;
+        return bCreated;
     }
 
     USoundWaveProcedural* SoundWave = NewObject<USoundWaveProcedural>(
@@ -770,6 +782,7 @@ bool FRedFactionGlobalSoundRuntime::CreateStreamedSoundWave(
     SoundWave->SampleByteSize = sizeof(int16);
     SoundWave->SoundGroup = SOUNDGROUP_Effects;
     SoundWave->bLooping = bLooping;
+    if (MusicClass) SoundWave->SoundClassObject = MusicClass;
     const int32 BytesPerFrame = sizeof(int16) * ChannelCount;
     SoundWave->Duration = bLooping
         ? INDEFINITELY_LOOPING_DURATION
@@ -967,6 +980,7 @@ FSoundAttenuationSettings FRedFactionGlobalSoundRuntime::BuildRetailPositionedAt
     }
     const FKeyHandle CutoffKey = Curve->AddKey(1.0f, 0.0f);
     Curve->SetKeyInterpMode(CutoffKey, RCIM_Constant);
+    if (FRedFactionUnrealAudio::IsActive()) FRedFactionUnrealAudio::Dress(Settings, true);
     return Settings;
 }
 
@@ -1114,7 +1128,7 @@ namespace RedFactionSourceBoundSoundPrivate
         Attenuation->Attenuation = FRedFactionGlobalSoundRuntime::BuildRetailPositionedAttenuation(
             Definition.MinimumDistance, Definition.Volume, Definition.Rolloff);
         const TWeakObjectPtr<UAudioComponent> Voice(UGameplayStatics::SpawnSoundAtLocation(
-            Context, Wave, CapturedPosition, FRotator::ZeroRotator,
+            Context, Wave, FRedFactionUnrealAudio::ClearOfWall(Context, CapturedPosition), FRotator::ZeroRotator,
             FMath::Clamp(Definition.Volume, 0.0f, 1.0f), 1.0f, 0.0f,
             Attenuation.Get(), nullptr, true));
         if (!Current())
@@ -1150,6 +1164,49 @@ namespace RedFactionSourceBoundSoundPrivate
         Error.Reset();
         return true;
     }
+}
+
+bool FRedFactionGlobalSoundRuntime::Play2DEvent(
+    UObject* WorldContextObject, const int32 EventIndex, FString& OutError)
+{
+    const UWorld* World = IsValid(WorldContextObject) ? WorldContextObject->GetWorld() : nullptr;
+    if (!World)
+    {
+        OutError = TEXT("A Red Faction sound event needs a world.");
+        return false;
+    }
+    if (World->GetNetMode() == NM_DedicatedServer) { OutError.Reset(); return true; }
+    TArray<FRedFactionGlobalSoundDefinition> Definitions;
+    if (!LoadDefinitions(WorldContextObject, Definitions, OutError)) return false;
+    if (!Definitions.IsValidIndex(EventIndex) || Definitions[EventIndex].FileName.IsEmpty())
+    {
+        OutError = FString::Printf(TEXT("sounds.tbl has no event %d."), EventIndex);
+        return false;
+    }
+    USoundWaveProcedural* Wave = nullptr;
+    if (!CreateStreamedSoundWave(WorldContextObject, Definitions[EventIndex].FileName, Wave, OutError)) return false;
+    UGameplayStatics::PlaySound2D(WorldContextObject, Wave, FMath::Clamp(Definitions[EventIndex].Volume, 0.0f, 1.0f));
+    return true;
+}
+
+UAudioComponent* FRedFactionGlobalSoundRuntime::Start2DLoop(
+    UObject* WorldContextObject, const int32 EventIndex, const float VolumeMultiplier, FString& OutError)
+{
+    TArray<FRedFactionGlobalSoundDefinition> Definitions;
+    if (!LoadDefinitions(WorldContextObject, Definitions, OutError)) return nullptr;
+    if (!Definitions.IsValidIndex(EventIndex) || Definitions[EventIndex].FileName.IsEmpty())
+    {
+        OutError = FString::Printf(TEXT("sounds.tbl has no event %d."), EventIndex);
+        return nullptr;
+    }
+    USoundWaveProcedural* Wave = nullptr;
+    if (!CreateStreamedSoundWave(WorldContextObject, Definitions[EventIndex].FileName, Wave, OutError, true)) return nullptr;
+    UAudioComponent* Voice = UGameplayStatics::CreateSound2D(WorldContextObject, Wave,
+        FMath::Clamp(Definitions[EventIndex].Volume, 0.0f, 1.0f), 1.0f, 0.0f, nullptr, false, false);
+    if (!Voice) return nullptr;
+    Voice->SetVolumeMultiplier(FMath::Clamp(Definitions[EventIndex].Volume, 0.0f, 1.0f) * VolumeMultiplier);
+    Voice->Play();
+    return Voice;
 }
 
 bool FRedFactionGlobalSoundRuntime::PlayPositionedEvent(

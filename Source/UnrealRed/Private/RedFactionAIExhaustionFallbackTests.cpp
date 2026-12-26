@@ -1,4 +1,5 @@
 #include "RedFactionBrowserCharacter.h"
+#include "RedFactionRealLevelTestFixture.h"
 
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 #include "Engine/Engine.h"
@@ -55,6 +56,10 @@ bool FRedFactionAIExhaustionFallbackRuntimeTest::RunTest(const FString& Paramete
     FString Error;
     const auto PrepareBody = [&](FScopedExhaustionWorld& Fixture) -> ARedFactionBrowserCharacter*
     {
+        // COMMON body identities need an imported level with published geometry.
+        FString DisplacedLevelError;
+        auto* SourceLevel = RedFactionRealLevelTest::SpawnDisplacedRetailLevel(Fixture.World, DisplacedLevelError);
+        if (!TestNotNull(TEXT("A displaced retail level publishes COMMON ownership"), SourceLevel)) { AddError(DisplacedLevelError); return nullptr; }
         auto* Body = Fixture.World->SpawnActor<ARedFactionBrowserCharacter>();
         if (!Body) { return nullptr; }
         FRedFactionLevelEntity Source;
@@ -67,6 +72,8 @@ bool FRedFactionAIExhaustionFallbackRuntimeTest::RunTest(const FString& Paramete
             AddError(Error.IsEmpty() ? TEXT("The real guard body did not load.") : Error);
             return nullptr;
         }
+        if (!TestTrue(TEXT("The guard is bound to its level entity"),
+            RedFactionRealLevelTest::BindSourceEntity(SourceLevel, Body, Source))) { return nullptr; }
         TestEqual(TEXT("The actual guard source resolves its own default primary"),
             Body->LoadedArchetypeDefaultPrimaryWeaponName, FString(TEXT("12mm handgun")));
         Body->AutoPossessAI = EAutoPossessAI::Disabled;
@@ -77,6 +84,7 @@ bool FRedFactionAIExhaustionFallbackRuntimeTest::RunTest(const FString& Paramete
         const ERedFactionAIPipeline Pipeline, const bool bMultiplayerTables)
     {
         Body->CancelEquippedWeaponReload();
+        Body->InvalidateDecodedOriginalAISelectedWeaponSlots();
         Body->OwnedWeapons.Reset();
         Body->WeaponAmmoPoolsByKey.Reset();
         Body->EquippedWeaponIndex = INDEX_NONE;

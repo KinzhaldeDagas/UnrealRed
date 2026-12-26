@@ -1,4 +1,5 @@
 #include "RedFactionImportLibrary.h"
+#include "RedFactionLevelMeshComponent.h"
 #include "RedFactionMoverRuntime.h"
 #include "RedFactionAIPipeline.h"
 #include "RedFactionGlassPipeline.h"
@@ -24,26 +25,42 @@
 #include "Materials/MaterialExpressionConstant.h"
 #include "Materials/MaterialExpressionConstant2Vector.h"
 #include "Materials/MaterialExpressionConstant3Vector.h"
+#include "Materials/MaterialExpressionDBufferTexture.h"
+#include "Materials/MaterialExpressionDecalLifetimeOpacity.h"
 #include "Materials/MaterialExpressionDivide.h"
 #include "Materials/MaterialExpressionDotProduct.h"
+#include "Materials/MaterialExpressionEyeAdaptationInverse.h"
 #include "Materials/MaterialExpressionFloor.h"
+#include "Materials/MaterialExpressionFresnel.h"
 #include "Materials/MaterialExpressionLinearInterpolate.h"
 #include "Materials/MaterialExpressionMax.h"
 #include "Materials/MaterialExpressionMultiply.h"
 #include "Materials/MaterialExpressionNormalize.h"
 #include "Materials/MaterialExpressionOneMinus.h"
+#include "Materials/MaterialExpressionPixelNormalWS.h"
 #include "Materials/MaterialExpressionPower.h"
 #include "Materials/MaterialExpressionReflectionVectorWS.h"
 #include "Materials/MaterialExpressionRound.h"
 #include "Materials/MaterialExpressionSaturate.h"
 #include "Materials/MaterialExpressionSceneDepth.h"
+#include "Materials/MaterialExpressionPixelDepth.h"
+#include "Materials/MaterialExpressionPerInstanceCustomData.h"
 #include "Materials/MaterialExpressionSceneTexture.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
 #include "Materials/MaterialExpressionSubtract.h"
 #include "Materials/MaterialExpressionTextureCoordinate.h"
+#include "Materials/MaterialExpressionTextureObjectParameter.h"
 #include "Materials/MaterialExpressionTextureSampleParameter2D.h"
 #include "Materials/MaterialExpressionTransform.h"
 #include "Materials/MaterialExpressionVectorParameter.h"
+#include "Materials/MaterialExpressionCameraVectorWS.h"
+#include "Materials/MaterialExpressionCustom.h"
+#include "Engine/VolumeTexture.h"
+#include "Materials/MaterialExpressionCloudLayer.h"
+#include "Materials/MaterialExpressionSkyAtmosphereViewLuminance.h"
+#include "Materials/MaterialExpressionTextureSampleParameterVolume.h"
+#include "Materials/MaterialExpressionVolumetricAdvancedMaterialOutput.h"
+#include "Materials/MaterialExpressionTime.h"
 #include "Materials/MaterialExpressionVertexInterpolator.h"
 #include "Materials/MaterialExpressionVertexColor.h"
 #include "Materials/MaterialExpressionVertexNormalWS.h"
@@ -64,6 +81,11 @@
 #include "HAL/PlatformFileManager.h"
 #include "ProceduralMeshComponent.h"
 #include "RedFactionInstallSettings.h"
+#include "RedFactionLampHalo.h"
+#include "RedFactionLevelOverlay.h"
+#include "RedFactionSurfaceDetail.h"
+#include "Engine/TextureCube.h"
+#include "Engine/TextureRenderTargetCube.h"
 #include "RedFactionInstallSubsystem.h"
 #include "RedFactionGraphicsPipeline.h"
 #include "TextureResource.h"
@@ -135,6 +157,8 @@ namespace RedFactionImport
     static constexpr float RetailType0FirstAdmittedAlpha = 8.0f / 255.0f;
     static constexpr float PreviewPbrCavityStrength = 0.25f;
     static constexpr float PreviewPbrMetalAnisotropy = 0.35f;
+    static constexpr float PreviewPbrNonmetalRoughnessScale = 0.70f;
+    static constexpr float PreviewPbrNonmetalRoughnessBias = 0.34f;
 
     float EncodeRetailType0AlphaTestForPreviewMask(const float Coverage)
     {
@@ -208,6 +232,7 @@ namespace RedFactionImport
     static constexpr uint32 RflNavigationPoints = 0x00020000u;
     static constexpr uint32 RflLevelProperties = 0x00000900u;
     static constexpr uint32 RflTargetMarkers = 0x00000F00u;
+    static constexpr uint32 RflDecals = 0x00001000u;
     static constexpr uint32 RflPushRegions = 0x00001100u;
     static constexpr uint32 RflLightmaps = 0x00001200u;
     static constexpr uint32 RflEntities = 0x00030000u;
@@ -598,6 +623,49 @@ namespace
         TArray<FRedFactionDecodedTextureFrame> Frames;
     };
 
+    enum class ERedFactionTextureAlphaShape : uint8
+    {
+        Other,
+        // No texel is even half opaque: a glass pane such as the envirosuit visor.
+        Faint,
+        // Half clear nearly everywhere, with a solid rim or print and no holes:
+        // the riot shield, glass table tops, vats and broken screens.
+        Pane,
+        // Most texels are fully opaque or fully clear: a grate or fence.
+        Cutout
+    };
+
+    ERedFactionTextureAlphaShape ClassifyTextureAlpha(const FRedFactionDecodedTextureAsset& Texture)
+    {
+        if (!Texture.bHasAlpha || Texture.Frames.IsEmpty() || Texture.Frames[0].Mips.IsEmpty())
+        {
+            return ERedFactionTextureAlphaShape::Other;
+        }
+        const TArray<uint8>& Pixels = Texture.Frames[0].Mips[0].BgraPixels;
+        int32 Count = 0, Clear = 0, Opaque = 0, Partial = 0;
+        uint8 Maximum = 0;
+        for (int32 Index = 3; Index < Pixels.Num(); Index += 4)
+        {
+            const uint8 Alpha = Pixels[Index];
+            ++Count;
+            Clear += Alpha <= 8 ? 1 : 0;
+            Opaque += Alpha >= 248 ? 1 : 0;
+            Partial += Alpha >= 16 && Alpha < 240 ? 1 : 0;
+            Maximum = FMath::Max(Maximum, Alpha);
+        }
+        if (Maximum > 8 && Maximum < 128)
+        {
+            return ERedFactionTextureAlphaShape::Faint;
+        }
+        if (Count > 0 && Partial * 4 >= Count * 3 && Clear * 50 <= Count)
+        {
+            return ERedFactionTextureAlphaShape::Pane;
+        }
+        return Clear > 0 && Opaque > 0 && (Clear + Opaque) * 3 >= Count * 2
+            ? ERedFactionTextureAlphaShape::Cutout
+            : ERedFactionTextureAlphaShape::Other;
+    }
+
     struct FRedFactionAnimatedPreviewMaterialBinding
     {
         TWeakObjectPtr<UMaterialInstanceDynamic> Material;
@@ -940,6 +1008,7 @@ namespace
         float ParallaxHeightRatio = 0.0f;
         float NormalStrength = 1.0f;
         float DetailUVScale = 1.0f;
+        bool bRockSurface = false;
         ERedFactionPBRAppearancePolicy AppearancePolicy =
             ERedFactionPBRAppearancePolicy::SourcePreserving;
     };
@@ -1048,6 +1117,7 @@ namespace
 #endif
         TMap<FString, TArray<TStrongObjectPtr<UTexture2D>>> TextureFramesByLogicalName;
         TMap<FString, bool> TextureAlphaByLogicalName;
+        TMap<FString, ERedFactionTextureAlphaShape> TextureAlphaShapeByLogicalName;
         TMap<FString, float> TextureFramesPerSecondByLogicalName;
         // Hashes identify the exact mounted RF TGA/VBM bytes from which each
         // decoded source texture was created. A same-name mod replacement must
@@ -1502,6 +1572,7 @@ namespace
             case RedFactionImport::RflNavigationPoints: return TEXT("navigation_points");
             case RedFactionImport::RflLevelProperties: return TEXT("level_properties");
             case RedFactionImport::RflTargetMarkers: return TEXT("target_markers");
+            case RedFactionImport::RflDecals: return TEXT("decals");
             case RedFactionImport::RflPushRegions: return TEXT("push_regions");
             case RedFactionImport::RflLightmaps: return TEXT("lightmaps");
             case RedFactionImport::RflEntities: return TEXT("entities");
@@ -6217,6 +6288,32 @@ namespace
 
 #if WITH_DEV_AUTOMATION_TESTS
     IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+        FRedFactionModelGlassAlphaShapeTest,
+        "UnrealRed.Graphics.ModelGlassAlphaShape",
+        EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+    bool FRedFactionModelGlassAlphaShapeTest::RunTest(const FString& Parameters)
+    {
+        // Percentages of clear, half clear and solid texels.
+        const auto Classify = [](const int32 Clear, const int32 Half, const int32 Solid)
+        {
+            FRedFactionDecodedTextureAsset Texture;
+            Texture.bHasAlpha = true;
+            TArray<uint8>& Pixels = Texture.Frames.AddDefaulted_GetRef().Mips.AddDefaulted_GetRef().BgraPixels;
+            for (int32 Index = 0; Index < Clear + Half + Solid; ++Index)
+            {
+                Pixels.Append({ 90, 90, 90, static_cast<uint8>(Index < Clear ? 0 : (Index < Clear + Half ? 122 : 255)) });
+            }
+            return ClassifyTextureAlpha(Texture);
+        };
+        TestEqual(TEXT("The riot shield with its solid rim is glass"), Classify(0, 89, 11), ERedFactionTextureAlphaShape::Pane);
+        TestEqual(TEXT("A visor stays faint glass"), Classify(33, 67, 0), ERedFactionTextureAlphaShape::Faint);
+        TestEqual(TEXT("A grate stays a cut-out"), Classify(45, 10, 45), ERedFactionTextureAlphaShape::Cutout);
+        TestEqual(TEXT("A leaf with soft edges is not glass"), Classify(20, 79, 1), ERedFactionTextureAlphaShape::Other);
+        return true;
+    }
+
+    IMPLEMENT_SIMPLE_AUTOMATION_TEST(
         FRedFactionBodyAnimationFamilyOwnershipTest,
         "UnrealRed.Animation.Retail.BodyFamilyOwnership",
         EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -7939,6 +8036,108 @@ namespace
             PixelCrc);
     }
 
+    // Dirt hardly mirrors anything.
+    static constexpr float WornReflectionStrength = 0.25f;
+
+    enum class ERedFactionSurfaceDetailKind : uint8 { None, Tile, Metal, Worn, World, Sandbag, Rock };
+
+    struct FRedFactionSurfaceDetailTextures
+    {
+        UTexture2D* Normal = nullptr;
+        UTexture2D* Properties = nullptr;
+        // Only aged surfaces replace the picture.
+        UTexture2D* Color = nullptr;
+        FString NormalKey;
+        FString PropertiesKey;
+        FString ColorKey;
+    };
+
+    // Relief and surface maps that follow the original picture texel by texel.
+    bool ResolveSurfaceDetailTextures(
+        FRedFactionTexturePreviewCache& Cache,
+        const ERedFactionSurfaceDetailKind Kind,
+        const FString& SourceKey,
+        UTexture2D* Source,
+        FRedFactionSurfaceDetailTextures& OutTextures,
+        const ERedFactionWorldSurface WorldSurface = ERedFactionWorldSurface::None)
+    {
+        if (Kind == ERedFactionSurfaceDetailKind::None || !Source || SourceKey.IsEmpty() || !Source->GetPlatformData() ||
+            Source->GetPlatformData()->Mips.Num() == 0 || Source->GetPixelFormat() != PF_B8G8R8A8)
+        {
+            return false;
+        }
+        const TCHAR* const Suffix = Kind == ERedFactionSurfaceDetailKind::Sandbag ? TEXT("sandbag")
+            : Kind == ERedFactionSurfaceDetailKind::Rock ? TEXT("rock")
+            : Kind == ERedFactionSurfaceDetailKind::Tile
+            ? TEXT("tile")
+            : (Kind == ERedFactionSurfaceDetailKind::World ? TEXT("world")
+                : (Kind == ERedFactionSurfaceDetailKind::Worn ? TEXT("worn") : TEXT("metal")));
+        const bool bWorn = Kind == ERedFactionSurfaceDetailKind::Worn || Kind == ERedFactionSurfaceDetailKind::Sandbag;
+        OutTextures.ColorKey = bWorn ? FString::Printf(TEXT("%s|rf-%s-color"), *SourceKey, Suffix) : FString();
+        OutTextures.NormalKey = FString::Printf(TEXT("%s|rf-%s-normal"), *SourceKey, Suffix);
+        OutTextures.PropertiesKey = FString::Printf(TEXT("%s|rf-%s-properties"), *SourceKey, Suffix);
+        const auto FindCached = [&Cache](const FString& Key) -> UTexture2D*
+        {
+            const auto* Frames = Cache.TextureFramesByLogicalName.Find(Key);
+            if (!Frames || Frames->IsEmpty()) return nullptr;
+            TouchPreviewTexture(Cache, Key);
+            return (*Frames)[0].Get();
+        };
+        OutTextures.Normal = FindCached(OutTextures.NormalKey);
+        OutTextures.Properties = FindCached(OutTextures.PropertiesKey);
+        if (bWorn) OutTextures.Color = FindCached(OutTextures.ColorKey);
+        if (OutTextures.Normal && OutTextures.Properties && (!bWorn || OutTextures.Color)) return true;
+
+        const int32 Width = Source->GetSizeX();
+        const int32 Height = Source->GetSizeY();
+        FByteBulkData& Bulk = Source->GetPlatformData()->Mips[0].BulkData;
+        const int64 ByteCount = static_cast<int64>(Width) * Height * 4;
+        if (Bulk.GetBulkDataSize() < ByteCount) return false;
+        FRedFactionSurfaceDetail Detail;
+        const uint8* Pixels = static_cast<const uint8*>(Bulk.LockReadOnly());
+        const TConstArrayView<uint8> View(Pixels, Pixels ? static_cast<int32>(ByteCount) : 0);
+        const bool bBuilt = Kind == ERedFactionSurfaceDetailKind::Sandbag
+            ? BuildRedFactionSandbagDetail(SourceKey.Contains(TEXT("sandbagtop")), Width, Height, View, Detail)
+            : Kind == ERedFactionSurfaceDetailKind::Tile
+            ? BuildRedFactionTileDetail(Width, Height, View, Detail)
+            : Kind == ERedFactionSurfaceDetailKind::Rock
+            ? BuildRedFactionRockDetail(Width, Height, View, Detail)
+            : Kind == ERedFactionSurfaceDetailKind::World
+            ? BuildRedFactionWorldDetail(WorldSurface, Width, Height, View, Detail)
+            : (bWorn ? BuildRedFactionWornDetail(Width, Height, View, Detail)
+                : BuildRedFactionMetalDetail(Width, Height, View, Detail));
+        Bulk.Unlock();
+        if (!bBuilt) return false;
+
+        const auto Create = [&](const FString& Key, TArray<uint8>&& Texels, const TextureGroup Group,
+            const TextureCompressionSettings Compression) -> UTexture2D*
+        {
+            FRedFactionDecodedTextureFrame Frame;
+            Frame.bGenerateMissingMips = true;
+            FRedFactionDecodedTextureMip& Mip = Frame.Mips.AddDefaulted_GetRef();
+            Mip.Width = Detail.Size.X > 0 ? Detail.Size.X : Width;
+            Mip.Height = Detail.Size.Y > 0 ? Detail.Size.Y : Height;
+            const int64 Bytes = static_cast<int64>(Mip.Width) * Mip.Height * 4 * 4 / 3;
+            Mip.BgraPixels = MoveTemp(Texels);
+            UTexture2D* Texture = CreateTransientPreviewTexture(
+                Key, Frame, Compression == TC_Default, Group, TA_Wrap, TA_Wrap, TF_Default, Compression);
+            if (!Texture) return nullptr;
+            Cache.EstimatedTextureBytes += Bytes - Cache.TextureEstimatedBytesByLogicalName.FindRef(Key);
+            TArray<TStrongObjectPtr<UTexture2D>> Frames;
+            Frames.Add(TStrongObjectPtr<UTexture2D>(Texture));
+            Cache.TextureFramesByLogicalName.Add(Key, MoveTemp(Frames));
+            Cache.TextureAlphaByLogicalName.Add(Key, false);
+            Cache.TextureFramesPerSecondByLogicalName.Add(Key, 0.0f);
+            Cache.TextureEstimatedBytesByLogicalName.Add(Key, Bytes);
+            TouchPreviewTexture(Cache, Key);
+            return Texture;
+        };
+        OutTextures.Normal = Create(OutTextures.NormalKey, MoveTemp(Detail.Normal), TEXTUREGROUP_WorldNormalMap, TC_Normalmap);
+        OutTextures.Properties = Create(OutTextures.PropertiesKey, MoveTemp(Detail.Properties), TEXTUREGROUP_WorldSpecular, TC_Masks);
+        if (bWorn) OutTextures.Color = Create(OutTextures.ColorKey, MoveTemp(Detail.Color), TEXTUREGROUP_World, TC_Default);
+        return OutTextures.Normal && OutTextures.Properties && (!bWorn || OutTextures.Color);
+    }
+
     UTexture2D* ResolveOrCreateLevelLightmapTexture(
         const FString& LevelLogicalName,
         const FRedFactionLevelLightmap& Lightmap,
@@ -8415,6 +8614,22 @@ namespace
         TExpression* Expression = NewObject<TExpression>(Material, NAME_None, ExpressionFlags);
         Material->GetExpressionCollection().AddExpression(Expression);
         return Expression;
+    }
+
+    UMaterialExpressionCustom* AddMaterialCode(UMaterial* Material, const TCHAR* Code, const ECustomMaterialOutputType Type,
+        const TArray<TPair<FName, UMaterialExpression*>>& Inputs)
+    {
+        auto* Node = AddPreviewMaterialExpression<UMaterialExpressionCustom>(Material);
+        Node->Code = Code;
+        Node->OutputType = Type;
+        Node->Inputs.Reset();
+        for (const TPair<FName, UMaterialExpression*>& Input : Inputs)
+        {
+            FCustomInput& Pin = Node->Inputs.AddDefaulted_GetRef();
+            Pin.InputName = Input.Key;
+            Pin.Input.Expression = Input.Value;
+        }
+        return Node;
     }
 
     UTexture* GetDefaultPreviewMaterialTexture()
@@ -9293,9 +9508,24 @@ namespace
         SelectedRuntimeTintedMaterialColor->Alpha.Expression =
             UseRetailType2ByteTint;
 
+        // Light a surface gives off itself keeps its brightness on screen while
+        // the camera adapts to the room. Zero leaves the scene exposure alone.
+        UMaterialExpressionScalarParameter* ExposureIndependence =
+            AddPreviewMaterialExpression<UMaterialExpressionScalarParameter>(Material);
+        ExposureIndependence->ParameterName = TEXT("PreviewExposureIndependence");
+        ExposureIndependence->DefaultValue = 0.0f;
+        const auto AddScreenBrightness = [Material](UMaterialExpression* Color, UMaterialExpression* Weight)
+        {
+            UMaterialExpressionEyeAdaptationInverse* Adapted =
+                AddPreviewMaterialExpression<UMaterialExpressionEyeAdaptationInverse>(Material);
+            Adapted->LightValueInput.Expression = Color;
+            Adapted->AlphaInput.Expression = Weight;
+            return Adapted;
+        };
         if (bUseUnlit)
         {
-            EditorOnly->EmissiveColor.Connect(0, SelectedRuntimeTintedMaterialColor);
+            EditorOnly->EmissiveColor.Connect(
+                0, AddScreenBrightness(SelectedRuntimeTintedMaterialColor, ExposureIndependence));
         }
         else
         {
@@ -9479,8 +9709,62 @@ namespace
             UMaterialExpressionAdd* CombinedEmissiveColor =
                 AddPreviewMaterialExpression<UMaterialExpressionAdd>(Material);
             CombinedEmissiveColor->A.Expression = ExistingEmissiveColor;
-            CombinedEmissiveColor->B.Expression = SelectedSelfIllumination;
-            EditorOnly->EmissiveColor.Connect(0, CombinedEmissiveColor);
+            CombinedEmissiveColor->B.Expression =
+                AddScreenBrightness(SelectedSelfIllumination, ExposureIndependence);
+
+            // Painted lamps glow where they are bright, and models without a
+            // lightmap receive the light around them. Both default to nothing.
+            UMaterialExpressionScalarParameter* LampGlow =
+                AddPreviewMaterialExpression<UMaterialExpressionScalarParameter>(Material);
+            LampGlow->ParameterName = TEXT("PreviewLampGlow");
+            LampGlow->DefaultValue = 0.0f;
+            UMaterialExpressionVectorParameter* MeshAmbient =
+                AddPreviewMaterialExpression<UMaterialExpressionVectorParameter>(Material);
+            MeshAmbient->ParameterName = TEXT("PreviewMeshAmbientLight");
+            MeshAmbient->DefaultValue = FLinearColor(0.0f, 0.0f, 0.0f, 0.0f);
+            MeshAmbient->bUseCustomPrimitiveData = true;
+            MeshAmbient->PrimitiveDataIndex = 0;
+            UMaterialExpressionPixelNormalWS* AmbientNormal =
+                AddPreviewMaterialExpression<UMaterialExpressionPixelNormalWS>(Material);
+            UMaterialExpressionCustom* OwnLight =
+                AddPreviewMaterialExpression<UMaterialExpressionCustom>(Material);
+            OwnLight->Description = TEXT("RF lamp glow and model ambient");
+            OwnLight->OutputType = CMOT_Float3;
+            OwnLight->Inputs.Reset();
+            const auto AddOwnLightInput = [OwnLight](const TCHAR* Name, UMaterialExpression* From)
+            {
+                FCustomInput& Input = OwnLight->Inputs.AddDefaulted_GetRef();
+                Input.InputName = Name;
+                Input.Input.Expression = From;
+            };
+            AddOwnLightInput(TEXT("Color"), MultiplyTint);
+            AddOwnLightInput(TEXT("Glow"), LampGlow);
+            AddOwnLightInput(TEXT("Ambient"), MeshAmbient);
+            AddOwnLightInput(TEXT("Normal"), AmbientNormal);
+            OwnLight->Code = TEXT(
+                "float Peak = max(Color.r, max(Color.g, Color.b));\n"
+                "float Lit = saturate((Peak - 0.25) / 0.35);\n"
+                "return Color.rgb * (Glow * Lit * Lit + Ambient.rgb * (0.8 + 0.2 * Normal.z));");
+            UMaterialExpressionConstant* FullWeight =
+                AddPreviewMaterialExpression<UMaterialExpressionConstant>(Material);
+            FullWeight->R = 1.0f;
+            UMaterialExpressionAdd* EmissiveWithOwnLight =
+                AddPreviewMaterialExpression<UMaterialExpressionAdd>(Material);
+            EmissiveWithOwnLight->A.Expression = CombinedEmissiveColor;
+            if (Material->BlendMode == BLEND_Opaque || Material->BlendMode == BLEND_Masked)
+            {
+                // Baked light also falls on what lies on a surface, such as
+                // blood, instead of shining through it.
+                UMaterialExpressionDBufferTexture* DecalColor =
+                    AddPreviewMaterialExpression<UMaterialExpressionDBufferTexture>(Material);
+                DecalColor->DBufferTextureId = DBT_A;
+                EmissiveWithOwnLight->A.Expression = AddMaterialCode(Material, TEXT(
+                    "float3 Light = Baked / max(Surface.rgb, 0.04);\n"
+                    "return Baked * Decal.a + min(Light, 4.0) * Decal.rgb;"), CMOT_Float3,
+                    {{TEXT("Baked"), CombinedEmissiveColor}, {TEXT("Surface"), MultiplyTint}, {TEXT("Decal"), DecalColor}});
+            }
+            EmissiveWithOwnLight->B.Expression = AddScreenBrightness(OwnLight, FullWeight);
+            EditorOnly->EmissiveColor.Connect(0, EmissiveWithOwnLight);
 
             UMaterialExpressionScalarParameter* Roughness = AddPreviewMaterialExpression<UMaterialExpressionScalarParameter>(Material);
             Roughness->ParameterName = TEXT("PreviewRoughness");
@@ -9503,28 +9787,86 @@ namespace
             PbrResponseStrength->SliderMin = 1.0f;
             PbrResponseStrength->SliderMax = 2.0f;
 
-            UMaterialExpressionConstant* PbrRoughnessMidpoint =
-                AddPreviewMaterialExpression<UMaterialExpressionConstant>(Material);
-            PbrRoughnessMidpoint->R = 0.5f;
+            // Generated StableMaterials roughness is nearly constant per
+            // profile (per-texture std 0.002-0.018) and the profile bands for
+            // painted metal (0.22-0.37), concrete and rock (~0.5-0.58) are the
+            // glossy values of clean photographed reference plates, which read
+            // as wet enamel on worn RF surfaces. Remap nonmetal roughness into
+            // a physically plausible matte range and leave metallic texels
+            // untouched. The shared response factor no longer widens roughness
+            // contrast around 0.5, which pushed glossy and rough surfaces to
+            // opposite extremes; it still scales dielectric specular.
+            UMaterialExpressionScalarParameter* PbrNonmetalRoughnessScale =
+                AddPreviewMaterialExpression<UMaterialExpressionScalarParameter>(Material);
+            PbrNonmetalRoughnessScale->ParameterName = TEXT("PreviewPBRNonmetalRoughnessScale");
+            PbrNonmetalRoughnessScale->DefaultValue = RedFactionImport::PreviewPbrNonmetalRoughnessScale;
+            PbrNonmetalRoughnessScale->SliderMin = 0.0f;
+            PbrNonmetalRoughnessScale->SliderMax = 1.0f;
 
-            UMaterialExpressionSubtract* CenteredPbrRoughness =
-                AddPreviewMaterialExpression<UMaterialExpressionSubtract>(Material);
-            CenteredPbrRoughness->A.Expression = PbrRoughness;
-            CenteredPbrRoughness->B.Expression = PbrRoughnessMidpoint;
+            UMaterialExpressionScalarParameter* PbrNonmetalRoughnessBias =
+                AddPreviewMaterialExpression<UMaterialExpressionScalarParameter>(Material);
+            PbrNonmetalRoughnessBias->ParameterName = TEXT("PreviewPBRNonmetalRoughnessBias");
+            PbrNonmetalRoughnessBias->DefaultValue = RedFactionImport::PreviewPbrNonmetalRoughnessBias;
+            PbrNonmetalRoughnessBias->SliderMin = 0.0f;
+            PbrNonmetalRoughnessBias->SliderMax = 0.60f;
 
-            UMaterialExpressionMultiply* ScaledPbrRoughnessContrast =
+            UMaterialExpressionMultiply* ScaledNonmetalRoughness =
                 AddPreviewMaterialExpression<UMaterialExpressionMultiply>(Material);
-            ScaledPbrRoughnessContrast->A.Expression = CenteredPbrRoughness;
-            ScaledPbrRoughnessContrast->B.Expression = PbrResponseStrength;
+            ScaledNonmetalRoughness->A.Expression = PbrRoughness;
+            ScaledNonmetalRoughness->B.Expression = PbrNonmetalRoughnessScale;
 
-            UMaterialExpressionAdd* RecenteredPbrRoughness =
+            UMaterialExpressionAdd* BiasedNonmetalRoughness =
                 AddPreviewMaterialExpression<UMaterialExpressionAdd>(Material);
-            RecenteredPbrRoughness->A.Expression = ScaledPbrRoughnessContrast;
-            RecenteredPbrRoughness->B.Expression = PbrRoughnessMidpoint;
+            BiasedNonmetalRoughness->A.Expression = ScaledNonmetalRoughness;
+            BiasedNonmetalRoughness->B.Expression = PbrNonmetalRoughnessBias;
+
+            UMaterialExpressionComponentMask* PbrMetallic =
+                AddPreviewMaterialExpression<UMaterialExpressionComponentMask>(Material);
+            PbrMetallic->Input.Expression = PbrPropertiesSample;
+            PbrMetallic->G = true;
+
+            UMaterialExpressionLinearInterpolate* MetalAwareRoughness =
+                AddPreviewMaterialExpression<UMaterialExpressionLinearInterpolate>(Material);
+            MetalAwareRoughness->A.Expression = BiasedNonmetalRoughness;
+            MetalAwareRoughness->B.Expression = PbrRoughness;
+            MetalAwareRoughness->Alpha.Expression = PbrMetallic;
+
+            // One roughness for a whole wall looks like plastic. What the
+            // picture shows as grime is duller, rubbed edges are smoother, and
+            // broad patches keep the same tile from shining the same twice.
+            UMaterialExpressionScalarParameter* PbrWear =
+                AddPreviewMaterialExpression<UMaterialExpressionScalarParameter>(Material);
+            PbrWear->ParameterName = TEXT("PreviewPBRWear");
+            PbrWear->DefaultValue = 0.0f;
+            PbrWear->SliderMin = 0.0f;
+            PbrWear->SliderMax = 1.5f;
+            UMaterialExpressionCustom* WornRoughness =
+                AddPreviewMaterialExpression<UMaterialExpressionCustom>(Material);
+            WornRoughness->Description = TEXT("RF PBR wear");
+            WornRoughness->OutputType = CMOT_Float1;
+            WornRoughness->Inputs.Reset();
+            const auto AddWearInput = [WornRoughness](const TCHAR* Name, UMaterialExpression* From)
+            {
+                FCustomInput& Input = WornRoughness->Inputs.AddDefaulted_GetRef();
+                Input.InputName = Name;
+                Input.Input.Expression = From;
+            };
+            AddWearInput(TEXT("Base"), MetalAwareRoughness);
+            AddWearInput(TEXT("Color"), TextureRgb);
+            AddWearInput(TEXT("Place"), AddPreviewMaterialExpression<UMaterialExpressionWorldPosition>(Material));
+            AddWearInput(TEXT("Wear"), PbrWear);
+            WornRoughness->Code = TEXT(
+                "[branch] if (Wear <= 0.0) return Base;\n"
+                "float3 P = float3(Place) / 170.0;\n"
+                "float Patch = sin(P.x + 1.7 * sin(P.y * 0.9 + 0.6 * P.z)) * sin(P.y * 1.1 + 1.3 * sin(P.z * 0.8 + P.x * 0.7)) * sin(P.z * 1.2 + 1.5 * sin(P.x * 0.6));\n"
+                "float Fine = sin(P.x * 7.3 + 2.1 * Patch) * sin(P.y * 6.7 - 1.7 * Patch) * sin(P.z * 7.9);\n"
+                "float Bright = sqrt(saturate(dot(Color, float3(0.3, 0.59, 0.11))));\n"
+                "float Grime = clamp((0.42 - Bright) * 0.45, -0.12, 0.14);\n"
+                "return Base + Wear * (Grime + 0.09 * Patch + 0.03 * Fine);");
 
             UMaterialExpressionSaturate* BoundedPbrRoughness =
                 AddPreviewMaterialExpression<UMaterialExpressionSaturate>(Material);
-            BoundedPbrRoughness->Input.Expression = RecenteredPbrRoughness;
+            BoundedPbrRoughness->Input.Expression = WornRoughness;
 
             UMaterialExpressionLinearInterpolate* SelectedRoughness =
                 AddPreviewMaterialExpression<UMaterialExpressionLinearInterpolate>(Material);
@@ -9573,11 +9915,6 @@ namespace
                 AddPreviewMaterialExpression<UMaterialExpressionOneMinus>(Material);
             PbrAmbientOcclusion->Input.Expression = EnabledPbrCavityDarkening;
             EditorOnly->AmbientOcclusion.Connect(0, PbrAmbientOcclusion);
-
-            UMaterialExpressionComponentMask* PbrMetallic =
-                AddPreviewMaterialExpression<UMaterialExpressionComponentMask>(Material);
-            PbrMetallic->Input.Expression = PbrPropertiesSample;
-            PbrMetallic->G = true;
 
             UMaterialExpressionMultiply* SelectedMetallic =
                 AddPreviewMaterialExpression<UMaterialExpressionMultiply>(Material);
@@ -9663,6 +10000,133 @@ namespace
             SelectedNormal->Alpha.Expression = PbrEnabled;
             EditorOnly->Normal.Connect(0, SelectedNormal);
 
+            // Baked RF lighting is emissive, so a normal map alone cannot show
+            // under it. Shade the baked term in tangent space instead. Zero
+            // strength (the default) leaves it exactly as authored.
+            const bool bSolidLit = !bUseBakedEmissiveWithDynamicLighting && !bUseTranslucent && !bUseAdditive;
+            if (bUseBakedEmissiveWithDynamicLighting || bSolidLit)
+            {
+                UMaterialExpressionCameraVectorWS* ReliefView =
+                    AddPreviewMaterialExpression<UMaterialExpressionCameraVectorWS>(Material);
+                UMaterialExpressionTransform* ReliefViewTangent =
+                    AddPreviewMaterialExpression<UMaterialExpressionTransform>(Material);
+                ReliefViewTangent->Input.Expression = ReliefView;
+                ReliefViewTangent->TransformSourceType = TRANSFORMSOURCE_World;
+                ReliefViewTangent->TransformType = TRANSFORM_Tangent;
+
+                UMaterialExpressionScalarParameter* ReliefStrength =
+                    AddPreviewMaterialExpression<UMaterialExpressionScalarParameter>(Material);
+                ReliefStrength->ParameterName = TEXT("PreviewPBRBakedReliefStrength");
+                ReliefStrength->DefaultValue = 0.0f;
+
+                UMaterialExpressionCustom* Relief =
+                    AddPreviewMaterialExpression<UMaterialExpressionCustom>(Material);
+                Relief->Description = TEXT("RF PBR baked relief");
+                Relief->OutputType = CMOT_Float1;
+                Relief->Inputs.Reset();
+                const auto AddReliefInput = [Relief](const TCHAR* Name, UMaterialExpression* From)
+                {
+                    FCustomInput& Input = Relief->Inputs.AddDefaulted_GetRef();
+                    Input.InputName = Name;
+                    Input.Input.Expression = From;
+                };
+                AddReliefInput(TEXT("Normal"), SelectedNormal);
+                AddReliefInput(TEXT("View"), ReliefViewTangent);
+                AddReliefInput(TEXT("Roughness"), SelectedRoughness);
+                AddReliefInput(TEXT("Strength"), ReliefStrength);
+                // Light from the texture's upper left; a flat texel shades 1.
+                // Strength also steepens the slopes, which dim baked light
+                // would otherwise hide.
+                Relief->Code = TEXT(
+                    "float3 N = normalize(float3(Normal.xy * Strength, Normal.z));\n"
+                    "float3 L = normalize(float3(-0.45, -0.55, 0.70));\n"
+                    "float Shade = saturate(dot(N, L)) / L.z;\n"
+                    "float3 H = normalize(L + normalize(View));\n"
+                    "float Smooth = saturate(1.0 - Roughness);\n"
+                    "float Gloss = pow(saturate(dot(N, H)), lerp(8.0, 64.0, Smooth)) * Smooth * 0.6;\n"
+                    "return 1.0 + saturate(Strength) * (Shade - 1.0 + Gloss);");
+
+                if (UMaterialExpressionAdd* EmissiveSum =
+                        Cast<UMaterialExpressionAdd>(EditorOnly->EmissiveColor.Expression))
+                {
+                    UMaterialExpressionMultiply* RelievedBakedLight =
+                        AddPreviewMaterialExpression<UMaterialExpressionMultiply>(Material);
+                    RelievedBakedLight->A.Expression = EmissiveSum->A.Expression;
+                    RelievedBakedLight->B.Expression = Relief;
+                    EmissiveSum->A.Expression = RelievedBakedLight;
+                }
+            }
+
+            // Metal has little colour of its own and shows the room instead.
+            // Screen space reflections cannot see behind the player, so a
+            // small picture of the room fills in. Its brightness is taken
+            // relative to its average and scaled by the light at the model.
+            if (bSolidLit)
+            {
+                UMaterialExpressionScalarParameter* MetalReflection =
+                    AddPreviewMaterialExpression<UMaterialExpressionScalarParameter>(Material);
+                MetalReflection->ParameterName = TEXT("PreviewMetalReflectionStrength");
+                MetalReflection->DefaultValue = 0.0f;
+                UMaterialExpressionTextureObjectParameter* Room =
+                    AddPreviewMaterialExpression<UMaterialExpressionTextureObjectParameter>(Material);
+                Room->ParameterName = TEXT("PreviewRoomReflectionTexture");
+                Room->Texture = LoadObject<UTextureCube>(
+                    nullptr, TEXT("/Engine/EngineResources/DefaultTextureCube.DefaultTextureCube"));
+                Room->AutoSetSampleType();
+                AddOwnLightInput(TEXT("Metal"), SelectedMetallic);
+                AddOwnLightInput(TEXT("Rough"), SelectedRoughness);
+                AddOwnLightInput(TEXT("Reflected"),
+                    AddPreviewMaterialExpression<UMaterialExpressionReflectionVectorWS>(Material));
+                AddOwnLightInput(TEXT("Eye"),
+                    AddPreviewMaterialExpression<UMaterialExpressionCameraVectorWS>(Material));
+                AddOwnLightInput(TEXT("Strength"), MetalReflection);
+                AddOwnLightInput(TEXT("Room"), Room);
+
+                // The artist painted white glints on the guns. Steel is never
+                // that pale; its glints come from the room.
+                UMaterialExpressionCustom* Steel =
+                    AddPreviewMaterialExpression<UMaterialExpressionCustom>(Material);
+                Steel->Description = TEXT("RF painted glints of steel");
+                Steel->OutputType = CMOT_Float1;
+                Steel->Inputs.Reset();
+                const auto AddSteelInput = [Steel](const TCHAR* Name, UMaterialExpression* From)
+                {
+                    FCustomInput& Input = Steel->Inputs.AddDefaulted_GetRef();
+                    Input.InputName = Name;
+                    Input.Input.Expression = From;
+                };
+                AddSteelInput(TEXT("Color"), MultiplyTint);
+                AddSteelInput(TEXT("Metal"), SelectedMetallic);
+                AddSteelInput(TEXT("Strength"), MetalReflection);
+                Steel->Code = TEXT(
+                    "return lerp(1.0, 0.85 / (1.0 + 3.0 * dot(Color.rgb, float3(0.3, 0.59, 0.11))), saturate(Metal * Strength * 1.25));");
+                AddOwnLightInput(TEXT("Steel"), Steel);
+                UMaterialExpressionMultiply* SteelBaseColor =
+                    AddPreviewMaterialExpression<UMaterialExpressionMultiply>(Material);
+                SteelBaseColor->A.Expression = EditorOnly->BaseColor.Expression;
+                SteelBaseColor->B.Expression = Steel;
+                EditorOnly->BaseColor.Connect(0, SteelBaseColor);
+                OwnLight->Code = TEXT(
+                    "float Peak = max(Color.r, max(Color.g, Color.b));\n"
+                    "float Lit = saturate((Peak - 0.25) / 0.35);\n"
+                    "float3 Own = Color.rgb * (Glow * Lit * Lit + Ambient.rgb * (0.8 + 0.2 * Normal.z));\n"
+                    "[branch] if (Strength > 0.0)\n"
+                    "{\n"
+                    "    const float3 Weight = float3(0.3, 0.59, 0.11);\n"
+                    "    float3 All = Room.SampleLevel(RoomSampler, float3(1, 0, 0), 6).rgb + Room.SampleLevel(RoomSampler, float3(-1, 0, 0), 6).rgb\n"
+                    "        + Room.SampleLevel(RoomSampler, float3(0, 1, 0), 6).rgb + Room.SampleLevel(RoomSampler, float3(0, -1, 0), 6).rgb\n"
+                    "        + Room.SampleLevel(RoomSampler, float3(0, 0, 1), 6).rgb + Room.SampleLevel(RoomSampler, float3(0, 0, -1), 6).rgb;\n"
+                    "    float Average = dot(All, Weight) / 6.0;\n"
+                    "    float3 Seen = Room.SampleLevel(RoomSampler, Reflected, Rough * 6.0).rgb / max(Average, 1e-5);\n"
+                    "    Seen = Average > 1e-5 ? min(Seen, 3.0) : float3(1, 1, 1);\n"
+                    "    float3 Face = lerp(float3(0.04, 0.04, 0.04), saturate(Color.rgb) * Steel * 0.90 + 0.015, Metal);\n"
+                    "    float Rim = pow(1.0 - saturate(dot(Normal, Eye)), 5.0) * saturate(1.0 - Rough) * 0.25;\n"
+                    "    float3 Mirror = Face + (1.0 - Face) * Rim;\n"
+                    "    Own = Own * Steel * (1.0 - 0.45 * Metal * Strength) + Seen * dot(Ambient.rgb, Weight) * Mirror * Strength;\n"
+                    "}\n"
+                    "return Own;");
+            }
+
             UMaterialExpressionScalarParameter* Specular = AddPreviewMaterialExpression<UMaterialExpressionScalarParameter>(Material);
             Specular->ParameterName = TEXT("PreviewSpecular");
             Specular->DefaultValue = 0.25f;
@@ -9677,7 +10141,14 @@ namespace
                 AddPreviewMaterialExpression<UMaterialExpressionMultiply>(Material);
             SelectedSpecular->A.Expression = Specular;
             SelectedSpecular->B.Expression = SelectedPbrSpecularStrength;
-            EditorOnly->Specular.Connect(0, SelectedSpecular);
+            // The bottom of a joint sees no lamp to mirror.
+            UMaterialExpressionMultiply* RecessedSpecular =
+                AddPreviewMaterialExpression<UMaterialExpressionMultiply>(Material);
+            RecessedSpecular->A.Expression = SelectedSpecular;
+            RecessedSpecular->B.Expression = EditorOnly->AmbientOcclusion.Expression;
+            EditorOnly->Specular.Connect(0, RecessedSpecular);
+            // Fine relief seen from afar is dull, not glittering.
+            Material->bNormalCurvatureToRoughness = !bUseTranslucent && !bUseAdditive;
         }
 
         if (bUseMasked)
@@ -9766,7 +10237,45 @@ namespace
             RefractionIndex->DefaultValue = 1.52f;
             RefractionIndex->SliderMin = 1.0f;
             RefractionIndex->SliderMax = 2.0f;
-            EditorOnly->Refraction.Connect(0, RefractionIndex);
+
+            // A thin flat pane displaces what is behind it by almost nothing;
+            // the full solid-glass IOR visibly magnifies the whole view.
+            UMaterialExpressionLinearInterpolate* ThinPaneRefraction =
+                AddPreviewMaterialExpression<
+                    UMaterialExpressionLinearInterpolate>(Material);
+            ThinPaneRefraction->ConstA = 1.0f;
+            ThinPaneRefraction->B.Expression = RefractionIndex;
+            ThinPaneRefraction->ConstAlpha = 0.1f;
+            EditorOnly->Refraction.Connect(0, ThinPaneRefraction);
+
+            // Translucent blending scales reflections by opacity, so raise
+            // coverage along Schlick's curve: clear panes then mirror their
+            // surroundings at grazing angles, as window glass does.
+            UMaterialExpressionFresnel* GlassFresnel =
+                AddPreviewMaterialExpression<UMaterialExpressionFresnel>(Material);
+            GlassFresnel->Exponent = 5.0f;
+            GlassFresnel->BaseReflectFraction = 0.04f;
+            UMaterialExpressionMultiply* GrazingCoverage =
+                AddPreviewMaterialExpression<UMaterialExpressionMultiply>(Material);
+            GrazingCoverage->A.Expression = GlassFresnel;
+            GrazingCoverage->ConstB = 0.6f;
+            UMaterialExpressionLinearInterpolate* PaneOpacity =
+                AddPreviewMaterialExpression<
+                    UMaterialExpressionLinearInterpolate>(Material);
+            PaneOpacity->A = EditorOnly->Opacity;
+            PaneOpacity->ConstB = 1.0f;
+            PaneOpacity->Alpha.Expression = GrazingCoverage;
+            EditorOnly->Opacity.Connect(0, PaneOpacity);
+
+            // Source alpha is the painted dirt and etching. Those areas
+            // scatter, while the clean glass around them stays sharp.
+            UMaterialExpressionLinearInterpolate* GrimeRoughness =
+                AddPreviewMaterialExpression<
+                    UMaterialExpressionLinearInterpolate>(Material);
+            GrimeRoughness->A = EditorOnly->Roughness;
+            GrimeRoughness->ConstB = 0.45f;
+            GrimeRoughness->Alpha.Expression = TextureAlpha;
+            EditorOnly->Roughness.Connect(0, GrimeRoughness);
         }
 
         Material->PostEditChange();
@@ -10160,6 +10669,525 @@ namespace
         return Material;
     }
 
+    UMaterial* BuildUnrealLiquidMaterialAsset(FString& OutError)
+    {
+        static const FString PackageName = TEXT("/Game/RedFaction/Materials/M_RFUnrealLiquid");
+        static const FName AssetName(TEXT("M_RFUnrealLiquid"));
+        UMaterial* Material = FPackageName::DoesPackageExist(PackageName)
+            ? LoadObject<UMaterial>(nullptr, *(PackageName + TEXT(".M_RFUnrealLiquid")))
+            : nullptr;
+        if (!Material)
+        {
+            UPackage* Package = CreatePackage(*PackageName);
+            Material = Package
+                ? NewObject<UMaterial>(Package, AssetName, RF_Public | RF_Standalone) : nullptr;
+        }
+        UMaterialEditorOnlyData* EditorOnly = Material ? Material->GetEditorOnlyData() : nullptr;
+        if (!EditorOnly)
+        {
+            OutError = TEXT("Failed to create the Unreal liquid material asset.");
+            return nullptr;
+        }
+        Material->SetFlags(RF_Public | RF_Standalone);
+        Material->PreEditChange(nullptr);
+        Material->GetExpressionCollection().Empty();
+        Material->MaterialDomain = MD_Surface;
+        Material->BlendMode = BLEND_Translucent;
+        Material->TranslucencyLightingMode = TLM_SurfacePerPixelLighting;
+        Material->TwoSided = false;
+        Material->bTangentSpaceNormal = false;
+        Material->RefractionMethod = RM_PixelNormalOffset;
+
+        const auto Scalar = [Material](const TCHAR* Name, const float Value)
+        {
+            auto* Node = AddPreviewMaterialExpression<UMaterialExpressionScalarParameter>(Material);
+            Node->ParameterName = Name;
+            Node->DefaultValue = Value;
+            return Node;
+        };
+        const auto Custom = [Material](const TCHAR* Code, const ECustomMaterialOutputType Type,
+            const TArray<TPair<FName, UMaterialExpression*>>& Inputs)
+        {
+            auto* Node = AddPreviewMaterialExpression<UMaterialExpressionCustom>(Material);
+            Node->Code = Code;
+            Node->OutputType = Type;
+            Node->Inputs.Reset();
+            for (const TPair<FName, UMaterialExpression*>& Input : Inputs)
+            {
+                FCustomInput& Pin = Node->Inputs.AddDefaulted_GetRef();
+                Pin.InputName = Input.Key;
+                Pin.Input.Expression = Input.Value;
+            }
+            return Node;
+        };
+        auto* World = AddPreviewMaterialExpression<UMaterialExpressionWorldPosition>(Material);
+        auto* Time = AddPreviewMaterialExpression<UMaterialExpressionTime>(Material);
+        auto* Camera = AddPreviewMaterialExpression<UMaterialExpressionCameraVectorWS>(Material);
+        auto* Facing = AddPreviewMaterialExpression<UMaterialExpressionVertexNormalWS>(Material);
+        auto* Scroll = AddPreviewMaterialExpression<UMaterialExpressionVectorParameter>(Material);
+        Scroll->ParameterName = TEXT("LiquidScroll");
+        Scroll->DefaultValue = FLinearColor::Black;
+        auto* Tile = Scalar(TEXT("LiquidTileSize"), 400.0f);
+        auto* Lava = Scalar(TEXT("LiquidLava"), 0.0f);
+
+        auto* Uv = Custom(TEXT(
+            "float2 P = World.xy;\n"
+            "float T = Time * lerp(1.0, 0.3, Lava);\n"
+            "float2 Wobble = 0.025 * float2(sin(P.y * 0.011 + T * 0.9), sin(P.x * 0.013 + T * 0.7));\n"
+            "return P / max(Tile, 1.0) + Scroll.xy * Time + float2(0.011, 0.007) * T + Wobble;"),
+            CMOT_Float2,
+            {{TEXT("World"), World}, {TEXT("Time"), Time}, {TEXT("Scroll"), Scroll},
+                {TEXT("Tile"), Tile}, {TEXT("Lava"), Lava}});
+        auto* Sample = AddPreviewMaterialExpression<UMaterialExpressionTextureSampleParameter2D>(Material);
+        Sample->ParameterName = TEXT("LiquidTexture");
+        Sample->Texture = LoadObject<UTexture2D>(
+            nullptr, TEXT("/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture"));
+        Sample->SamplerType = SAMPLERTYPE_Color;
+        Sample->Coordinates.Expression = Uv;
+
+        // Four wave trains moving at the deep-water speed for their length.
+        auto* Normal = Custom(TEXT(
+            "float2 P = World.xy;\n"
+            "float T = Time * lerp(1.0, 0.25, Lava);\n"
+            "float2 Direction[4] = { float2(0.96, 0.29), float2(-0.45, 0.89), float2(0.75, -0.66), float2(-0.91, -0.41) };\n"
+            "float Length[4] = { 230.0, 137.0, 83.0, 47.0 };\n"
+            "float2 Slope = 0;\n"
+            "for (int i = 0; i < 4; ++i)\n"
+            "{\n"
+            "    float K = 6.2831853 / Length[i];\n"
+            "    Slope += Direction[i] * cos(dot(Direction[i], P) * K + T * sqrt(981.0 * K)) * 0.04;\n"
+            "}\n"
+            "return normalize(float3(-Slope, 1.0)) * (Facing.z >= 0 ? 1.0 : -1.0);"),
+            CMOT_Float3,
+            {{TEXT("World"), World}, {TEXT("Time"), Time}, {TEXT("Facing"), Facing}, {TEXT("Lava"), Lava}});
+
+        auto* BaseColor = Custom(TEXT("return Texture * lerp(0.9, 0.2, Lava);"), CMOT_Float3,
+            {{TEXT("Texture"), Sample}, {TEXT("Lava"), Lava}});
+        auto* Emissive = Custom(TEXT("return Texture * Lava * 2.0;"), CMOT_Float3,
+            {{TEXT("Texture"), Sample}, {TEXT("Lava"), Lava}});
+        // Clear looking down, mirror-like at grazing angles; lava is opaque.
+        auto* Opacity = Custom(TEXT(
+            "float Fresnel = pow(1.0 - saturate(abs(dot(Camera, Normal))), 4.0);\n"
+            "return lerp(lerp(0.72, 0.97, Fresnel), 1.0, Lava);"),
+            CMOT_Float1,
+            {{TEXT("Camera"), Camera}, {TEXT("Normal"), Normal}, {TEXT("Lava"), Lava}});
+        auto* Roughness = Custom(TEXT("return lerp(0.08, 0.75, Lava);"), CMOT_Float1,
+            {{TEXT("Lava"), Lava}});
+        auto* Refraction = Custom(TEXT("return lerp(1.12, 1.0, Lava);"), CMOT_Float1,
+            {{TEXT("Lava"), Lava}});
+
+        EditorOnly->BaseColor.Connect(0, BaseColor);
+        EditorOnly->EmissiveColor.Connect(0, Emissive);
+        EditorOnly->Normal.Connect(0, Normal);
+        EditorOnly->Opacity.Connect(0, Opacity);
+        EditorOnly->Roughness.Connect(0, Roughness);
+        EditorOnly->Specular.Connect(0, Scalar(TEXT("LiquidSpecular"), 0.255f));
+        EditorOnly->Refraction.Connect(0, Refraction);
+
+        Material->PostEditChange();
+        return SavePreviewPipelineAsset(Material, OutError) ? Material : nullptr;
+    }
+
+    UMaterial* BeginUnrealGoreMaterial(const TCHAR* Name, FString& OutError)
+    {
+        const FString PackageName = FString::Printf(TEXT("/Game/RedFaction/Materials/%s"), Name);
+        UMaterial* Material = FPackageName::DoesPackageExist(PackageName)
+            ? LoadObject<UMaterial>(nullptr, *FString::Printf(TEXT("%s.%s"), *PackageName, Name)) : nullptr;
+        if (!Material)
+        {
+            UPackage* Package = CreatePackage(*PackageName);
+            Material = Package ? NewObject<UMaterial>(Package, FName(Name), RF_Public | RF_Standalone) : nullptr;
+        }
+        if (!Material || !Material->GetEditorOnlyData())
+        {
+            OutError = FString::Printf(TEXT("Failed to create the material asset %s."), Name);
+            return nullptr;
+        }
+        Material->SetFlags(RF_Public | RF_Standalone);
+        Material->PreEditChange(nullptr);
+        Material->GetExpressionCollection().Empty();
+        return Material;
+    }
+
+    // Sky for the Unreal look: a dome with sun, moon and stars, and clouds.
+    bool BuildUnrealSkyMaterialAssets(FString& OutError)
+    {
+        const auto Scalar = [](UMaterial* Material, const TCHAR* Name, const float Value)
+        {
+            auto* Node = AddPreviewMaterialExpression<UMaterialExpressionScalarParameter>(Material);
+            Node->ParameterName = Name;
+            Node->DefaultValue = Value;
+            return Node;
+        };
+        const auto Vector = [](UMaterial* Material, const TCHAR* Name, const FLinearColor& Value, const bool bAlpha = false)
+        {
+            auto* Node = AddPreviewMaterialExpression<UMaterialExpressionVectorParameter>(Material);
+            Node->ParameterName = Name;
+            Node->DefaultValue = Value;
+            UMaterialExpression* Result = Node;
+            if (bAlpha)
+            {
+                auto* Append = AddPreviewMaterialExpression<UMaterialExpressionAppendVector>(Material);
+                Append->A.Connect(0, Node);
+                Append->B.Connect(4, Node);
+                Result = Append;
+            }
+            return Result;
+        };
+
+        UMaterial* Sky = BeginUnrealGoreMaterial(TEXT("M_RFUnrealSky"), OutError);
+        if (!Sky) return false;
+        Sky->MaterialDomain = MD_Surface;
+        Sky->BlendMode = BLEND_Opaque;
+        Sky->SetShadingModel(MSM_Unlit);
+        Sky->TwoSided = true;
+        Sky->bIsSky = true;
+        auto* Camera = AddPreviewMaterialExpression<UMaterialExpressionCameraVectorWS>(Sky);
+        auto* AirLight = AddPreviewMaterialExpression<UMaterialExpressionSkyAtmosphereViewLuminance>(Sky);
+        auto* Emissive = AddMaterialCode(Sky, TEXT(
+            "struct FNoise\n"
+            "{\n"
+            "    float3 Hash(float3 P) { P = frac(P * float3(0.1031, 0.1030, 0.0973)); P += dot(P, P.yxz + 33.33); return frac((P.xxy + P.yxx) * P.zyx); }\n"
+            "    float Value(float3 P)\n"
+            "    {\n"
+            "        float3 I = floor(P), F = frac(P); F = F * F * (3.0 - 2.0 * F);\n"
+            "        float4 A = float4(Hash(I).x, Hash(I + float3(1,0,0)).x, Hash(I + float3(0,1,0)).x, Hash(I + float3(1,1,0)).x);\n"
+            "        float4 B = float4(Hash(I + float3(0,0,1)).x, Hash(I + float3(1,0,1)).x, Hash(I + float3(0,1,1)).x, Hash(I + float3(1,1,1)).x);\n"
+            "        float4 C = lerp(A, B, F.z); float2 D = lerp(C.xz, C.yw, F.x); return lerp(D.x, D.y, F.y);\n"
+            "    }\n"
+            "    float Rough(float3 P) { return Value(P) * 0.5 + Value(P * 2.1 + 7.3) * 0.25 + Value(P * 4.3 + 3.1) * 0.125 + Value(P * 8.7) * 0.0625; }\n"
+            "    float3 Star(float3 D, float Cells, float Share, float Size)\n"
+            "    {\n"
+            "        float3 Cell = floor(D * Cells), H = Hash(Cell + 17.0);\n"
+            "        float3 At = normalize((Cell + 0.25 + 0.5 * Hash(Cell + 91.0)) / Cells);\n"
+            "        if (H.x > Share) return 0;\n"
+            "        float3 Off = (D - At) / Size;\n"
+            "        float3 Tint = lerp(float3(1.0, 0.80, 0.62), float3(0.66, 0.80, 1.0), H.y);\n"
+            "        return Tint * exp(-dot(Off, Off)) * (0.15 + 2.4 * pow(H.z, 7.0));\n"
+            "    }\n"
+            "} N;\n"
+            "float3 View = -normalize(Camera);\n"
+            "float Horizon = lerp(1.0, smoothstep(-0.02, 0.22, View.z), Air);\n"
+            "float3 Color = AirLight;\n"
+            // Low sun: orange along the horizon and dark red above, as painted.
+            "float Toward = dot(normalize(View.xy + 1e-4), normalize(ToSun.xy + 1e-4)) * 0.5 + 0.5;\n"
+            "float3 Red = lerp(DuskLow, DuskHigh, smoothstep(0.0, 0.80, View.z));\n"
+            "Color += Red * Dusk * lerp(0.35, 1.0, Toward * Toward) * smoothstep(-0.10, 0.03, View.z);\n"
+            // Below the horizon lies dusty desert, for levels high up.
+            "Color = lerp(Color, Desert * lerp(1.0, 0.55, saturate(-View.z * 2.0)), smoothstep(0.015, -0.05, View.z) * Air);\n"
+            // Phobos: a small lump of a moon with craters, over the stars
+            // behind it. Deimos, further out, is only a bright dot.
+            "float3 Moon = normalize(ToMoon);\n"
+            "float3 Side = normalize(cross(Moon, float3(0.3, 0.1, 0.95))), Up = cross(Side, Moon);\n"
+            "float2 Disc = float2(dot(View, Side), dot(View, Up) * 1.22) / 0.015;\n"
+            "Disc *= 1.0 + 0.16 * (N.Value(float3(Disc * 1.1, 7.0)) - 0.5);\n"
+            "float Inside = dot(View, Moon) > 0.0 ? 1.0 - smoothstep(0.93, 1.0, length(Disc)) : 0.0;\n"
+            "Inside *= Air;\n"
+            "if (Stars > 0.001)\n"
+            "{\n"
+            "    float3 T = 2.0 * cross(Turn.xyz, View);\n"
+            "    float3 D = View + Turn.w * T + cross(Turn.xyz, T);\n"
+            "    float3 Points = N.Star(D, 34.0, 0.10, 0.0014) * 1.5 + N.Star(D, 71.0, 0.16, 0.0010) * 0.55;\n"
+            "    float Band = exp(-pow(dot(D, normalize(float3(0.35, 0.8, 0.48))) * 3.4, 2.0));\n"
+            "    float Dust = N.Rough(D * 5.0 + 4.0);\n"
+            "    float3 Way = lerp(float3(0.36, 0.46, 0.80), float3(0.85, 0.66, 0.58), N.Value(D * 3.0)) * Band * pow(Dust, 2.2) * 0.16;\n"
+            "    Points += N.Star(D, 130.0, 0.10 + 0.45 * Band, 0.0008) * 0.25;\n"
+            "    Color += (Points + Way) * Stars * Horizon * (1.0 - Inside);\n"
+            "}\n"
+            "if (Inside > 0.0)\n"
+            "{\n"
+            "    float3 Ball = float3(Disc, sqrt(saturate(1.0 - dot(Disc, Disc))));\n"
+            "    float Seas = smoothstep(0.42, 0.62, N.Rough(Ball * 2.3 + 11.0) * 1.07);\n"
+            "    float Pits = N.Rough(Ball * 9.0 + 2.0);\n"
+            "    float Shade = (0.55 + 0.45 * Ball.z) * lerp(0.55, 1.0, Seas) * (0.75 + 0.45 * Pits);\n"
+            "    Color += float3(0.98, 0.93, 0.87) * Shade * Inside * Horizon * lerp(0.12, 1.15, Stars);\n"
+            "}\n"
+            "float3 Deimos = normalize(Moon + Side * 0.42 + Up * 0.27);\n"
+            "Color += float3(0.95, 0.92, 0.86) * (1.0 - smoothstep(0.0022, 0.0034, length(View - Deimos))) * Horizon * Stars * Air * 1.3;\n"
+            "float Halo = exp(-dot(View - Moon, View - Moon) / 0.002) * 0.06 * Stars * Air;\n"
+            "Color += float3(0.55, 0.68, 1.0) * Halo * Horizon;\n"
+            // Sun: a sharp disc in a soft glow; the air gives the wide glow.
+            "float3 Sun = normalize(ToSun);\n"
+            "float SunOff = length(View - Sun);\n"
+            "float Above = lerp(1.0, smoothstep(-0.03, 0.01, View.z), Air);\n"
+            "Color += SunColor * Above * ((1.0 - smoothstep(0.0095, 0.0115, SunOff)) + 0.05 * exp(-SunOff * SunOff / 0.0016));\n"
+            "return Color;"),
+            CMOT_Float3,
+            {{TEXT("Camera"), Camera}, {TEXT("AirLight"), AirLight},
+                {TEXT("ToSun"), Vector(Sky, TEXT("ToSun"), FLinearColor(0, 0, 1, 0))},
+                {TEXT("ToMoon"), Vector(Sky, TEXT("ToMoon"), FLinearColor(0, 0, -1, 0))},
+                {TEXT("SunColor"), Vector(Sky, TEXT("SunColor"), FLinearColor::White)},
+                {TEXT("Turn"), Vector(Sky, TEXT("StarTurn"), FLinearColor(0, 0, 0, 1), true)},
+                {TEXT("Desert"), Vector(Sky, TEXT("Desert"), FLinearColor(0.2f, 0.12f, 0.06f))},
+                {TEXT("Dusk"), Scalar(Sky, TEXT("Dusk"), 0.0f)},
+                {TEXT("DuskLow"), Vector(Sky, TEXT("DuskLow"), FLinearColor::Black)},
+                {TEXT("DuskHigh"), Vector(Sky, TEXT("DuskHigh"), FLinearColor::Black)},
+                {TEXT("Stars"), Scalar(Sky, TEXT("Stars"), 0.0f)},
+                {TEXT("Air"), Scalar(Sky, TEXT("Air"), 1.0f)}});
+        Sky->GetEditorOnlyData()->EmissiveColor.Connect(0, Emissive);
+        Sky->PostEditChange();
+        if (!SavePreviewPipelineAsset(Sky, OutError)) return false;
+
+        UMaterial* Cloud = BeginUnrealGoreMaterial(TEXT("M_RFUnrealCloud"), OutError);
+        if (!Cloud) return false;
+        Cloud->MaterialDomain = MD_Volume;
+        Cloud->BlendMode = BLEND_Additive;
+        Cloud->bUsedWithVolumetricCloud = true;
+        UVolumeTexture* Shape = LoadObject<UVolumeTexture>(
+            nullptr, TEXT("/Engine/EngineSky/VolumetricClouds/T_VolumeNoiseShape64.T_VolumeNoiseShape64"));
+        if (!Shape || !LoadObject<UVolumeTexture>(
+            nullptr, TEXT("/Engine/EngineSky/VolumetricClouds/T_VolumeNoiseErosion32.T_VolumeNoiseErosion32")))
+        {
+            OutError = TEXT("The engine's cloud noise texture is missing.");
+            return false;
+        }
+        auto* World = AddPreviewMaterialExpression<UMaterialExpressionWorldPosition>(Cloud);
+        auto* Time = AddPreviewMaterialExpression<UMaterialExpressionTime>(Cloud);
+        auto* Layer = AddPreviewMaterialExpression<UMaterialExpressionCloudSampleAttribute>(Cloud);
+        auto* Height = AddPreviewMaterialExpression<UMaterialExpressionComponentMask>(Cloud);
+        Height->R = true;
+        Height->Input.Connect(2, Layer);
+        UVolumeTexture* Edge = LoadObject<UVolumeTexture>(
+            nullptr, TEXT("/Engine/EngineSky/VolumetricClouds/T_VolumeNoiseErosion32.T_VolumeNoiseErosion32"));
+        const auto Noise = [Cloud, World, Time](const TCHAR* Name, const TCHAR* Place, UVolumeTexture* Shape)
+        {
+            auto* At = AddMaterialCode(Cloud, Place, CMOT_Float3, {{TEXT("World"), World}, {TEXT("Time"), Time}});
+            auto* Sample = AddPreviewMaterialExpression<UMaterialExpressionTextureSampleParameterVolume>(Cloud);
+            Sample->ParameterName = Name;
+            Sample->Texture = Shape;
+            Sample->SamplerType = UMaterialExpressionTextureBase::GetSamplerTypeForTexture(Shape);
+            Sample->Coordinates.Expression = At;
+            Sample->MipValueMode = TMVM_MipLevel;
+            Sample->ConstMipValue = 0;
+            return Sample;
+        };
+        // One noise at three sizes: where the clouds are, their billows, and
+        // the wisps at their edges. Distances are in kilometres, winds in km/s.
+        auto* Cover = Noise(TEXT("CloudCoverNoise"), TEXT(
+            "float3 P = World * 1e-5; return float3(P.xy + float2(0.011, 0.006) * Time, P.z * 0.4) / 27.0 + 0.13;"), Shape);
+        auto* Billow = Noise(TEXT("CloudBillowNoise"), TEXT(
+            "float3 P = World * 1e-5; return (P + float3(0.014, 0.008, 0.0) * Time) / 6.7;"), Shape);
+        auto* Wisp = Noise(TEXT("CloudWispNoise"), TEXT(
+            "float3 P = World * 1e-5; return (P + float3(0.018, 0.010, 0.002) * Time) / 1.45;"), Edge);
+        auto* Amount = Scalar(Cloud, TEXT("CloudCover"), 0.45f);
+        auto* Rough = AddMaterialCode(Cloud, TEXT(
+            "float Low = saturate(Height / 0.12), Top = saturate((1.0 - Height) / 0.65);\n"
+            // The noise only spans this part of the texture's range.
+            // Far clouds sink into the dust on the horizon.
+            "float Reach = 1.0 - smoothstep(1.5e6, 3.6e6, length(World.xy - Eye.xy));\n"
+            "if (Reach <= 0.0) return 0.0;\n"
+            "float Body = saturate((Cover.r - 0.80) / 0.157) * 0.62 + saturate((Billow.r - 0.80) / 0.157) * 0.38;\n"
+            "return saturate((Body * Low * pow(Top, 0.6) - (1.0 - Amount)) / max(Amount, 0.05) * 2.6) * Reach;"),
+            CMOT_Float1,
+            {{TEXT("World"), World}, {TEXT("Eye"), AddPreviewMaterialExpression<UMaterialExpressionCameraPositionWS>(Cloud)},
+                {TEXT("Cover"), Cover}, {TEXT("Billow"), Billow}, {TEXT("Height"), Height}, {TEXT("Amount"), Amount}});
+        auto* Extinction = AddMaterialCode(Cloud, TEXT(
+            "return saturate(Rough - (1.0 - saturate((Wisp.r - 0.53) / 0.325)) * 0.45 * (1.0 - Rough * 0.7)) * Density;"),
+            CMOT_Float1,
+            {{TEXT("Rough"), Rough}, {TEXT("Wisp"), Wisp}, {TEXT("Density"), Scalar(Cloud, TEXT("CloudDensity"), 0.028f)}});
+        auto* Advanced = AddPreviewMaterialExpression<UMaterialExpressionVolumetricAdvancedMaterialOutput>(Cloud);
+        Advanced->ConstPhaseG = 0.55f;
+        Advanced->ConstPhaseG2 = -0.25f;
+        Advanced->ConstPhaseBlend = 0.42f;
+        Advanced->MultiScatteringApproximationOctaveCount = 1;
+        Advanced->ConstMultiScatteringContribution = 0.75f;
+        Advanced->ConstMultiScatteringOcclusion = 0.35f;
+        Advanced->ConstMultiScatteringEccentricity = 0.4f;
+        Advanced->ConservativeDensity.Expression = Rough;
+        auto* CloudOut = Cloud->GetEditorOnlyData();
+        CloudOut->BaseColor.Connect(0, Vector(Cloud, TEXT("CloudTint"), FLinearColor(0.95f, 0.96f, 0.98f)));
+        CloudOut->SubsurfaceColor.Connect(0, Extinction);
+        // Light from the whole sky, which keeps clouds from going black when
+        // the sun is down. Weighted by density it adds up to its own colour.
+        CloudOut->EmissiveColor.Connect(0, AddMaterialCode(Cloud, TEXT("return Glow * Extinction * lerp(0.6, 1.2, Height);"), CMOT_Float3,
+            {{TEXT("Glow"), Vector(Cloud, TEXT("CloudGlow"), FLinearColor::Black)},
+                {TEXT("Extinction"), Extinction}, {TEXT("Height"), Height}}));
+        Cloud->PostEditChange();
+        if (!SavePreviewPipelineAsset(Cloud, OutError)) return false;
+
+        // Dust where rock meets sky: soft flat balls, thicker where RF's cloud
+        // texture is. Only the part in front of the scene counts, so the rock
+        // sinks into it without a line.
+        UMaterial* Dust = BeginUnrealGoreMaterial(TEXT("M_RFUnrealRimDust"), OutError);
+        if (!Dust) return false;
+        Dust->MaterialDomain = MD_Surface;
+        Dust->BlendMode = BLEND_Translucent;
+        Dust->SetShadingModel(MSM_Unlit);
+        Dust->bUsedWithInstancedStaticMeshes = true;
+        Dust->bUseTranslucencyVertexFog = false;
+        TArray<TPair<FName, UMaterialExpression*>> Parts;
+        for (int32 Index = 0; Index < 4; ++Index)
+        {
+            auto* Part = AddPreviewMaterialExpression<UMaterialExpressionPerInstanceCustomData>(Dust);
+            Part->DataIndex = Index;
+            Part->ConstDefaultValue = 1.0f;
+            Parts.Add({FName(*FString::Printf(TEXT("P%d"), Index)), Part});
+        }
+        auto* Ball = AddPreviewMaterialExpression<UMaterialExpressionVertexInterpolator>(Dust);
+        Ball->Input.Expression = AddMaterialCode(Dust, TEXT("return float4(P0, P1, P2, P3);"), CMOT_Float4, Parts);
+        auto* DustShape = AddPreviewMaterialExpression<UMaterialExpressionTextureObjectParameter>(Dust);
+        DustShape->ParameterName = TEXT("DustShape");
+        DustShape->Texture = LoadObject<UTexture2D>(
+            nullptr, TEXT("/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture"));
+        DustShape->SamplerType = SAMPLERTYPE_Color;
+        auto* Alpha = AddMaterialCode(Dust, TEXT(
+            "float3 Way = World - Eye; float Away = length(Way); Way /= max(Away, 1.0);\n"
+            "float3 Flat = float3(1.0, 1.0, 2.2) / max(Ball.w, 1.0);\n"
+            "float3 O = (Eye - Ball.xyz) * Flat, D = Way * Flat;\n"
+            "float Unit = length(D); D /= Unit;\n"
+            "float b = dot(D, O), c = dot(O, O) - 1.0, h = b * b - c;\n"
+            "if (h <= 0.0) return 0.0;\n"
+            "h = sqrt(h);\n"
+            "float Wall = Behind * Away / max(Depth, 1.0) * Unit;\n"
+            "float t0 = max(-b - h, 0.0), t1 = min(-b + h, Wall);\n"
+            "if (t1 <= t0) return 0.0;\n"
+            "float I0 = -(c * t0 + b * t0 * t0 + t0 * t0 * t0 / 3.0), I1 = -(c * t1 + b * t1 * t1 + t1 * t1 * t1 / 3.0);\n"
+            "float Thick = max(0.0, (I1 - I0) * 0.75);\n"
+            // Seen from the side it lies upright in the wind, from below flat.
+            "float3 At = Eye + Way * ((t0 + t1) * 0.5 / Unit);\n"
+            "float3 Wind = float3(0.86, 0.5, 0.0) * Time;\n"
+            "float3 A = (At - Wind * 95.0) / 2300.0, B = (At - Wind * 160.0) / 1050.0 + 0.37;\n"
+            "float3 Side = Way * Way; Side.xy = Side.yx; Side /= max(Side.x + Side.y + Side.z, 1e-4);\n"
+            "float Large = Texture2DSampleLevel(Shape, ShapeSampler, A.xz, 0).a * Side.x + Texture2DSampleLevel(Shape, ShapeSampler, A.yz, 0).a * Side.y + Texture2DSampleLevel(Shape, ShapeSampler, A.xy, 0).a * Side.z;\n"
+            "float Small = Texture2DSampleLevel(Shape, ShapeSampler, B.xz, 0).a * Side.x + Texture2DSampleLevel(Shape, ShapeSampler, B.yz, 0).a * Side.y + Texture2DSampleLevel(Shape, ShapeSampler, B.xy, 0).a * Side.z;\n"
+            "float Body = saturate((Large * 0.65 + Small * 0.35 - 0.10) / 0.32);\n"
+            "float Near = saturate((length(Eye - Ball.xyz) / max(Ball.w, 1.0) - 1.1) / 0.8);\n"
+            "return (1.0 - exp(-Thick * lerp(0.12, 2.4, Body) * Density)) * Near;"),
+            CMOT_Float1,
+            {{TEXT("World"), AddPreviewMaterialExpression<UMaterialExpressionWorldPosition>(Dust)},
+                {TEXT("Eye"), AddPreviewMaterialExpression<UMaterialExpressionCameraPositionWS>(Dust)},
+                {TEXT("Ball"), Ball}, {TEXT("Shape"), DustShape},
+                {TEXT("Behind"), AddPreviewMaterialExpression<UMaterialExpressionSceneDepth>(Dust)},
+                {TEXT("Depth"), AddPreviewMaterialExpression<UMaterialExpressionPixelDepth>(Dust)},
+                {TEXT("Time"), AddPreviewMaterialExpression<UMaterialExpressionTime>(Dust)},
+                {TEXT("Density"), Scalar(Dust, TEXT("DustDensity"), 1.7f)}});
+        Dust->GetEditorOnlyData()->EmissiveColor.Connect(0, Vector(Dust, TEXT("DustColor"), FLinearColor(0.27f, 0.16f, 0.07f)));
+        Dust->GetEditorOnlyData()->Opacity.Connect(0, Alpha);
+        Dust->PostEditChange();
+        return SavePreviewPipelineAsset(Dust, OutError);
+    }
+
+    // Blood for the Unreal look: a projected stain, flying drops and cut flesh.
+    bool BuildUnrealBloodMaterialAssets(FString& OutError)
+    {
+        UMaterial* Stain = BeginUnrealGoreMaterial(TEXT("M_RFUnrealBlood"), OutError);
+        if (!Stain) return false;
+        Stain->MaterialDomain = MD_DeferredDecal;
+        Stain->BlendMode = BLEND_Translucent;
+        const auto Scalar = [](UMaterial* Material, const TCHAR* Name, const float Value)
+        {
+            auto* Node = AddPreviewMaterialExpression<UMaterialExpressionScalarParameter>(Material);
+            Node->ParameterName = Name;
+            Node->DefaultValue = Value;
+            return Node;
+        };
+        auto* Uv = AddPreviewMaterialExpression<UMaterialExpressionTextureCoordinate>(Stain);
+        auto* Shape = AddPreviewMaterialExpression<UMaterialExpressionTextureObjectParameter>(Stain);
+        Shape->ParameterName = TEXT("BloodShape");
+        Shape->Texture = LoadObject<UTexture2D>(nullptr, TEXT("/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture"));
+        Shape->SamplerType = SAMPLERTYPE_Color;
+        // Blood spreads by lowering the depth from which it shows. X and Y are
+        // the slope of its surface, Z its thickness, W how much it covers.
+        auto* Film = AddMaterialCode(Stain, TEXT(
+            "float Age = max(Time - Birth, 0.0);\n"
+            "float Spread = saturate(Age / max(SpreadSeconds, 0.01));\n"
+            "Spread = 1.0 - (1.0 - Spread) * (1.0 - Spread);\n"
+            "float From = lerp(StartDepth, EndDepth, Spread);\n"
+            "float2 Places[3] = { Uv, Uv + float2(Texel, 0.0), Uv + float2(0.0, Texel) };\n"
+            "float Depth[3];\n"
+            "for (int i = 0; i < 3; ++i)\n"
+            "{\n"
+            "    float4 Texture = Texture2DSample(Shape, ShapeSampler, Places[i]);\n"
+            "    Depth[i] = saturate((lerp(Texture.r, Texture.a, FromAlpha) - From) / max(Softness, 0.01));\n"
+            "}\n"
+            "float Cover = smoothstep(0.0, 0.18, Depth[0]) * lerp(0.80, 0.98, Depth[0]);\n"
+            "return float4((Depth[0] - Depth[1]) * 1.3, (Depth[0] - Depth[2]) * 1.3, Depth[0], Cover);"),
+            CMOT_Float4,
+            {{TEXT("Uv"), Uv}, {TEXT("Shape"), Shape},
+                {TEXT("Time"), AddPreviewMaterialExpression<UMaterialExpressionTime>(Stain)},
+                {TEXT("Birth"), Scalar(Stain, TEXT("BloodBirth"), 0.0f)},
+                {TEXT("SpreadSeconds"), Scalar(Stain, TEXT("BloodSpreadSeconds"), 0.1f)},
+                {TEXT("StartDepth"), Scalar(Stain, TEXT("BloodStartDepth"), 0.75f)},
+                {TEXT("EndDepth"), Scalar(Stain, TEXT("BloodEndDepth"), 0.2f)},
+                {TEXT("Softness"), Scalar(Stain, TEXT("BloodSoftness"), 0.35f)},
+                {TEXT("Texel"), Scalar(Stain, TEXT("BloodTexel"), 1.0f / 256.0f)},
+                {TEXT("FromAlpha"), Scalar(Stain, TEXT("BloodFromAlpha"), 0.0f)}});
+        // Thin edges dry first.
+        auto* Dryness = AddMaterialCode(Stain, TEXT(
+            "float Dry = saturate(max(Time - Birth, 0.0) / max(DrySeconds, 0.01) * lerp(2.2, 1.0, Film.z));\n"
+            "return min(Dry, Limit);"),
+            CMOT_Float1,
+            {{TEXT("Film"), Film}, {TEXT("Time"), AddPreviewMaterialExpression<UMaterialExpressionTime>(Stain)},
+                {TEXT("Birth"), Scalar(Stain, TEXT("BloodBirth"), 0.0f)},
+                {TEXT("DrySeconds"), Scalar(Stain, TEXT("BloodDrySeconds"), 35.0f)},
+                {TEXT("Limit"), Scalar(Stain, TEXT("BloodDryLimit"), 1.0f)}});
+        auto* Color = AddMaterialCode(Stain, TEXT(
+            "float3 Wet = lerp(float3(0.270, 0.009, 0.007), float3(0.095, 0.0025, 0.002), sqrt(Film.z));\n"
+            "float3 Old = lerp(float3(0.130, 0.014, 0.008), float3(0.050, 0.006, 0.004), Film.z);\n"
+            "return lerp(Wet, Old, Dry);"),
+            CMOT_Float3, {{TEXT("Film"), Film}, {TEXT("Dry"), Dryness}});
+        auto* Normal = AddMaterialCode(Stain, TEXT("return normalize(float3(Film.xy, 1.0));"), CMOT_Float3, {{TEXT("Film"), Film}});
+        auto* Rough = AddMaterialCode(Stain, TEXT("return lerp(lerp(0.30, 0.10, Film.z), 0.68, Dry);"), CMOT_Float1,
+            {{TEXT("Film"), Film}, {TEXT("Dry"), Dryness}});
+        auto* Cover = AddMaterialCode(Stain, TEXT("return Film.w;"), CMOT_Float1, {{TEXT("Film"), Film}});
+        auto* Fade = AddPreviewMaterialExpression<UMaterialExpressionDecalLifetimeOpacity>(Stain);
+        auto* FadedCover = AddPreviewMaterialExpression<UMaterialExpressionMultiply>(Stain);
+        FadedCover->A.Expression = Cover;
+        FadedCover->B.Expression = Fade;
+        UMaterialEditorOnlyData* StainOutputs = Stain->GetEditorOnlyData();
+        StainOutputs->BaseColor.Connect(0, Color);
+        StainOutputs->Normal.Connect(0, Normal);
+        StainOutputs->Roughness.Connect(0, Rough);
+        StainOutputs->Specular.Connect(0, Scalar(Stain, TEXT("BloodSpecular"), 0.45f));
+        StainOutputs->Opacity.Connect(0, FadedCover);
+        Stain->PostEditChange();
+        if (!SavePreviewPipelineAsset(Stain, OutError)) return false;
+
+        UMaterial* Drop = BeginUnrealGoreMaterial(TEXT("M_RFUnrealBloodDrop"), OutError);
+        if (!Drop) return false;
+        Drop->bUsedWithInstancedStaticMeshes = true;
+        auto* DropColor = AddPreviewMaterialExpression<UMaterialExpressionConstant3Vector>(Drop);
+        DropColor->Constant = FLinearColor(0.50f, 0.016f, 0.012f);
+        Drop->GetEditorOnlyData()->BaseColor.Connect(0, DropColor);
+        // Stands in for the baked light, which flying things do not receive.
+        Drop->GetEditorOnlyData()->EmissiveColor.Connect(0,
+            AddMaterialCode(Drop, TEXT("return Color * 0.10;"), CMOT_Float3, {{TEXT("Color"), DropColor}}));
+        Drop->GetEditorOnlyData()->Roughness.Connect(0, Scalar(Drop, TEXT("BloodRoughness"), 0.12f));
+        Drop->PostEditChange();
+        if (!SavePreviewPipelineAsset(Drop, OutError)) return false;
+
+        // A cut limb, from the marrow at the middle of the picture to the skin.
+        UMaterial* Flesh = BeginUnrealGoreMaterial(TEXT("M_RFUnrealFlesh"), OutError);
+        if (!Flesh) return false;
+        Flesh->TwoSided = true;
+        auto* FleshUv = AddPreviewMaterialExpression<UMaterialExpressionTextureCoordinate>(Flesh);
+        auto* Layers = AddMaterialCode(Flesh, TEXT(
+            "float2 P = Uv * 2.0 - 1.0;\n"
+            "float R = length(P);\n"
+            "float A = atan2(P.y, P.x);\n"
+            "float Wobble = 0.03 * sin(A * 5.0 + 1.0) + 0.02 * sin(A * 11.0);\n"
+            "float Fibre = 0.5 + 0.5 * sin(P.x * 41.0 + 3.0 * sin(P.y * 23.0)) * sin(P.y * 37.0 + 2.0 * sin(P.x * 19.0));\n"
+            "float3 Muscle = lerp(float3(0.115, 0.006, 0.005), float3(0.26, 0.025, 0.018), Fibre);\n"
+            "float Sheath = smoothstep(0.10, 0.0, abs(sin(A * 2.5 + R * 3.0)) ) * smoothstep(0.30, 0.45, R);\n"
+            "Muscle = lerp(Muscle, float3(0.36, 0.17, 0.12), Sheath * 0.45);\n"
+            "float3 Bone = float3(0.56, 0.42, 0.29);\n"
+            "float3 Marrow = float3(0.16, 0.015, 0.012);\n"
+            "float3 Fat = float3(0.42, 0.24, 0.11);\n"
+            "float3 C = lerp(Marrow, Bone, smoothstep(0.11, 0.14, R + Wobble));\n"
+            "C = lerp(C, Muscle, smoothstep(0.23, 0.27, R + Wobble));\n"
+            "C = lerp(C, Fat, smoothstep(0.86, 0.90, R + Wobble) * 0.6);\n"
+            "C = lerp(C, float3(0.10, 0.006, 0.005), smoothstep(0.93, 1.0, R + Wobble));\n"
+            "float Run = smoothstep(0.45, 0.85, 0.5 + 0.5 * sin(P.x * 9.0 + 2.0 * sin(P.y * 5.0)));\n"
+            "return float4(1.7 * lerp(C, float3(0.13, 0.004, 0.004), 0.45 * Run), lerp(0.34, 0.14, Run));"),
+            CMOT_Float4, {{TEXT("Uv"), FleshUv}});
+        UMaterialEditorOnlyData* FleshOutputs = Flesh->GetEditorOnlyData();
+        FleshOutputs->BaseColor.Connect(0, AddMaterialCode(Flesh, TEXT("return Layers.rgb;"), CMOT_Float3, {{TEXT("Layers"), Layers}}));
+        FleshOutputs->EmissiveColor.Connect(0, AddMaterialCode(Flesh, TEXT("return Layers.rgb * 0.07;"), CMOT_Float3, {{TEXT("Layers"), Layers}}));
+        FleshOutputs->Roughness.Connect(0, AddMaterialCode(Flesh, TEXT("return Layers.a;"), CMOT_Float1, {{TEXT("Layers"), Layers}}));
+        Flesh->PostEditChange();
+        return SavePreviewPipelineAsset(Flesh, OutError);
+    }
+
     UMaterial* BuildOriginalGammaRampMaterialAsset(FString& OutError)
     {
         static const FString PackageName = TEXT("/Game/RedFaction/Materials/M_RFOriginalGammaRamp");
@@ -10276,6 +11304,41 @@ namespace
     }
 
     bool BuildAndSaveUnrealGlassPreviewMaterialAssets(FString& OutError);
+
+    bool BuildAndSaveBakedReliefMaterialAssets(FString& OutError)
+    {
+        UTexture2D* LinearWhiteTexture = LoadObject<UTexture2D>(
+            nullptr, TEXT("/Game/RedFaction/Materials/T_RFLinearWhite.T_RFLinearWhite"));
+        if (!LinearWhiteTexture)
+        {
+            OutError = TEXT("Run the full RedFactionBuildPreviewMaterials commandlet first.");
+            return false;
+        }
+        for (const int32 Variant : {0, 1, 2, 3, 4, 5})
+        {
+            const bool bTwoSided = (Variant & 1) != 0;
+            const bool bBaked = Variant < 2;
+            const bool bMasked = Variant >= 4;
+            const FString AssetName = BuildPreviewBaseMaterialAssetName(
+                false, false, bMasked, false, bBaked, bTwoSided, false);
+            UPackage* Package = CreatePackage(*FString::Printf(
+                TEXT("/Game/RedFaction/Materials/%s"), *AssetName));
+            UMaterial* Material = Package
+                ? CreatePreviewBaseMaterial(
+                    false, false, bMasked, false, bBaked, bTwoSided, false,
+                    Package, FName(*AssetName), RF_Public | RF_Standalone, LinearWhiteTexture)
+                : nullptr;
+            if (!Material || !SavePreviewPipelineAsset(Material, OutError))
+            {
+                if (OutError.IsEmpty())
+                {
+                    OutError = FString::Printf(TEXT("Failed to build %s."), *AssetName);
+                }
+                return false;
+            }
+        }
+        return true;
+    }
 
     bool BuildAndSavePreviewPipelineMaterialAssets(FString& OutError)
     {
@@ -10405,6 +11468,18 @@ namespace
             return false;
         }
 
+        if (!BuildUnrealLiquidMaterialAsset(OutError))
+        {
+            return false;
+        }
+        if (!BuildUnrealBloodMaterialAssets(OutError))
+        {
+            return false;
+        }
+        if (!BuildUnrealSkyMaterialAssets(OutError))
+        {
+            return false;
+        }
         if (!BuildOriginalGammaRampMaterialAsset(OutError))
         {
             return false;
@@ -13313,6 +14388,9 @@ namespace
         Cache.TextureSourceSha256ByLogicalName.Add(
             NormalizeTextureFilename(OutResolvedLogicalName), ActiveSourceSha256);
         OutHasAlpha = DecodedTexture.bHasAlpha;
+        Cache.TextureAlphaShapeByLogicalName.Add(
+            NormalizeTextureFilename(OutResolvedLogicalName),
+            ClassifyTextureAlpha(DecodedTexture));
         TouchPreviewTexture(Cache, OutResolvedLogicalName);
         PrunePreviewTextureCache(Cache, OutResolvedLogicalName);
         OutError.Reset();
@@ -14057,6 +15135,8 @@ namespace
         OutTextureSet.NormalStrength = Entry->NormalStrength;
         OutTextureSet.DetailUVScale = Entry->DetailUVScale;
         OutTextureSet.AppearancePolicy = Entry->AppearancePolicy;
+        OutTextureSet.bRockSurface = Entry->MaterialType == TEXT("rock") ||
+            Entry->GenerationProfile == TEXT("rock");
         if (!LoadCookedStableMaterialsTexture(
                 *Entry,
                 Entry->BaseColorTexture,
@@ -14374,6 +15454,8 @@ namespace
             ResolveStableMaterialsAppearancePolicy(
                 Entry->MaterialType,
                 Entry->GenerationProfile);
+        OutTextureSet.bRockSurface = Entry->MaterialType == TEXT("rock") ||
+            Entry->GenerationProfile == TEXT("rock");
         OutTextureSet.SourceSha256 = Entry->SourceSha256;
         OutTextureSet.SourceWidth = Entry->SourceWidth;
         OutTextureSet.SourceHeight = Entry->SourceHeight;
@@ -15518,9 +16600,24 @@ namespace
             GraphicsPipeline == ERedFactionGraphicsPipeline::Original &&
             bUseRuntimeType1 &&
             bUseAdditive;
+        const ERedFactionTextureAlphaShape AlphaShape =
+            Cache.TextureAlphaShapeByLogicalName.FindRef(NormalizeTextureFilename(ResolvedLogicalName));
+        const bool bFaintModelGlass = Section.bHasSourceMeshMaterial &&
+            (AlphaShape == ERedFactionTextureAlphaShape::Faint ||
+                AlphaShape == ERedFactionTextureAlphaShape::Pane);
+        // Grates are solid metal with holes, so they are lit and shadowed as
+        // cut-outs instead of being blended like glass.
+        const bool bWorldCutout = AlphaShape == ERedFactionTextureAlphaShape::Cutout &&
+            !IsRedFactionGlassTextureName(Section.TextureName) &&
+            Section.TriangleSourceFaceFlags.ContainsByPredicate([](const int32 FaceFlags)
+            {
+                return (FaceFlags & RedFactionImport::RflFaceSeeThrough) != 0 &&
+                    (FaceFlags & (RedFactionImport::RflFaceInvisible | RedFactionImport::RflFaceLiquid)) == 0;
+            });
         const bool bUseTranslucent =
             !bUseAdditive &&
-            (Section.bTransparent ||
+            ((Section.bTransparent && !bWorldCutout) ||
+                bFaintModelGlass ||
                 bMaterialAlphaCanFade ||
                 bUseOriginalType1SourceOverComposition ||
                 bUseOriginalType0LodStateOverride);
@@ -15555,7 +16652,8 @@ namespace
                     RedFactionImport::RflFaceSeeThrough |
                     RedFactionImport::RflFaceInvisible)) != 0;
             });
-        if (GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal &&
+        const bool bMayTakeSurfaceMaps =
+            URedFactionGraphicsPipelineSubsystem::IsPBREnabledFor(GraphicsPipeline) &&
             !bUsingFallbackTexture &&
             bSourceIsSingleFrameTexture &&
             Section.bRfSurfaceRenderable &&
@@ -15564,10 +16662,16 @@ namespace
             !bUseRuntimeType2 &&
             !bUseAdditive &&
             !bUseTranslucent &&
-            !bUseMasked &&
             !Section.bFullBright &&
             !bSelfIlluminationCurveCanIlluminate &&
-            SourceMaterialState.SelfIlluminationStrength <= KINDA_SMALL_NUMBER)
+            SourceMaterialState.SelfIlluminationStrength <= KINDA_SMALL_NUMBER;
+        const bool bTakesSurfaceMaps = bMayTakeSurfaceMaps && !bUseMasked;
+        // Maps worked out from the picture itself fit it; generated ones do not.
+        const bool bTileSurface = bTakesSurfaceMaps && IsRedFactionTileTextureName(ResolvedLogicalName);
+        const ERedFactionWorldSurface WorldSurface = bMayTakeSurfaceMaps && !bTileSurface
+            ? ClassifyRedFactionWorldSurface(ResolvedLogicalName)
+            : ERedFactionWorldSurface::None;
+        if (bTakesSurfaceMaps && WorldSurface == ERedFactionWorldSurface::None)
         {
             FString StableMaterialsError;
             bUsingStableMaterialPbr = ResolveStableMaterialsTextureSet(
@@ -15625,6 +16729,48 @@ namespace
                         *ResolvedLogicalName),
                     StableMaterialsError);
             }
+        }
+        FRedFactionSurfaceDetailTextures SurfaceDetail;
+        ERedFactionSurfaceDetailKind SurfaceDetailKind = ERedFactionSurfaceDetailKind::None;
+        if (bTileSurface &&
+            StableMaterialTextureSet.AppearancePolicy == ERedFactionPBRAppearancePolicy::SourcePreserving)
+        {
+            SurfaceDetailKind = ERedFactionSurfaceDetailKind::Tile;
+        }
+        // The generated PBR sets do not follow the original picture, so on rock their relief reads as a
+        // repeating pattern. The wall's own picture shows where its stones are.
+        else if (bUsingStableMaterialPbr && StableMaterialTextureSet.AppearancePolicy ==
+                ERedFactionPBRAppearancePolicy::SourcePreserving &&
+            (StableMaterialTextureSet.bRockSurface ||
+                Section.TextureName.StartsWith(TEXT("rck"), ESearchCase::IgnoreCase)))
+        {
+            SurfaceDetailKind = ERedFactionSurfaceDetailKind::Rock;
+        }
+        else if (WorldSurface != ERedFactionWorldSurface::None)
+        {
+            SurfaceDetailKind = ERedFactionSurfaceDetailKind::World;
+        }
+        // The cloth fits the bag shapes, which only the Unreal look has.
+        else if (bTakesSurfaceMaps && GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal &&
+            IsRedFactionSandbagTextureName(ResolvedLogicalName))
+        {
+            SurfaceDetailKind = ERedFactionSurfaceDetailKind::Sandbag;
+        }
+        // Bound even while PBR is off: ApplyRedFactionWeaponMetalToggle
+        // switches guns in hand without rebuilding them.
+        else if (GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal &&
+            !bUsingFallbackTexture && !bUseAdditive && !bUseTranslucent &&
+            !bUseRuntimeType1 && !bUseRuntimeType2 && !Section.bFullBright &&
+            SourceRuntimeFrames && SourceRuntimeFrames->Num() == 1 &&
+            IsRedFactionWeaponMetalTextureName(ResolvedLogicalName))
+        {
+            SurfaceDetailKind = IsRedFactionWornWeaponTextureName(ResolvedLogicalName)
+                ? ERedFactionSurfaceDetailKind::Worn : ERedFactionSurfaceDetailKind::Metal;
+        }
+        if (!ResolveSurfaceDetailTextures(
+                Cache, SurfaceDetailKind, PrimaryTextureCacheKey, Cast<UTexture2D>(Texture), SurfaceDetail, WorldSurface))
+        {
+            SurfaceDetailKind = ERedFactionSurfaceDetailKind::None;
         }
         const bool bHasVertexColors = Section.VertexColors.Num() == Section.Positions.Num() && Section.VertexColors.Num() > 0;
         const bool bUsesSurfaceShading = bHasVertexColors && Section.bUseVertexColorsAsSurfaceShading;
@@ -15709,7 +16855,12 @@ namespace
                 StableMaterialsSpatialAlignment,
                 StableMaterialsDetailUVAspect.X,
                 StableMaterialsDetailUVAspect.Y)
-            : FString(TEXT("none"));
+            : FString(SurfaceDetailKind == ERedFactionSurfaceDetailKind::Metal || SurfaceDetailKind == ERedFactionSurfaceDetailKind::Worn
+                ? TEXT("weapon-metal")
+                : SurfaceDetailKind == ERedFactionSurfaceDetailKind::Sandbag ? TEXT("sandbag")
+                : SurfaceDetailKind == ERedFactionSurfaceDetailKind::Tile ? TEXT("tile")
+                : SurfaceDetailKind == ERedFactionSurfaceDetailKind::World ? TEXT("world")
+                : SurfaceDetailKind == ERedFactionSurfaceDetailKind::Rock ? TEXT("rock") : TEXT("none"));
         const FString TextureAnimationCacheIdentity =
             Section.PreviewTextureFrameIndex != INDEX_NONE
             ? FString(TEXT("explicit"))
@@ -15989,11 +17140,20 @@ namespace
         MaterialInstance->SetScalarParameterValue(
             TEXT("PreviewPBREnabled"),
             bUsingStableMaterialPbr ? 1.0f : 0.0f);
+        // Original keeps its baked RF lighting; PBR shows there as relief and
+        // sheen over it.
+        MaterialInstance->SetScalarParameterValue(
+            TEXT("PreviewPBRBakedReliefStrength"),
+            bUsingStableMaterialPbr &&
+                    GraphicsPipeline == ERedFactionGraphicsPipeline::Original
+                ? 3.0f
+                : 0.0f);
         MaterialInstance->SetScalarParameterValue(
             TEXT("PreviewPBRResponseStrength"),
             bUsingStableMaterialPbr
                 ? PipelineProfile.ModernPBRResponseStrength
                 : 1.0f);
+        MaterialInstance->SetScalarParameterValue(TEXT("PreviewPBRWear"), bUsingStableMaterialPbr ? 1.0f : 0.0f);
         MaterialInstance->SetScalarParameterValue(
             TEXT("PreviewPBRNormalStrength"),
             bUsingStableMaterialPbr
@@ -16029,12 +17189,71 @@ namespace
                 StableMaterialTextureSet.Properties);
         }
 
+        if (SurfaceDetailKind != ERedFactionSurfaceDetailKind::None)
+        {
+            const bool bTile = SurfaceDetailKind == ERedFactionSurfaceDetailKind::Tile;
+            const bool bSandbag = SurfaceDetailKind == ERedFactionSurfaceDetailKind::Sandbag;
+            const bool bRock = SurfaceDetailKind == ERedFactionSurfaceDetailKind::Rock;
+            const bool bWorld = bSandbag || bRock || SurfaceDetailKind == ERedFactionSurfaceDetailKind::World;
+            MaterialInstance->SetTextureParameterValue(TEXT("PreviewPBRNormalTexture"), SurfaceDetail.Normal);
+            MaterialInstance->SetTextureParameterValue(TEXT("PreviewPBRPropertiesTexture"), SurfaceDetail.Properties);
+            const float Enabled =
+                bTile || bWorld || URedFactionGraphicsPipelineSubsystem::IsPBREnabledFor(GraphicsPipeline) ? 1.0f : 0.0f;
+            MaterialInstance->SetScalarParameterValue(TEXT("PreviewPBREnabled"), Enabled);
+            // Rock and sand stay dull, guns bring their own wear.
+            MaterialInstance->SetScalarParameterValue(TEXT("PreviewPBRWear"), bTile ? 0.8f : bWorld && !bRock && !bSandbag ? 0.7f : 0.0f);
+            MaterialInstance->SetScalarParameterValue(TEXT("PreviewPBRNormalStrength"), 1.0f);
+            MaterialInstance->SetScalarParameterValue(TEXT("PreviewPBRDetailUVScale"), 1.0f);
+            MaterialInstance->SetVectorParameterValue(
+                TEXT("PreviewPBRDetailUVAspect"), FLinearColor(1.0f, 1.0f, 0.0f, 0.0f));
+            // These maps lie exactly on the picture, so it may shift with them.
+            MaterialInstance->SetScalarParameterValue(TEXT("PreviewPBRSpatialAlignment"), bTile || bWorld ? 1.0f : 0.0f);
+            MaterialInstance->SetScalarParameterValue(TEXT("PreviewPBRHeightRatio"), bTile || bRock ? 0.02f : (bWorld ? 0.01f : 0.0f));
+            MaterialInstance->SetScalarParameterValue(TEXT("PreviewPBRCavityStrength"), bTile || bWorld ? 0.4f : 0.0f);
+            MaterialInstance->SetScalarParameterValue(TEXT("PreviewPBRBakedReliefStrength"), bTile || bWorld ? 1.5f : 0.0f);
+            if (bWorld)
+            {
+                // This roughness is final and needs no correction.
+                MaterialInstance->SetScalarParameterValue(TEXT("PreviewPBRNonmetalRoughnessScale"), 1.0f);
+                MaterialInstance->SetScalarParameterValue(TEXT("PreviewPBRNonmetalRoughnessBias"), 0.0f);
+            }
+            if (bSandbag)
+            {
+                // The shape is real, so the picture need not shift to fake one.
+                MaterialInstance->SetTextureParameterValue(TEXT("PreviewTexture"), SurfaceDetail.Color);
+                MaterialInstance->SetScalarParameterValue(TEXT("PreviewPBRHeightRatio"), 0.0f);
+                MaterialInstance->SetScalarParameterValue(TEXT("PreviewPBRBakedReliefStrength"), 1.0f);
+                MaterialInstance->SetScalarParameterValue(TEXT("PreviewSpecular"), 0.12f);
+            }
+            if (!bTile && !bWorld)
+            {
+                MaterialInstance->SetScalarParameterValue(TEXT("PreviewMetalReflectionStrength"),
+                    SurfaceDetail.Color ? Enabled * WornReflectionStrength : Enabled);
+                MaterialInstance->SetTextureParameterValue(
+                    TEXT("PreviewRoomReflectionTexture"), GetRedFactionRoomReflection());
+                if (SurfaceDetail.Color)
+                {
+                    // The second slot keeps the clean picture; the switch blends between them.
+                    MaterialInstance->SetTextureParameterValue(TEXT("PreviewTexture"), SurfaceDetail.Color);
+                    MaterialInstance->SetTextureParameterValue(TEXT("PreviewSecondaryTexture"), Texture);
+                    MaterialInstance->SetScalarParameterValue(TEXT("PreviewTextureCrossfade"), 1.0f - Enabled);
+                    MaterialInstance->SetScalarParameterValue(TEXT("PreviewSpecular"), 0.10f);
+                }
+            }
+        }
+
         // Register every decoded texture retained by this MID so the cache LRU
         // cannot release an active primary or type-1 secondary frame set.
         const int32 MaterialTextureBindingIndex = Cache.MaterialTextureBindings.AddDefaulted();
         FRedFactionPreviewMaterialTextureBinding& MaterialTextureBinding =
             Cache.MaterialTextureBindings[MaterialTextureBindingIndex];
         MaterialTextureBinding.Material = MaterialInstance;
+        if (SurfaceDetailKind != ERedFactionSurfaceDetailKind::None)
+        {
+            MaterialTextureBinding.TextureLogicalNames.AddUnique(SurfaceDetail.NormalKey);
+            MaterialTextureBinding.TextureLogicalNames.AddUnique(SurfaceDetail.PropertiesKey);
+            if (SurfaceDetail.Color) MaterialTextureBinding.TextureLogicalNames.AddUnique(SurfaceDetail.ColorKey);
+        }
         if (!PrimaryTextureCacheKey.IsEmpty() &&
             (!bUsingStableMaterialPbr ||
                 StableMaterialTextureSet.AppearancePolicy ==
@@ -16103,6 +17322,19 @@ namespace
                 GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal && bUsesLightmapPreview));
         MaterialInstance->SetScalarParameterValue(TEXT("PreviewRoughness"), PreviewRoughness);
         MaterialInstance->SetScalarParameterValue(TEXT("PreviewSpecular"), PreviewSpecular);
+        if (bUsingStableMaterialPbr && (StableMaterialTextureSet.bRockSurface ||
+                Section.TextureName.StartsWith(TEXT("rck"), ESearchCase::IgnoreCase)))
+        {
+            // Bare rock is matte, and so are mud and old brick. The generated roughness comes from a clean
+            // reference plate and reads as wet under close lamps.
+            MaterialInstance->SetScalarParameterValue(TEXT("PreviewPBRNonmetalRoughnessScale"), 0.0f);
+            MaterialInstance->SetScalarParameterValue(TEXT("PreviewPBRNonmetalRoughnessBias"), 0.97f);
+            // Any specular at all still glares at grazing angles.
+            MaterialInstance->SetScalarParameterValue(TEXT("PreviewSpecular"), 0.0f);
+            // Steep baked relief also reads as a wet sheen.
+            MaterialInstance->SetScalarParameterValue(TEXT("PreviewPBRBakedReliefStrength"),
+                1.2f);
+        }
         MaterialInstance->SetScalarParameterValue(
             TEXT("PreviewUseRetailReflectionUv"),
             GraphicsPipeline == ERedFactionGraphicsPipeline::Original
@@ -16122,6 +17354,17 @@ namespace
         MaterialInstance->SetScalarParameterValue(
             TEXT("PreviewSourceSelfIlluminationStrength"),
             InitialSelfIlluminationStrength);
+        if (GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal)
+        {
+            const bool bSolidSurface = !bUseTranslucent && !bUseAdditive && !bUsingFallbackTexture;
+            MaterialInstance->SetScalarParameterValue(
+                TEXT("PreviewExposureIndependence"), bSolidSurface ? 1.0f : 0.0f);
+            MaterialInstance->SetScalarParameterValue(
+                TEXT("PreviewLampGlow"),
+                bSolidSurface && !bUseUnlitMaterial && IsRedFactionLampTextureName(Section.TextureName)
+                    ? PipelineProfile.LampGlowStrength
+                    : 0.0f);
+        }
         MaterialInstance->SetScalarParameterValue(TEXT("PreviewSourceReflectionStrength"), 0.0f);
         MaterialInstance->SetScalarParameterValue(TEXT("PreviewDynamicLightDetailStrength"), 0.0f);
         MaterialInstance->SetScalarParameterValue(
@@ -17724,7 +18967,18 @@ namespace
             return false;
         }
 
-        const FRedFactionPBRMaterialLibraryEntry& LibraryEntry = Library->Entries[0];
+        // Bare rock is the one surface that still takes generated maps. Its
+        // relief comes from its own picture, like that of all others.
+        const FRedFactionPBRMaterialLibraryEntry* const RockEntry = Library->Entries.FindByPredicate(
+            [](const FRedFactionPBRMaterialLibraryEntry& Entry)
+            {
+                return Entry.LogicalName.StartsWith(TEXT("rck")) && !IsRedFactionTileTextureName(Entry.LogicalName);
+            });
+        if (!TestNotNull(TEXT("The library has rock"), RockEntry))
+        {
+            return false;
+        }
+        const FRedFactionPBRMaterialLibraryEntry& LibraryEntry = *RockEntry;
         const FString LogicalName = LibraryEntry.LogicalName;
         TStrongObjectPtr<UMaterialInstanceConstant> CanonicalMaterial(
             LibraryEntry.Material.LoadSynchronous());
@@ -17925,9 +19179,9 @@ namespace
             if (UnrealTextureBinding)
             {
                 TestEqual(
-                    TEXT("The source-preserving Unreal PBR MID pins only its decoded RF BaseColor"),
+                    TEXT("The Unreal rock MID pins its decoded RF picture and the two maps made from it"),
                     UnrealTextureBinding->TextureLogicalNames.Num(),
-                    1);
+                    3);
                 TestTrue(
                     TEXT("The source-preserving Unreal PBR MID owns the decoded RF texture"),
                     UnrealTextureBinding->TextureLogicalNames.Contains(LogicalName));
@@ -17944,17 +19198,17 @@ namespace
                         TEXT("PreviewPBRResponseStrength")),
                     1.20f));
             TestTrue(
-                TEXT("Unreal applies the source-preserving relief policy from the cooked library"),
+                TEXT("Rock shifts with the height read from its own picture"),
                 FMath::IsNearlyEqual(
                     UnrealMaterial->K2_GetScalarParameterValue(
                         TEXT("PreviewPBRHeightRatio")),
-                    LibraryEntry.ParallaxHeightRatio));
+                    0.02f));
             TestTrue(
-                TEXT("Unreal applies the material-class normal response from the cooked library"),
+                TEXT("Relief from the picture itself is not attenuated"),
                 FMath::IsNearlyEqual(
                     UnrealMaterial->K2_GetScalarParameterValue(
                         TEXT("PreviewPBRNormalStrength")),
-                    LibraryEntry.NormalStrength));
+                    1.0f));
             TestTrue(
                 TEXT("The cooked source-preserving policy enables bounded retiled parallax"),
                 LoadedSet.ParallaxHeightRatio > 0.0f &&
@@ -17969,38 +19223,33 @@ namespace
                         LoadedSet.NormalStrength,
                         LibraryEntry.NormalStrength));
             TestTrue(
-                TEXT("Unreal applies the generated-detail UV scale from the cooked library"),
+                TEXT("Rock relief is laid exactly on its picture"),
                 FMath::IsNearlyEqual(
                     UnrealMaterial->K2_GetScalarParameterValue(
                         TEXT("PreviewPBRDetailUVScale")),
-                    LibraryEntry.DetailUVScale) &&
+                    1.0f) &&
                     FMath::IsNearlyEqual(LoadedSet.DetailUVScale, 4.0f));
             TestTrue(
-                TEXT("Source-preserving Unreal materials isolate authored BaseColor UVs"),
-                FMath::IsNearlyZero(
+                TEXT("Maps that lie on the picture move with it"),
+                FMath::IsNearlyEqual(
                     UnrealMaterial->K2_GetScalarParameterValue(
-                        TEXT("PreviewPBRSpatialAlignment"))));
+                        TEXT("PreviewPBRSpatialAlignment")), 1.0f));
             TestTrue(
                 TEXT("The runtime set retains the exact published RF source contract"),
                 LoadedSet.SourceSha256 == LibraryEntry.SourceSha256 &&
                     LoadedSet.SourceWidth == LibraryEntry.SourceWidth &&
                     LoadedSet.SourceHeight == LibraryEntry.SourceHeight);
-            const FVector2D ExpectedDetailAspect =
-                ResolveStableMaterialsDetailUVAspect(
-                    LoadedSet.AppearancePolicy,
-                    LibraryEntry.SourceWidth,
-                    LibraryEntry.SourceHeight);
             const FLinearColor RuntimeDetailAspect =
                 UnrealMaterial->K2_GetVectorParameterValue(
                     TEXT("PreviewPBRDetailUVAspect"));
             TestTrue(
-                TEXT("Unreal publishes source-aspect compensation to its runtime MID"),
+                TEXT("Relief from the picture needs no aspect compensation"),
                 FMath::IsNearlyEqual(
                     RuntimeDetailAspect.R,
-                    ExpectedDetailAspect.X) &&
+                    1.0f) &&
                     FMath::IsNearlyEqual(
                         RuntimeDetailAspect.G,
-                        ExpectedDetailAspect.Y));
+                        1.0f));
             TestEqual(
                 TEXT("The cooked set declares the source-preserving appearance policy"),
                 LoadedSet.AppearancePolicy,
@@ -18014,24 +19263,25 @@ namespace
                 UnrealMaterial->K2_GetTextureParameterValue(TEXT("PreviewTexture")) !=
                     LoadedSet.BaseColor);
             TestTrue(
-                TEXT("Unreal binds the generated tangent normal"),
-                UnrealMaterial->K2_GetTextureParameterValue(TEXT("PreviewPBRNormalTexture")) ==
+                TEXT("Unreal binds relief from the picture instead of the generated normal"),
+                UnrealMaterial->K2_GetTextureParameterValue(TEXT("PreviewPBRNormalTexture")) !=
                     LoadedSet.Normal);
             TestTrue(
-                TEXT("Unreal binds the generated packed Properties map"),
-                UnrealMaterial->K2_GetTextureParameterValue(TEXT("PreviewPBRPropertiesTexture")) ==
+                TEXT("Rock shows its relief under baked light and stays matte"),
+                UnrealMaterial->K2_GetScalarParameterValue(TEXT("PreviewPBRBakedReliefStrength")) > 0.5f &&
+                    UnrealMaterial->K2_GetScalarParameterValue(TEXT("PreviewPBRNonmetalRoughnessBias")) > 0.9f &&
+                    UnrealMaterial->K2_GetScalarParameterValue(TEXT("PreviewSpecular")) <= 0.0f);
+            TestTrue(
+                TEXT("Unreal binds the properties read from the picture"),
+                UnrealMaterial->K2_GetTextureParameterValue(TEXT("PreviewPBRPropertiesTexture")) !=
                     LoadedSet.Properties);
             TestEqual(
                 TEXT("Generated BaseColor width matches the cooked library"),
-                static_cast<int32>(LoadedSet.BaseColor->GetSizeX() > 0
-                    ? LoadedSet.BaseColor->GetSizeX()
-                    : LoadedSet.BaseColor->Source.GetSizeX()),
+                static_cast<int32>(LoadedSet.BaseColor->Source.GetSizeX()),
                 LibraryEntry.Width);
             TestEqual(
                 TEXT("Generated BaseColor height matches the cooked library"),
-                static_cast<int32>(LoadedSet.BaseColor->GetSizeY() > 0
-                    ? LoadedSet.BaseColor->GetSizeY()
-                    : LoadedSet.BaseColor->Source.GetSizeY()),
+                static_cast<int32>(LoadedSet.BaseColor->Source.GetSizeY()),
                 LibraryEntry.Height);
             TestTrue(TEXT("Generated BaseColor samples as sRGB"), LoadedSet.BaseColor->SRGB);
             TestFalse(TEXT("Generated tangent normals sample as linear data"), LoadedSet.Normal->SRGB);
@@ -18076,30 +19326,30 @@ namespace
                 FMath::IsNearlyEqual(
                     TwoSidedUnrealMaterial->K2_GetScalarParameterValue(
                         TEXT("PreviewPBRHeightRatio")),
-                    LibraryEntry.ParallaxHeightRatio));
+                    0.02f));
             TestTrue(
                 TEXT("The specialized two-sided section receives the same normal response"),
                 FMath::IsNearlyEqual(
                     TwoSidedUnrealMaterial->K2_GetScalarParameterValue(
                         TEXT("PreviewPBRNormalStrength")),
-                    LibraryEntry.NormalStrength));
+                    1.0f));
             TestTrue(
-                TEXT("The specialized two-sided section also isolates authored structure"),
-                FMath::IsNearlyZero(
+                TEXT("The specialized two-sided section also moves its maps with the picture"),
+                FMath::IsNearlyEqual(
                     TwoSidedUnrealMaterial->K2_GetScalarParameterValue(
-                        TEXT("PreviewPBRSpatialAlignment"))));
+                        TEXT("PreviewPBRSpatialAlignment")), 1.0f));
             TestTrue(
                 TEXT("The two-sided section preserves the decoded RF BaseColor"),
                 TwoSidedUnrealMaterial->K2_GetTextureParameterValue(TEXT("PreviewTexture")) ==
                     SyntheticUnrealSourceTexture);
             TestTrue(
-                TEXT("The two-sided section binds the generated tangent normal"),
+                TEXT("The two-sided section binds relief from the picture"),
                 TwoSidedUnrealMaterial->K2_GetTextureParameterValue(
-                    TEXT("PreviewPBRNormalTexture")) == LoadedSet.Normal);
+                    TEXT("PreviewPBRNormalTexture")) != LoadedSet.Normal);
             TestTrue(
-                TEXT("The two-sided section binds the generated packed Properties map"),
+                TEXT("The two-sided section binds the properties read from the picture"),
                 TwoSidedUnrealMaterial->K2_GetTextureParameterValue(
-                    TEXT("PreviewPBRPropertiesTexture")) == LoadedSet.Properties);
+                    TEXT("PreviewPBRPropertiesTexture")) != LoadedSet.Properties);
         }
 
         AddExpectedError(
@@ -19286,6 +20536,21 @@ namespace
                     return false;
                 }
             }
+            else if (Entry.Name.Equals(TEXT("$Screen Width"), ESearchCase::IgnoreCase) ||
+                Entry.Name.Equals(TEXT("$Screen Height"), ESearchCase::IgnoreCase))
+            {
+                int32& Size = Entry.Name.EndsWith(TEXT("Width")) ? Definition.ScreenWidth : Definition.ScreenHeight;
+                if (!LexTryParseString(Size, *Entry.Value.TrimStartAndEnd()) || Size <= 0)
+                {
+                    OutError = FString::Printf(TEXT("Invalid Red Faction clutter screen size: %s"), *Entry.Value);
+                    return false;
+                }
+            }
+            else if (Entry.Name.Equals(TEXT("$Use"), ESearchCase::IgnoreCase))
+            {
+                Definition.bUsableMonitor = Entry.Value.TrimStartAndEnd().TrimQuotes().Equals(
+                    TEXT("monitor"), ESearchCase::IgnoreCase);
+            }
             else if (Entry.Name.Equals(TEXT("$Debris Velocity"), ESearchCase::IgnoreCase))
             {
                 if (!ParseFiniteFloat(Entry.Value, Definition.DebrisVelocity))
@@ -20117,6 +21382,29 @@ namespace
             }
         }
 
+        // RF.exe keeps the header center as the submesh translation (0x566A70) and
+        // stores static vertices relative to it, while prop points (grip_1,
+        // muzzle_1) are already in model space. Without it the heavy machine gun
+        // hung half a meter below the hand. Characters have a zero translation.
+        if (!OutSubmesh.BoundsOrigin.IsZero() && !OutSubmesh.BoundsOrigin.ContainsNaN())
+        {
+            for (FRedFactionMeshLodModel& Lod : OutSubmesh.Lods)
+            {
+                for (FRedFactionMeshSection& Section : Lod.Sections)
+                {
+                    for (FVector& Position : Section.Positions)
+                    {
+                        Position += OutSubmesh.BoundsOrigin;
+                    }
+                    for (FVector4& Plane : Section.TrianglePlanes)
+                    {
+                        // Planes stay in raw RF units and axes.
+                        Plane.W -= FVector::DotProduct(FVector(Plane), OutSubmesh.NativeBoundsOriginRF);
+                    }
+                }
+            }
+        }
+
         uint32 MaterialCount = 0;
         if (!Reader.Read(MaterialCount))
         {
@@ -20158,6 +21446,15 @@ namespace
                 {
                     Section.bHasSourceMeshMaterial = true;
                     Section.SourceMeshMaterial = OutSubmesh.Materials[Section.MaterialIndex];
+                    // Retail light glows: artwork on black that is added over the
+                    // scene. Drawn as solid surfaces they are black panels and boxes.
+                    const FString Diffuse = FPaths::GetBaseFilename(Section.SourceMeshMaterial.DiffuseMapName);
+                    if (Diffuse.Equals(TEXT("chinalamp01"), ESearchCase::IgnoreCase) ||
+                        Diffuse.StartsWith(TEXT("volumefog_"), ESearchCase::IgnoreCase))
+                    {
+                        Section.bAdditive = true;
+                        Section.bFullBright = true;
+                    }
                 }
             }
 
@@ -21701,6 +22998,8 @@ namespace
     static constexpr uint32 VfxMaterialChunk = 0x4C54414Du;
     static constexpr uint32 VfxVersion3_13 = 0x0003000Du;
     static constexpr uint32 VfxVersion3_14 = 0x0003000Eu;
+    static constexpr uint32 VfxVersion3_15 = 0x0003000Fu;
+    static constexpr uint32 VfxVersion3_18 = 0x00030012u;
     static constexpr uint32 VfxVersion4_0 = 0x00040000u;
     static constexpr uint32 VfxVersion4_3 = 0x00040003u;
     static constexpr uint32 VfxVersion4_4 = 0x00040004u;
@@ -21847,6 +23146,7 @@ namespace
     bool ParseVfxEmbeddedMaterial(
         FRedFactionBinaryReader& Reader,
         const int64 ChunkEnd,
+        const uint32 Version,
         const int32 FrameCount,
         FRedFactionVfxMaterial& OutMaterial,
         FString& OutError)
@@ -21861,7 +23161,7 @@ namespace
 
         if (MaterialType == 2u)
         {
-            if (!SkipVfxBytes(Reader, ChunkEnd, 3 * static_cast<int64>(sizeof(uint32))))
+            if (!SkipVfxBytes(Reader, ChunkEnd, (Version >= VfxVersion3_18 ? 4 : 3) * static_cast<int64>(sizeof(uint32))))
             {
                 OutError = TEXT("Unexpected end of SFXO while reading a solid-color material.");
                 return false;
@@ -21872,7 +23172,7 @@ namespace
         uint8 UsesAlpha = 0;
         if (!Reader.Read(UsesAlpha) ||
             !ReadVfxAnsiString(Reader, ChunkEnd, 32, OutMaterial.DiffuseTextureName) ||
-            !SkipVfxBytes(Reader, ChunkEnd, 2 * static_cast<int64>(sizeof(uint32))) ||
+            !SkipVfxBytes(Reader, ChunkEnd, (Version >= VfxVersion3_18 ? 3 : 2) * static_cast<int64>(sizeof(uint32))) ||
             !SkipVfxBytes(Reader, ChunkEnd, 3 * static_cast<int64>(sizeof(float))))
         {
             OutError = TEXT("Unexpected end of SFXO while reading an embedded 3.x material.");
@@ -21902,6 +23202,11 @@ namespace
                 OutError = TEXT("Unexpected end of SFXO while reading a dual-texture 3.x material.");
                 return false;
             }
+        }
+        else if (Version >= VfxVersion3_18 && !SkipVfxBytes(Reader, ChunkEnd, sizeof(float)))
+        {
+            OutError = TEXT("Unexpected end of SFXO while reading a 3.18 material.");
+            return false;
         }
 
         return true;
@@ -21964,10 +23269,21 @@ namespace
         FRedFactionBinaryReader& Reader,
         const int64 ChunkEnd,
         const TCHAR* KeyKind,
-        FString& OutError)
+        FString& OutError,
+        FVector4* OutFirst = nullptr)
     {
+        // A key is its time and nine floats; the value comes first.
         uint32 KeyCount = 0;
-        if (!Reader.Read(KeyCount) || KeyCount > 100000u ||
+        const bool bCounted = Reader.Read(KeyCount) && KeyCount <= 100000u;
+        const int64 Keys = Reader.Tell();
+        if (bCounted && KeyCount > 0 && OutFirst && Keys + 40 <= ChunkEnd)
+        {
+            uint32 KeyTime = 0;
+            float Value[4] = {};
+            if (Reader.Read(KeyTime) && Reader.ReadBytes(Value, sizeof(Value)) && Reader.Seek(Keys))
+                *OutFirst = FVector4(Value[0], Value[1], Value[2], Value[3]);
+        }
+        if (!bCounted ||
             !SkipVfxBytes(
                 Reader,
                 ChunkEnd,
@@ -21992,7 +23308,8 @@ namespace
         int32& OutFrameCount,
         float& OutFramesPerSecond,
         float& OutDurationSeconds,
-        FString& OutError)
+        FString& OutError,
+        const bool bPlaceByKeys = false)
     {
         FString ObjectName;
         FString ParentName;
@@ -22150,6 +23467,7 @@ namespace
                 if (!ParseVfxEmbeddedMaterial(
                         Reader,
                         ChunkEnd,
+                        Version,
                         FrameCount,
                         Material,
                         OutError))
@@ -22258,6 +23576,13 @@ namespace
                     OutError = TEXT("Unexpected end of SFXO while reading frame range controls.");
                     return false;
                 }
+                // A part that turns about a fixed axis names that axis once.
+                if ((ObjectFlags & 0x800u) != 0u && FrameIndex == 0 &&
+                    !SkipVfxBytes(Reader, ChunkEnd, 3 * static_cast<int64>(sizeof(float))))
+                {
+                    OutError = TEXT("Unexpected end of SFXO while reading its axis.");
+                    return false;
+                }
 
                 if (FramePositions.Num() == static_cast<int32>(VertexCount))
                 {
@@ -22273,19 +23598,13 @@ namespace
                 {
                     float U[3] = {};
                     float V[3] = {};
-                    for (float& Value : U)
+                    // One (u, v) pair per corner. In the retail files faces
+                    // that share a vertex agree on it only when read this way.
+                    for (int32 CornerIndex = 0; CornerIndex < 3; ++CornerIndex)
                     {
-                        if (!Reader.Read(Value))
+                        if (!Reader.Read(U[CornerIndex]) || !Reader.Read(V[CornerIndex]))
                         {
-                            OutError = TEXT("Unexpected end of SFXO while reading U coordinates.");
-                            return false;
-                        }
-                    }
-                    for (float& Value : V)
-                    {
-                        if (!Reader.Read(Value))
-                        {
-                            OutError = TEXT("Unexpected end of SFXO while reading V coordinates.");
+                            OutError = TEXT("Unexpected end of SFXO while reading texture coordinates.");
                             return false;
                         }
                     }
@@ -22332,15 +23651,21 @@ namespace
         }
 
         FRedFactionVfxSourceTransform ObjectTransform;
+        FRedFactionVfxSourceTransform KeyTransform;
         if (UsesObjectTransform != 0)
         {
+            FVector4 KeyPlace(0, 0, 0, 0), KeyTurn(0, 0, 0, 1), KeyScale(1, 1, 1, 0);
             if (!ReadVfxSourceTransform(Reader, ObjectTransform) ||
-                !SkipVfxAnimationKeys(Reader, ChunkEnd, TEXT("translation"), OutError) ||
-                !SkipVfxAnimationKeys(Reader, ChunkEnd, TEXT("rotation"), OutError) ||
-                !SkipVfxAnimationKeys(Reader, ChunkEnd, TEXT("scale"), OutError))
+                !SkipVfxAnimationKeys(Reader, ChunkEnd, TEXT("translation"), OutError, &KeyPlace) ||
+                !SkipVfxAnimationKeys(Reader, ChunkEnd, TEXT("rotation"), OutError, &KeyTurn) ||
+                !SkipVfxAnimationKeys(Reader, ChunkEnd, TEXT("scale"), OutError, &KeyScale))
             {
                 return false;
             }
+            KeyTransform.bValid = bPlaceByKeys;
+            KeyTransform.Translation = FVector(KeyPlace);
+            KeyTransform.Rotation = FQuat(KeyTurn.X, KeyTurn.Y, KeyTurn.Z, KeyTurn.W).GetNormalized().Inverse();
+            KeyTransform.Scale = FVector(KeyScale);
         }
 
         if (QuantizedPositions.Num() != static_cast<int32>(VertexCount))
@@ -22361,6 +23686,7 @@ namespace
                 QuantizedPositions[static_cast<int32>(VertexIndex)]);
             SourcePosition = ApplyVfxSourceTransform(SourcePosition, FirstFrameTransform);
             SourcePosition = ApplyVfxSourceTransform(SourcePosition, ObjectTransform);
+            SourcePosition = ApplyVfxSourceTransform(SourcePosition, KeyTransform);
             Positions[static_cast<int32>(VertexIndex)] = ConvertRedFactionPositionToUnreal(SourcePosition);
         }
 
@@ -22406,6 +23732,7 @@ namespace
             FRedFactionMeshSection& Section = OutSections[SectionIndex];
             FVector SourceNormal = ApplyVfxSourceDirection(Face.SourceNormal, FirstFrameTransform);
             SourceNormal = ApplyVfxSourceDirection(SourceNormal, ObjectTransform);
+            SourceNormal = ApplyVfxSourceDirection(SourceNormal, KeyTransform);
             FVector ConvertedNormal = ConvertRedFactionDirectionToUnreal(SourceNormal).GetSafeNormal();
 
             int32 CornerOrder[3] = { 0, 1, 2 };
@@ -22470,7 +23797,8 @@ namespace
         int32& OutFrameCount,
         float& OutFramesPerSecond,
         float& OutDurationSeconds,
-        FString& OutError)
+        FString& OutError,
+        const bool bPlaceByKeys = false)
     {
         OutSections.Reset();
         OutFrameCount = 0;
@@ -22486,16 +23814,18 @@ namespace
         }
         if (Version != VfxVersion3_13 &&
             Version != VfxVersion3_14 &&
+            Version != VfxVersion3_15 &&
+            Version != VfxVersion3_18 &&
             Version != VfxVersion4_6)
         {
             OutError = FString::Printf(
-                TEXT("VSFX version 0x%08X in %s is outside the decoded SFXO ranges (3.13-3.14 and 4.6)."),
+                TEXT("VSFX version 0x%08X in %s is outside the decoded SFXO ranges (3.13-3.15, 3.18 and 4.6)."),
                 Version,
                 *LogicalFileName);
             return false;
         }
 
-        const int32 HeaderValueCount = Version >= VfxVersion4_0 ? 30 : 24;
+        const int32 HeaderValueCount = Version >= VfxVersion4_0 ? 30 : Version >= VfxVersion3_15 ? 26 : 24;
         uint32 HeaderValues[30] = {};
         for (int32 HeaderIndex = 0; HeaderIndex < HeaderValueCount; ++HeaderIndex)
         {
@@ -22592,7 +23922,8 @@ namespace
                         OutFrameCount,
                         OutFramesPerSecond,
                         OutDurationSeconds,
-                        OutError))
+                        OutError,
+                        bPlaceByKeys))
                 {
                     return false;
                 }
@@ -22726,13 +24057,10 @@ namespace
         }
         const float UCoordinates[3] = { 0.0f, 1.0f, 0.0f };
         const float VCoordinates[3] = { 0.0f, 0.0f, 1.0f };
-        for (const float U : UCoordinates)
+        for (int32 CornerIndex = 0; CornerIndex < 3; ++CornerIndex)
         {
-            AppendPod(ObjectPayload, U);
-        }
-        for (const float V : VCoordinates)
-        {
-            AppendPod(ObjectPayload, V);
+            AppendPod(ObjectPayload, UCoordinates[CornerIndex]);
+            AppendPod(ObjectPayload, VCoordinates[CornerIndex]);
         }
         AppendVector(ObjectPayload, FVector3f::ZeroVector);
         AppendPod(ObjectPayload, 0.0f);
@@ -23951,6 +25279,8 @@ namespace
             const bool bRfSurfaceRenderable =
                 !bPortal && !bInvisible && !bShowSky;
             const bool bTransparent = bSeeThrough || !bRfSurfaceRenderable;
+            const bool bRfWorldSeeThrough = bSeeThrough && bRfSurfaceRenderable &&
+                (Face.Flags & RedFactionImport::RflFaceLiquid) == 0;
             const bool bFullBright =
                 (Face.Flags & RedFactionImport::RflFaceFullBright) != 0;
             const bool bRfGeomodTerrainEligible =
@@ -23992,6 +25322,7 @@ namespace
                 return Section.TextureIndex == (Face.TextureIndex == RedFactionImport::InvalidIndex ? INDEX_NONE : static_cast<int32>(Face.TextureIndex)) &&
                     Section.LightmapIndex == ResolvedLightmapIndex &&
                     Section.bTransparent == bTransparent &&
+                    Section.bRfWorldSeeThrough == bRfWorldSeeThrough &&
                     Section.bRfSurfaceRenderable == bRfSurfaceRenderable &&
                     Section.bShowSky == bShowSky &&
                     Section.bFullBright == bFullBright &&
@@ -24006,6 +25337,7 @@ namespace
                 NewSection.TextureName = TextureName;
                 NewSection.LightmapIndex = ResolvedLightmapIndex;
                 NewSection.bTransparent = bTransparent;
+                NewSection.bRfWorldSeeThrough = bRfWorldSeeThrough;
                 NewSection.bRfSurfaceRenderable = bRfSurfaceRenderable;
                 NewSection.bShowSky = bShowSky;
                 NewSection.bFullBright = bFullBright;
@@ -24038,6 +25370,24 @@ namespace
             }
         }
 
+    }
+
+    // Seven retail maps (dm02, dm10 and ctf05 entirely) store 0xFFFFFFFF as the
+    // UID of nearly every room. That is also this port's "no room" value, so
+    // craters and other room lookups failed there. Give such rooms an ID of
+    // their own. It only depends on the file, so every machine agrees on it.
+    void AssignMissingRfRoomIds(TArray<FRedFactionRoomGeometry>& Rooms)
+    {
+        TSet<int32> UsedIds;
+        for (const FRedFactionRoomGeometry& Room : Rooms) UsedIds.Add(Room.RoomId);
+        int32 NextId = MIN_int32;
+        for (FRedFactionRoomGeometry& Room : Rooms)
+        {
+            if (Room.RoomId != INDEX_NONE) continue;
+            while (UsedIds.Contains(NextId)) ++NextId;
+            Room.RoomId = NextId;
+            UsedIds.Add(NextId);
+        }
     }
 
     bool ParseStaticGeometrySection(FRedFactionBinaryReader& Reader, const int32 Version, const int64 SectionSize, FRedFactionLevelGeometry& OutGeometry, FRedFactionReverseCapture* ReverseCapture, FString& OutError)
@@ -24276,6 +25626,7 @@ namespace
                 Room.AmbientColor = static_cast<int32>(AmbientColor);
             }
         }
+        AssignMissingRfRoomIds(OutGeometry.Rooms);
 
         uint32 RoomLinkCount = 0;
         if (!Reader.Read(RoomLinkCount))
@@ -25242,6 +26593,66 @@ namespace
 
     ERedFactionLevelEventKind DecodeLevelEventKind(const FString& TypeName)
     {
+        static const TPair<const TCHAR*, ERedFactionLevelEventKind> EffectKinds[] = {
+            {TEXT("Play_Sound"), ERedFactionLevelEventKind::PlaySound},
+            {TEXT("Music_Start"), ERedFactionLevelEventKind::MusicStart},
+            {TEXT("Music_Stop"), ERedFactionLevelEventKind::MusicStop},
+            {TEXT("Slay_Object"), ERedFactionLevelEventKind::SlayObject},
+            {TEXT("Continuous_Damage"), ERedFactionLevelEventKind::ContinuousDamage},
+            {TEXT("Heal"), ERedFactionLevelEventKind::Heal},
+            {TEXT("Armor"), ERedFactionLevelEventKind::Armor},
+            {TEXT("Explode"), ERedFactionLevelEventKind::Explode},
+            {TEXT("Give_Item_To_Player"), ERedFactionLevelEventKind::GiveItemToPlayer},
+            {TEXT("Strip_Player_Weapons"), ERedFactionLevelEventKind::StripPlayerWeapons},
+            {TEXT("Item_Pickup_State"), ERedFactionLevelEventKind::ItemPickupState},
+            {TEXT("Shake_Player"), ERedFactionLevelEventKind::ShakePlayer},
+            {TEXT("Play_Vclip"), ERedFactionLevelEventKind::PlayVclip},
+            {TEXT("Teleport"), ERedFactionLevelEventKind::Teleport},
+            {TEXT("Teleport_Player"), ERedFactionLevelEventKind::TeleportPlayer},
+            {TEXT("Set_Gravity"), ERedFactionLevelEventKind::SetGravity},
+            {TEXT("Black_Out_Player"), ERedFactionLevelEventKind::BlackOutPlayer},
+            {TEXT("Goto_Player"), ERedFactionLevelEventKind::GotoPlayer},
+            {TEXT("Attack"), ERedFactionLevelEventKind::Attack},
+            {TEXT("Shoot_Once"), ERedFactionLevelEventKind::ShootOnce},
+            {TEXT("Shoot_At"), ERedFactionLevelEventKind::ShootAt},
+            {TEXT("Look_At"), ERedFactionLevelEventKind::LookAt},
+            {TEXT("Follow_Waypoints"), ERedFactionLevelEventKind::FollowWaypoints},
+            {TEXT("Enable_Navpoint"), ERedFactionLevelEventKind::EnableNavpoint},
+            {TEXT("Cyclic_Timer"), ERedFactionLevelEventKind::CyclicTimer},
+            {TEXT("When_Countdown_Reaches"), ERedFactionLevelEventKind::WhenCountdownReaches},
+            {TEXT("When_Countdown_Over"), ERedFactionLevelEventKind::WhenCountdownOver},
+            {TEXT("When_Life_Reaches"), ERedFactionLevelEventKind::WhenLifeReaches},
+            {TEXT("When_Armor_Reaches"), ERedFactionLevelEventKind::WhenArmorReaches},
+            {TEXT("When_Hit"), ERedFactionLevelEventKind::WhenHit},
+            {TEXT("Goal_Create"), ERedFactionLevelEventKind::GoalCreate},
+            {TEXT("Goal_Set"), ERedFactionLevelEventKind::GoalSet},
+            {TEXT("Monitor_State"), ERedFactionLevelEventKind::MonitorState},
+            {TEXT("Force_Monitor_Update"), ERedFactionLevelEventKind::ForceMonitorUpdate},
+            {TEXT("Particle_State"), ERedFactionLevelEventKind::ParticleState},
+            {TEXT("Bolt_State"), ERedFactionLevelEventKind::BoltState},
+            {TEXT("Cutscene"), ERedFactionLevelEventKind::Cutscene},
+            {TEXT("When_Cutscene_Over"), ERedFactionLevelEventKind::WhenCutsceneOver},
+            {TEXT("When_Enter_Vehicle"), ERedFactionLevelEventKind::WhenEnterVehicle},
+            {TEXT("When_Try_Exit_Vehicle"), ERedFactionLevelEventKind::WhenTryExitVehicle},
+            {TEXT("Never_Leave_Vehicle"), ERedFactionLevelEventKind::NeverLeaveVehicle},
+            {TEXT("Endgame"), ERedFactionLevelEventKind::Endgame},
+            {TEXT("Clear_Endgame_If_Killed"), ERedFactionLevelEventKind::ClearEndgameIfKilled},
+            {TEXT("Alarm_Siren"), ERedFactionLevelEventKind::AlarmSiren},
+            {TEXT("Headlamp_State"), ERedFactionLevelEventKind::HeadlampState},
+            {TEXT("Set_Liquid_Depth"), ERedFactionLevelEventKind::SetLiquidDepth},
+            {TEXT("Turn_Off_Physics"), ERedFactionLevelEventKind::TurnOffPhysics},
+            {TEXT("Fire_Weapon_No_Anim"), ERedFactionLevelEventKind::FireWeaponNoAnim},
+            {TEXT("Go_Undercover"), ERedFactionLevelEventKind::GoUndercover},
+            {TEXT("Make_Fly"), ERedFactionLevelEventKind::MakeFly},
+            {TEXT("Detach"), ERedFactionLevelEventKind::Detach},
+            {TEXT("Spawn_Object"), ERedFactionLevelEventKind::SpawnObject},
+            {TEXT("Defuse_Nuke"), ERedFactionLevelEventKind::DefuseNuke},
+            {TEXT("Activate_Capek_Shield"), ERedFactionLevelEventKind::ActivateCapekShield},
+            {TEXT("Goal_Check"), ERedFactionLevelEventKind::GoalCheck}};
+        for (const auto& Effect : EffectKinds)
+        {
+            if (TypeName.Equals(Effect.Key, ESearchCase::IgnoreCase)) return Effect.Value;
+        }
         if (TypeName.Equals(TEXT("Push_Region_State"), ESearchCase::IgnoreCase))
         {
             return ERedFactionLevelEventKind::PushRegionState;
@@ -29000,7 +30411,7 @@ namespace
             uint8 IgnoredLeadingBoolean = 0;
             int32 LeadingAIValues[3] = {};
             uint8 InitialStatePrefix[6] = {};
-            int32 IgnoredInitialStateValues[2] = {};
+            int32 SweepDegrees[2] = {};
             uint8 IgnoredInitialStateSuffix[3] = {};
             uint8 IgnoredPostAIModeByte = 0;
             int32 IgnoredPostAIModeValues[3] = {};
@@ -29018,7 +30429,7 @@ namespace
                 !ReadLengthPrefixedString(Reader, Entity.WaypointListName) ||
                 !ReadLengthPrefixedString(Reader, Entity.WaypointMethod) ||
                 !Reader.ReadBytes(InitialStatePrefix, sizeof(InitialStatePrefix)) ||
-                !Reader.ReadBytes(IgnoredInitialStateValues, sizeof(IgnoredInitialStateValues)) ||
+                !Reader.ReadBytes(SweepDegrees, sizeof(SweepDegrees)) ||
                 !Reader.ReadBytes(IgnoredInitialStateSuffix, sizeof(IgnoredInitialStateSuffix)) ||
                 !Reader.Read(Entity.Life) ||
                 !Reader.Read(Entity.Armor) ||
@@ -29050,6 +30461,9 @@ namespace
             }
 
             Entity.AlarmEventUid = Version >= 150 ? IgnoredPostAIModeValues[2] : INDEX_NONE;
+            Entity.AlertCameraUid = IgnoredPostAIModeValues[1];
+            Entity.SweepMinimumDegrees = SweepDegrees[0];
+            Entity.SweepMaximumDegrees = SweepDegrees[1];
             Entity.FriendlinessCode = LeadingAIValues[1];
             Entity.bInitialReadyState = InitialStatePrefix[2] != 0;
             Entity.bInitialRuntimeAIEnabled = InitialStatePrefix[1] != 0;
@@ -29059,7 +30473,9 @@ namespace
             // (0x4826F0), three int32s, v127 bool, then this v130 bool.
             // Any nonzero value enables create option2; 0x42CB80 maps it
             // to common inactive bit0x4000. It is not InitialStatePrefix[0].
+            Entity.bRunsWaypoints = PostAIModeFlags[0] != 0;
             Entity.bInitialInactive = PostAIModeFlags[1] != 0;
+            Entity.bEndsGameIfKilled = PostAIModeFlags[3] != 0;
 
             uint8 UseCustomAttackRange = 0;
             if (!Reader.Read(UseCustomAttackRange))
@@ -29190,6 +30606,7 @@ namespace
         TestFalse(TEXT("Player-only targeting is independent of neighboring holster state"), Entity.bInitialPlayerOnlyTargets);
         TestTrue(TEXT("The version-70 boolean initializes holstered state"), Entity.bInitialWeaponHolstered);
         TestTrue(TEXT("The version-130 create option marks the entity initially inactive"), Entity.bInitialInactive);
+        TestTrue(TEXT("The byte before it lets the entity run its route"), Entity.bRunsWaypoints);
         TestTrue(TEXT("Fields after the AI bytes remain aligned"), FMath::IsNearlyEqual(Entity.CustomAttackRange, 23.5f));
         TestEqual(TEXT("The left-hand string remains aligned"), Entity.LeftHandHolding, FString(TEXT("radio")));
         TestEqual(TEXT("The right-hand string remains aligned"), Entity.RightHandHolding, FString(TEXT("shield")));
@@ -29760,6 +31177,152 @@ namespace
         if (Reader.Tell() != Reader.Num()) return Fail();
         OutRegions = MoveTemp(Parsed);
         OutError.Reset();
+        return true;
+    }
+
+    bool ParseDecalsSection(
+        FRedFactionBinaryReader& Reader, TArray<FRedFactionLevelDecal>& OutDecals, FString& OutError)
+    {
+        OutDecals.Reset();
+        uint32 Count = 0;
+        // UID, three empty strings, 15 floats, two bytes, two integers and the scale.
+        constexpr int64 MinimumRecordBytes = 84;
+        if (!Reader.Read(Count) || static_cast<int64>(Count) > (Reader.Num() - Reader.Tell()) / MinimumRecordBytes)
+        {
+            OutError = TEXT("The RFL decal count does not fit its section.");
+            return false;
+        }
+        for (uint32 Index = 0; Index < Count; ++Index)
+        {
+            FRedFactionLevelDecal& Decal = OutDecals.AddDefaulted_GetRef();
+            float Size[3] = {};
+            uint8 SelfIlluminated = 0;
+            if (!ReadObjectPlacement(Reader, Decal.DecalUid, Decal.ClassName, Decal.Position,
+                    Decal.Orientation, Decal.ScriptName) ||
+                !Reader.Read(Decal.RawEditorByte) || !Reader.Read(Size[0]) || !Reader.Read(Size[1]) || !Reader.Read(Size[2]) ||
+                !ReadLengthPrefixedString(Reader, Decal.TextureName) || !Reader.Read(Decal.Alpha) ||
+                !Reader.Read(SelfIlluminated) || !Reader.Read(Decal.Tiling) || !Reader.Read(Decal.Scale))
+            {
+                OutDecals.Reset();
+                OutError = FString::Printf(TEXT("Unexpected end of RFL while reading decal %u."), Index);
+                return false;
+            }
+            Decal.Size = FVector(Size[0], Size[1], Size[2]) * RedFactionImport::UnitToUnrealCentimeters;
+            Decal.bSelfIlluminated = SelfIlluminated != 0;
+        }
+        if (Reader.Tell() != Reader.Num())
+        {
+            OutDecals.Reset();
+            OutError = TEXT("The RFL decal section has bytes left over.");
+            return false;
+        }
+        return true;
+    }
+
+    // Cameras, path nodes, emitters and bolts share the placed-object header.
+    // A section that does not end where it should leaves nothing behind.
+    bool ParseLevelEffectsSection(FRedFactionBinaryReader& Reader, const uint32 Type,
+        TMap<int64, FVector>& Nodes, FRedFactionLevelEffects& Out)
+    {
+        const auto ReadPair = [&Reader](FVector2f& Pair) { return Reader.Read(Pair.X) && Reader.Read(Pair.Y); };
+        const auto ReadColor = [&Reader](FColor& Color)
+        { return Reader.Read(Color.R) && Reader.Read(Color.G) && Reader.Read(Color.B) && Reader.Read(Color.A); };
+        const auto ReadFlag = [&Reader](bool& bFlag)
+        {
+            uint8 Byte = 0;
+            if (!Reader.Read(Byte)) return false;
+            bFlag = Byte != 0;
+            return true;
+        };
+        const auto ReadReference = [&Reader](int64& Uid)
+        {
+            int32 Value = 0;
+            if (!Reader.Read(Value)) return false;
+            Uid = Value;
+            return true;
+        };
+
+        FRedFactionLevelEffects Parsed;
+        TMap<int64, FVector> ParsedNodes;
+        uint32 Count = 0;
+        if (!Reader.Read(Count) || Count > 65536u) return false;
+        for (uint32 Index = 0; Index < Count; ++Index)
+        {
+            if (Type == 0x4000)
+            {
+                FRedFactionCutscene& Scene = Parsed.Cutscenes.AddDefaulted_GetRef();
+                int32 Shots = 0;
+                if (!ReadUid(Reader, Scene.Uid) || !ReadFlag(Scene.bHidePlayer) || !Reader.Read(Scene.FieldOfView) ||
+                    !Reader.Read(Shots) || Shots < 0 || Shots > 4096) return false;
+                for (int32 ShotIndex = 0; ShotIndex < Shots; ++ShotIndex)
+                {
+                    FRedFactionCutsceneShot& Shot = Scene.Shots.AddDefaulted_GetRef();
+                    if (!ReadReference(Shot.CameraUid) || !Reader.Read(Shot.WaitBefore) || !Reader.Read(Shot.PathSeconds) ||
+                        !Reader.Read(Shot.WaitAfter) || !ReadReference(Shot.LookAtUid) || !ReadReference(Shot.TriggerUid) ||
+                        !ReadLengthPrefixedString(Reader, Shot.PathName) || !FMath::IsFinite(Shot.GetSeconds())) return false;
+                }
+                continue;
+            }
+            if (Type == 0x6000)
+            {
+                FRedFactionCutscenePath& Path = Parsed.Paths.AddDefaulted_GetRef();
+                int32 Points = 0;
+                if (!ReadLengthPrefixedString(Reader, Path.Name) || !Reader.Read(Points) || Points < 0 || Points > 4096) return false;
+                for (int32 Point = 0; Point < Points; ++Point)
+                {
+                    int64 Uid = 0;
+                    if (!ReadReference(Uid)) return false;
+                    if (const FVector* Node = Nodes.Find(Uid)) Path.Points.Add(*Node);
+                }
+                continue;
+            }
+
+            int64 Uid = 0;
+            FString ClassName, ScriptName;
+            FVector Position;
+            FRedFactionOrientation Orientation;
+            uint8 Hidden = 0;
+            if (!ReadObjectPlacement(Reader, Uid, ClassName, Position, Orientation, ScriptName) || !Reader.Read(Hidden)) return false;
+            if (Type == 0x400) Parsed.Cameras.Add({Uid, Position, FRotator(Orientation.Rotation)});
+            else if (Type == 0x5000) ParsedNodes.Add(Uid, Position);
+            else if (Type == 0xA00)
+            {
+                FRedFactionLevelParticleEmitter& Emitter = Parsed.Particles.AddDefaulted_GetRef();
+                Emitter.Uid = Uid;
+                Emitter.Position = Position;
+                Emitter.Direction = Orientation.Forward;
+                int32 Shape = 0;
+                FVector2f Plane;
+                float Unused = 0.0f;
+                if (!Reader.Read(Shape) || !Reader.Read(Emitter.SpawnRadius) || !ReadPair(Plane) ||
+                    !ReadLengthPrefixedString(Reader, Emitter.TextureName) || !ReadPair(Emitter.SpawnDelay) ||
+                    !ReadPair(Emitter.Velocity) || !Reader.Read(Emitter.Acceleration) || !ReadPair(Emitter.Life) ||
+                    !ReadPair(Emitter.ParticleRadius) || !Reader.Read(Emitter.Growth) || !Reader.Read(Emitter.GravityScale) ||
+                    !Reader.Read(Emitter.RandomDirectionDegrees) || !ReadColor(Emitter.Color) ||
+                    !ReadColor(Emitter.DestinationColor) || !Reader.Read(Emitter.EmitterFlags) ||
+                    !Reader.Read(Emitter.ParticleFlags) || !ReadFlag(Emitter.bInitiallyOn) ||
+                    !ReadPair(Emitter.OnTime) || !ReadPair(Emitter.OffTime) || !Reader.Read(Unused)) return false;
+            }
+            else
+            {
+                FRedFactionLevelBoltEmitter& Bolt = Parsed.Bolts.AddDefaulted_GetRef();
+                Bolt.Uid = Uid;
+                Bolt.Position = Position;
+                Bolt.Direction = Orientation.Forward;
+                if (!ReadReference(Bolt.TargetUid) || !Reader.Read(Bolt.SourceControlDistance) ||
+                    !Reader.Read(Bolt.TargetControlDistance) || !Reader.Read(Bolt.Thickness) || !Reader.Read(Bolt.Jitter) ||
+                    !Reader.Read(Bolt.Segments) || !ReadPair(Bolt.SpawnDelay) || !ReadPair(Bolt.Life) || !ReadColor(Bolt.Color) ||
+                    !ReadLengthPrefixedString(Reader, Bolt.TextureName) || !Reader.Read(Bolt.Flags) ||
+                    !ReadFlag(Bolt.bInitiallyOn)) return false;
+            }
+        }
+        if (Reader.Tell() != Reader.Num()) return false;
+        Nodes.Append(MoveTemp(ParsedNodes));
+        Out.Particles.Append(MoveTemp(Parsed.Particles));
+        Out.Bolts.Append(MoveTemp(Parsed.Bolts));
+        Out.Cameras.Append(MoveTemp(Parsed.Cameras));
+        Out.Paths.Append(MoveTemp(Parsed.Paths));
+        Out.Cutscenes.Append(MoveTemp(Parsed.Cutscenes));
         return true;
     }
 
@@ -31967,6 +33530,7 @@ namespace
 
         bool bParsedStaticGeometry = false;
         int32 SectionIndex = 0;
+        TMap<int64, FVector> EffectNodes;
         while (Reader.Tell() + static_cast<int64>(sizeof(FRedFactionRflSectionHeaderRaw)) <= Reader.Num())
         {
             FRedFactionRflSectionHeaderRaw SectionHeader;
@@ -32146,18 +33710,21 @@ namespace
                     break;
                 }
 
+                case 0x00000400: // cutscene cameras
+                case 0x00004000: // cutscenes
+                case 0x00005000: // cutscene path nodes
+                case 0x00006000: // cutscene paths
                 case 0x00000A00: // rf_rfl_particle_emitters_section_load
                 case 0x00000E00: // rf_rfl_bolt_emitters_section_load
                 {
-                    uint32 RecordCount = 0;
-                    const bool bReadCount = SectionReader.Read(RecordCount);
-                    OutGeometry.bHasUnownedParticleOrBoltEmitters |=
-                        !bReadCount || RecordCount != 0 ||
-                        SectionReader.Tell() != SectionReader.Num();
-                    // This is an ownership guard, not a decode of the opaque
-                    // emitter records. Keep the reverse section unparsed.
-                    AddReverseNote(ReverseCapture,
-                        TEXT("particle/bolt registry presence retained for conservative mission target ownership"));
+                    const uint32 Type = SectionHeader.Type;
+                    const bool bParsed = ParseLevelEffectsSection(
+                        SectionReader, Type, EffectNodes, OutGeometry.Effects);
+                    // The original looks emitters up before ambient sounds and
+                    // lights. Without their identities a target is ambiguous.
+                    if (!bParsed && (Type == 0xA00 || Type == 0xE00)) OutGeometry.bHasUnownedParticleOrBoltEmitters = true;
+                    if (!bParsed) UE_LOG(LogTemp, Warning, TEXT("Red Faction level section 0x%X could not be read."), Type);
+                    if (ReverseSection) ReverseSection->bParsed = bParsed;
                     break;
                 }
 
@@ -32266,6 +33833,19 @@ namespace
                     }
                     if (ReverseSection) ReverseSection->bParsed = true;
                     AddReverseNote(ReverseCapture, FString::Printf(TEXT("moving_groups records=%d runtime_motion_not_yet_admitted"), OutGeometry.MovingGroups.Num()));
+                    break;
+                }
+
+                case RedFactionImport::RflDecals:
+                {
+                    if (!ParseDecalsSection(SectionReader, OutGeometry.Decals, OutError))
+                    {
+                        return false;
+                    }
+                    if (ReverseSection)
+                    {
+                        ReverseSection->bParsed = true;
+                    }
                     break;
                 }
 
@@ -32669,7 +34249,7 @@ namespace
             bCreateCollision);
         CommitPreviewMaterialState(Prepared.Material.Get(), Prepared.DeferredOverlayIntensity);
         ProceduralMeshComponent->SetMaterial(Prepared.SectionIndex, Prepared.Material.Get());
-        ProceduralMeshComponent->SetMeshSectionVisible(Prepared.SectionIndex, Prepared.bVisible);
+        URedFactionLevelMeshComponent::SetSectionVisible(*ProceduralMeshComponent, Prepared.SectionIndex, Prepared.bVisible);
     }
 
     void ApplyProceduralMeshPolicy(
@@ -33737,6 +35317,7 @@ void URedFactionImportLibrary::ResetRuntimePreviewCaches()
     Cache.BaseMaterialsByMode.Empty();
     Cache.TextureFramesByLogicalName.Empty();
     Cache.TextureAlphaByLogicalName.Empty();
+    Cache.TextureAlphaShapeByLogicalName.Empty();
     Cache.TextureFramesPerSecondByLogicalName.Empty();
     Cache.TextureSourceSha256ByLogicalName.Empty();
     Cache.TextureEstimatedBytesByLogicalName.Empty();
@@ -35390,6 +36971,68 @@ bool URedFactionImportLibrary::BuildProceduralMeshFromVirtualMesh(UObject* World
     return BuildProceduralMeshFromMeshAsset(WorldContextObject, ProceduralMeshComponent, MeshAsset, LodIndex, bCreateCollision, OutError);
 }
 
+namespace
+{
+    // The original paints the state of the vehicle over these stand-ins.
+    bool IsCockpitDialTexture(const FString& Name)
+    {
+        return Name.Contains(TEXT("_digit")) || Name.EndsWith(TEXT("_Bank.tga")) || Name.Equals(TEXT("cockpit_armor.tga"), ESearchCase::IgnoreCase) ||
+            Name.Equals(TEXT("cockpit_primary.tga"), ESearchCase::IgnoreCase) || Name.Equals(TEXT("cockpit_secondary.tga"), ESearchCase::IgnoreCase);
+    }
+}
+
+bool URedFactionImportLibrary::LoadVirtualVfxDialSections(
+    UObject* WorldContextObject,
+    const FString& LogicalFileName,
+    TArray<FRedFactionMeshSection>& Sections,
+    FString& OutError)
+{
+    TArray<uint8> Bytes;
+    int32 FrameCount = 0;
+    float FramesPerSecond = 0.0f;
+    float DurationSeconds = 0.0f;
+    if (!ReadVirtualBytes(WorldContextObject, LogicalFileName, Bytes, OutError) ||
+        !ParseVfxMeshSections(LogicalFileName, Bytes, 0, Sections, FrameCount, FramesPerSecond, DurationSeconds, OutError, true)) return false;
+    Sections.RemoveAll([](const FRedFactionMeshSection& Section) { return !IsCockpitDialTexture(Section.TextureName); });
+    // Dials burn by themselves, also in dark water.
+    for (FRedFactionMeshSection& Section : Sections)
+    {
+        Section.bFullBright = true;
+    }
+    OutError.Reset();
+    return true;
+}
+
+bool URedFactionImportLibrary::LoadVirtualVfxModelSections(
+    UObject* WorldContextObject,
+    const FString& LogicalFileName,
+    TArray<FRedFactionMeshSection>& Sections,
+    FString& OutError)
+{
+    // A still model of several parts, such as a cockpit or a rocket. Each
+    // part's place is its first animation key.
+    TArray<uint8> Bytes;
+    int32 FrameCount = 0;
+    float FramesPerSecond = 0.0f;
+    float DurationSeconds = 0.0f;
+    if (!ReadVirtualBytes(WorldContextObject, LogicalFileName, Bytes, OutError) ||
+        !ParseVfxMeshSections(LogicalFileName, Bytes, 0, Sections, FrameCount, FramesPerSecond, DurationSeconds, OutError, true)) return false;
+    Sections.RemoveAll([](const FRedFactionMeshSection& Section) { return IsCockpitDialTexture(Section.TextureName); });
+    for (FRedFactionMeshSection& Section : Sections)
+    {
+        // A pane whose picture has no alpha of its own glows.
+        TArray<uint8> Picture;
+        FString Ignored;
+        const bool bOwnAlpha = Section.TextureName.EndsWith(TEXT(".tga")) &&
+            ReadVirtualBytes(WorldContextObject, Section.TextureName, Picture, Ignored) &&
+            Picture.Num() > 18 && Picture[16] == 32;
+        Section.bAdditive = Section.bTransparent && !bOwnAlpha;
+        Section.bTransparent |= bOwnAlpha;
+    }
+    OutError.Reset();
+    return true;
+}
+
 bool URedFactionImportLibrary::BuildProceduralMeshFromVirtualVfx(
     UObject* WorldContextObject,
     UProceduralMeshComponent* ProceduralMeshComponent,
@@ -35397,19 +37040,35 @@ bool URedFactionImportLibrary::BuildProceduralMeshFromVirtualVfx(
     const bool bCreateCollision,
     FString& OutError)
 {
-    int32 FrameCount = 0;
-    float FramesPerSecond = 0.0f;
-    float DurationSeconds = 0.0f;
-    return BuildProceduralMeshFromVirtualVfxFrame(
-        WorldContextObject,
-        ProceduralMeshComponent,
-        LogicalFileName,
-        0,
-        bCreateCollision,
-        FrameCount,
-        FramesPerSecond,
-        DurationSeconds,
-        OutError);
+    TArray<FRedFactionMeshSection> Sections;
+    if (!LoadVirtualVfxModelSections(WorldContextObject, LogicalFileName, Sections, OutError)) return false;
+    // This one is looked through. Only a mostly black pane glows at full
+    // strength in front of the eye: the broad ones are reflections.
+    for (FRedFactionMeshSection& Section : Sections)
+    {
+        TArray<uint8> Picture;
+        FString Ignored;
+        if (!Section.bAdditive || !ReadVirtualBytes(WorldContextObject, Section.TextureName, Picture, Ignored) || Picture.Num() <= 18) continue;
+        int64 Sum = 0;
+        for (int32 Index = 18; Index < Picture.Num(); ++Index) Sum += Picture[Index];
+        const float Strength = FMath::Min(10.0f * (Picture.Num() - 18) / FMath::Max<int64>(Sum, 1), 1.0f);
+        if (Strength < 0.8f)
+            for (FLinearColor& Color : Section.VertexColors) Color *= Strength;
+    }
+    // A cockpit is only ever seen from its own middle: every face shows its
+    // front there. It carries its own light, whatever the vehicle stands in.
+    for (FRedFactionMeshSection& Section : Sections)
+        Section.bFullBright = true;
+    for (FRedFactionMeshSection& Section : Sections)
+        for (int32 Corner = 0; Corner + 2 < Section.Indices.Num(); Corner += 3)
+        {
+            const int32 A = Section.Indices[Corner], B = Section.Indices[Corner + 1], C = Section.Indices[Corner + 2];
+            for (const int32 Index : {A, B, C})
+                if (FVector::DotProduct(Section.Normals[Index], Section.Positions[Index]) > 0.0) Section.Normals[Index] *= -1.0;
+            const FVector Cross = FVector::CrossProduct(Section.Positions[B] - Section.Positions[A], Section.Positions[C] - Section.Positions[A]);
+            if (FVector::DotProduct(Cross, Section.Positions[A]) < 0.0) Swap(Section.Indices[Corner + 1], Section.Indices[Corner + 2]);
+        }
+    return PopulateProceduralMesh(WorldContextObject, ProceduralMeshComponent, Sections, bCreateCollision, OutError);
 }
 
 bool URedFactionImportLibrary::BuildProceduralMeshFromVirtualVfxFrame(
@@ -35740,6 +37399,7 @@ void URedFactionImportLibrary::ExtractMeshSectionsFromLevelData(const FRedFactio
         {
             if (!bIncludeTransparent &&
                 GeometrySection.bTransparent &&
+                !GeometrySection.bRfWorldSeeThrough &&
                 !IsRedFactionGlassTextureName(GeometrySection.TextureName) &&
                 !(bIncludeRfGeomodEligibleTransparent &&
                     GeometrySection.bRfGeomodTerrainEligible))
@@ -36475,6 +38135,7 @@ bool URedFactionImportLibrary::BuildProceduralMeshFromLevelData(UObject* WorldCo
         {
             if (!bIncludeTransparent &&
                 GeometrySection.bTransparent &&
+                !GeometrySection.bRfWorldSeeThrough &&
                 !IsRedFactionGlassTextureName(GeometrySection.TextureName))
             {
                 continue;
@@ -36566,6 +38227,28 @@ int32 URedFactionImportPBRMaterialsCommandlet::Main(const FString& Params)
 #endif
 }
 
+void ApplyRedFactionWeaponMetalToggle()
+{
+    const float Enabled =
+        URedFactionGraphicsPipelineSubsystem::IsPBREnabledFor(ERedFactionGraphicsPipeline::Unreal) ? 1.0f : 0.0f;
+    for (const auto& Entry : GetTexturePreviewCache().MaterialsByCacheKey)
+    {
+        UMaterialInstanceDynamic* Material = Entry.Value.Get();
+        if (!Material || !Entry.Key.EndsWith(TEXT("|stablematerials:weapon-metal"))) continue;
+        Material->SetScalarParameterValue(TEXT("PreviewPBREnabled"), Enabled);
+        Material->SetScalarParameterValue(TEXT("PreviewMetalReflectionStrength"), Enabled);
+        // Worn weapons keep their clean picture in the second slot.
+        UTexture* First = nullptr;
+        UTexture* Second = nullptr;
+        if (Material->GetTextureParameterValue(FName(TEXT("PreviewTexture")), First) &&
+            Material->GetTextureParameterValue(FName(TEXT("PreviewSecondaryTexture")), Second) && First != Second)
+        {
+            Material->SetScalarParameterValue(TEXT("PreviewTextureCrossfade"), 1.0f - Enabled);
+            Material->SetScalarParameterValue(TEXT("PreviewMetalReflectionStrength"), Enabled * WornReflectionStrength);
+        }
+    }
+}
+
 URedFactionBuildPreviewMaterialsCommandlet::URedFactionBuildPreviewMaterialsCommandlet()
 {
     IsClient = false;
@@ -36574,7 +38257,7 @@ URedFactionBuildPreviewMaterialsCommandlet::URedFactionBuildPreviewMaterialsComm
     LogToConsole = true;
     ShowErrorCount = true;
     HelpDescription = TEXT("Builds the cooked Red Faction Original/Unreal runtime preview material templates.");
-    HelpUsage = TEXT("UnrealEditor <Project> -run=RedFactionBuildPreviewMaterials [-UnrealGlassOnly]");
+    HelpUsage = TEXT("UnrealEditor <Project> -run=RedFactionBuildPreviewMaterials [-UnrealGlassOnly|-UnrealLiquidOnly|-UnrealBloodOnly|-UnrealSkyOnly|-PBRReliefOnly]");
 }
 
 int32 URedFactionBuildPreviewMaterialsCommandlet::Main(const FString& Params)
@@ -36583,6 +38266,42 @@ int32 URedFactionBuildPreviewMaterialsCommandlet::Main(const FString& Params)
     const bool bUnrealGlassOnly =
         FParse::Param(*Params, TEXT("UnrealGlassOnly"));
     FString Error;
+    if (FParse::Param(*Params, TEXT("UnrealLiquidOnly")))
+    {
+        if (BuildUnrealLiquidMaterialAsset(Error))
+        {
+            return 0;
+        }
+        UE_LOG(LogRedFactionImport, Error, TEXT("RedFactionBuildPreviewMaterialsCommandlet: %s"), *Error);
+        return 1;
+    }
+    if (FParse::Param(*Params, TEXT("UnrealBloodOnly")))
+    {
+        if (BuildUnrealBloodMaterialAssets(Error))
+        {
+            return 0;
+        }
+        UE_LOG(LogRedFactionImport, Error, TEXT("RedFactionBuildPreviewMaterialsCommandlet: %s"), *Error);
+        return 1;
+    }
+    if (FParse::Param(*Params, TEXT("UnrealSkyOnly")))
+    {
+        if (BuildUnrealSkyMaterialAssets(Error))
+        {
+            return 0;
+        }
+        UE_LOG(LogRedFactionImport, Error, TEXT("RedFactionBuildPreviewMaterialsCommandlet: %s"), *Error);
+        return 1;
+    }
+    if (FParse::Param(*Params, TEXT("PBRReliefOnly")))
+    {
+        if (BuildAndSaveBakedReliefMaterialAssets(Error))
+        {
+            return 0;
+        }
+        UE_LOG(LogRedFactionImport, Error, TEXT("RedFactionBuildPreviewMaterialsCommandlet: %s"), *Error);
+        return 1;
+    }
     if (!(bUnrealGlassOnly
             ? BuildAndSaveUnrealGlassPreviewMaterialAssets(Error)
             : BuildAndSavePreviewPipelineMaterialAssets(Error)))

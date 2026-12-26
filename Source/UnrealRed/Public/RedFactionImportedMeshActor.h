@@ -41,6 +41,15 @@ public:
 
     void SetMissionDamageProtected(bool bProtected) { bClutterInvulnerable = bProtected; SetCanBeDamaged(!bCombatDestroyed && !bProtected); }
     bool IsMissionDamageProtected() const { return bClutterInvulnerable; }
+    // Breaks the original way when its model cannot be cut into pieces.
+    virtual bool BreaksWithoutPieces() const { return false; }
+    // Falls down dead instead of breaking or vanishing.
+    virtual bool LeavesBody() const { return false; }
+    // Some parts of a creature are softer than others.
+    virtual float GetHitFactor(const FString& DamageTypeName, const FVector& WorldPoint) const { return 1.0f; }
+    virtual void HandleHurt(float Damage, AActor* DamageSource) {}
+    // An entity of the level that is damaged and removed like clutter.
+    virtual bool IsLevelEntity() const { return false; }
     void ClearMissionDamageProtection() { SetMissionDamageProtected(MaximumClutterLife < 0.0f); }
     void SetMissionInactive(bool bInactive);
     bool IsMissionInactive() const { return bMissionInactive; }
@@ -94,10 +103,15 @@ public:
         return SourceClutterIndex;
     }
 
+    float GetCurrentClutterLife() const { return CurrentClutterLife; }
+    bool IsClutterDestroyed() const { return bCombatDestroyed; }
+
     int64 GetSourceClutterUid() const
     {
         return SourceClutterUid;
     }
+
+    const TArray<FRedFactionMeshSection>& GetDecodedVisualSections() const { return DecodedVisualSections; }
 
     const FString& GetDecodedMaterialName() const
     {
@@ -127,6 +141,8 @@ public:
     bool ToggleDecodedClutterSkin(FString& OutError);
 
     UFUNCTION(BlueprintCallable, Category="Red Faction|Graphics")
+    // Null restores the source vertex colours.
+    void ApplyNonWorldLighting(const class ARedFactionImportedLevelActor* OriginalLighting);
     virtual void RefreshGraphicsPipelineVisual();
 
     virtual void RefreshGraphicsPipelineVisual(
@@ -234,7 +250,9 @@ private:
         bool bPresentDestruction,
         FString& OutError);
     void CompletePendingDecodedClutterDestruction();
+protected:
     void ConfigureCurrentCollision(bool bEnableWeaponCollision);
+private:
     void PresentDecodedClutterDestruction(
         AActor* DamageSource,
         const FVector& WorldImpactPoint,

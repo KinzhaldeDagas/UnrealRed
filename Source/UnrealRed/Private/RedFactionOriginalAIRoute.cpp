@@ -1,5 +1,6 @@
 #include "RedFactionOriginalAIRoute.h"
 #include "RedFactionNativeDeadline.h"
+#include "RedFactionNativeAvoidGraph.h"
 
 namespace RedFactionOriginalAIRoutePrivate
 {
@@ -305,7 +306,8 @@ ERedFactionOriginalAIRouteResult FRedFactionOriginalAIRoute::ReadBody(
         return ERedFactionOriginalAIRouteResult::OwnerChanged;
     }
     if (!NavigationScene.IsValid() || !NavigationScene->IsInitialized() ||
-        NavigationScene->InitializationEpoch != SceneInitializationEpoch || !OutBody.bPanicMode)
+        NavigationScene->InitializationEpoch != SceneInitializationEpoch ||
+        (!OutBody.bPanicMode && OutBody.AvoidMode != 7 && OutBody.AvoidMode != 12))
         return ERedFactionOriginalAIRouteResult::OwnerChanged;
     if (!OutBody.bOrdinaryGrounded) return ERedFactionOriginalAIRouteResult::Unsupported;
     if (!RedFactionOriginalAIRoutePrivate::Finite(OutBody.RawPosition) || !RedFactionOriginalAIRoutePrivate::Finite(OutBody.RawReferencePosition) ||
@@ -326,6 +328,7 @@ ERedFactionOriginalAIRouteResult FRedFactionOriginalAIRoute::BuildPanicRoute(
     FRedFactionOriginalAIRouteBody Body;
     const ERedFactionOriginalAIRouteResult Status = ReadBody(Backend, Body, BoundOwner);
     if (Status != ERedFactionOriginalAIRouteResult::Following) return Status;
+    if (!Body.bPanicMode) return ERedFactionOriginalAIRouteResult::Unsupported;
     BoundOwner = Body.OwnerToken;
     bHostOperationInterrupted = false; // explicit new request, not automatic renewal
     const uint64 Epoch = MutationEpoch;
@@ -566,7 +569,12 @@ ERedFactionOriginalAIRouteResult FRedFactionOriginalAIRoute::Update(
                 return Status;
             }
         }
-        if (CurrentIndex >= Path.Num() - 1)
+        if (Body.AvoidMode == 7 || Body.AvoidMode == 12)
+        {
+            Status = ReplanAvoid(Backend, Body);
+            if (Status != ERedFactionOriginalAIRouteResult::Following) return Status;
+        }
+        else if (CurrentIndex >= Path.Num() - 1)
         {
             if (Path.Last() == EndNode) UpdateHints();
             else { FirstHint = Path[CurrentIndex]; SecondHint = INDEX_NONE; }
@@ -626,6 +634,11 @@ ERedFactionOriginalAIRouteResult FRedFactionOriginalAIRoute::Update(
             {
                 Target = RedFactionOriginalAIRoutePrivate::Add(Current->Original, LateralOffset);
                 Target.Y = Body.RawReferencePosition.Y;
+                if (Body.AvoidMode == 7 || Body.AvoidMode == 12)
+                {
+                    FirstHint = Path[PreviousIndex];
+                    SecondHint = Path[CurrentIndex];
+                }
                 bAtFullSegment = true;
             }
         }
@@ -633,4 +646,72 @@ ERedFactionOriginalAIRouteResult FRedFactionOriginalAIRoute::Update(
     if (!RedFactionOriginalAIRoutePrivate::Finite(Target)) return ERedFactionOriginalAIRouteResult::Unavailable;
     OutTarget = Target;
     return ERedFactionOriginalAIRouteResult::Following;
+}
+
+ERedFactionOriginalAIRouteResult FRedFactionOriginalAIRoute::BuildAvoidRoute(IRedFactionOriginalAIRouteBackend& Backend)
+{
+    FRedFactionOriginalAIRouteBody Body;
+    const auto Status = ReadBody(Backend, Body, BoundOwner);
+    if (Status != ERedFactionOriginalAIRouteResult::Following) return Status;
+    if (Body.AvoidMode != 7 && Body.AvoidMode != 12) return ERedFactionOriginalAIRouteResult::Unsupported;
+    BoundOwner = Body.OwnerToken;
+    return ReplanAvoid(Backend, Body, false);
+}
+
+ERedFactionOriginalAIRouteResult FRedFactionOriginalAIRoute::ReplanAvoid(
+    IRedFactionOriginalAIRouteBackend& Backend, const FRedFactionOriginalAIRouteBody& Body, bool Reached)
+{
+    using E = ERedFactionOriginalAIRouteResult;
+    // 40F320 uses the reached node as the sole new hint, never ordinary advance.
+    if (Reached)
+    {
+        FirstHint = Path[CurrentIndex];
+        SecondHint = INDEX_NONE;
+    }
+    const auto Scene = NavigationScene;
+    uint64 Epoch = MutationEpoch;
+    const auto Current = [&]() { return Epoch == MutationEpoch && IsInitialized() && NavigationScene == Scene; };
+    FVector3f Avoid;
+    float Threshold = 0;
+    if (!Backend.ReadAvoidTarget(Avoid, Threshold) || !Current()) return E::Unavailable;
+    const auto ReadNow = [&](int32& Now)
+    { return Backend.ReadAvoidClock(Now) ? E::Following : E::Unavailable; };
+    const auto ResetResult = ResetNative(ReadNow);
+    if (ResetResult.Status != E::Following) return ResetResult.Status;
+    Epoch = MutationEpoch;
+    if (!Current()) return E::OwnerChanged;
+    TArray<FVector3f> Points;
+    TArray<int32> Ids;
+    float Cost = 0;
+    const auto Clearance = [&](const FVector3f& A,const FVector3f& B,float Radius,bool& Clear)
+    { return Current() && Backend.SphereClearance(A,B,Radius,0x45u,Clear) && Current(); };
+    const E Result = FRedFactionNativeAvoidGraph::Search(*Scene,Body.RawPosition,Avoid,
+        Body.Radius,Body.Height,FirstHint,SecondHint,Threshold,Clearance,Points,Cost,&Ids);
+    if (!Current()) return E::OwnerChanged;
+    if (Result != E::Following && Result != E::NoRoute) return Result;
+    if (Ids.Num() >= 2)
+    {
+        int32 Now = 0;
+        if (!Backend.ReadAvoidClock(Now) || !Current()) return E::Unavailable;
+        Start.Original = Start.Working = Body.RawPosition;
+        Start.Radius = Start.OriginalRadius = Body.Radius;
+        Start.Height = Body.Height;
+        Path = MoveTemp(Ids);
+        PreviousIndex = 0;
+        CurrentIndex = 1;
+        NativeControls.WaitDeadline134 = FRedFactionNativeDeadline::Arm(Now,0);
+        NativeControls.bWaitDeadlineKnown = true;
+        PreviousReference = Body.RawReferencePosition;
+    }
+    if (!Reached) return Path.Num() >= 2 ? E::Following : E::NoRoute;
+    if (Path.Num() <= 2)
+    {
+        if (!Backend.ArmAvoidRetry() || !Current()) return E::Unavailable;
+        const auto ShortReset = ResetNative(ReadNow);
+        return ShortReset.Status == E::Following ? E::NoRoute : ShortReset.Status;
+    }
+    bAtFullSegment = false;
+    PreviousIndex = 1;
+    CurrentIndex = 2;
+    return E::Following;
 }

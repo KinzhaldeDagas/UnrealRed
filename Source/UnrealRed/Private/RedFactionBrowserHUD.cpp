@@ -1,5 +1,9 @@
 #include "RedFactionBrowserHUD.h"
 
+#include "SceneView.h"
+#if PLATFORM_MAC
+#include "UnrealRedDK2Bridge.h"
+#endif
 #include "Camera/PlayerCameraManager.h"
 #include "CanvasItem.h"
 #include "CanvasTypes.h"
@@ -26,6 +30,7 @@
 #include "RedFactionImportedMeshActor.h"
 #include "RedFactionInstallSubsystem.h"
 #include "RedFactionMultiplayerState.h"
+#include "RedFactionVehicleActor.h"
 #include "RedFactionVfFont.h"
 #include "RedFactionWeaponPickupActor.h"
 
@@ -34,7 +39,7 @@ DEFINE_LOG_CATEGORY_STATIC(LogRedFactionBrowserHUD, Log, All);
 namespace
 {
     TAutoConsoleVariable<int32> CVarRFHUDNativePixels(TEXT("rf.HUD.NativePixels"), 0,
-        TEXT("0: fit the RF HUD proportionally to each player viewport. 1: exact native pixel/profile policy."));
+        TEXT("0: original HUD size, enlarged with screens above 1280x1024 and kept at their edges. 1: never scale or move it."));
 #if WITH_DEV_AUTOMATION_TESTS
     FBox2D CaptureHUDCanvasRect(const UCanvas* Canvas, const FVector2D& Position, const FVector2D& Size)
     {
@@ -1545,9 +1550,9 @@ struct FRedFactionHUDCanvasScope
         Canvas = HUD.Canvas; Width = Canvas->SizeX; Height = Canvas->SizeY;
         ClipX = Canvas->ClipX; ClipY = Canvas->ClipY;
         const auto Fit = FRedFactionHUDViewportFit::ForSize(Width, Height);
-        Canvas->Canvas->PushRelativeTransform(FScaleMatrix(FVector(Fit.Scale,Fit.Scale,1)) *
-            FTranslationMatrix(FVector(Fit.Offset.X,Fit.Offset.Y,0)));
-        Canvas->SizeX = FRedFactionHUDViewportFit::Width; Canvas->SizeY = FRedFactionHUDViewportFit::Height;
+        Canvas->Canvas->PushRelativeTransform(FScaleMatrix(FVector(Fit.Scale,Fit.Scale,1)));
+        Canvas->SizeX = Fit.Width; Canvas->SizeY = Fit.Height;
+        HUD.RetailHUDScaledProfileWidth = Fit.ProfileWidth;
         Canvas->ClipX = Canvas->SizeX; Canvas->ClipY = Canvas->SizeY;
         HUD.bRetailHUDCanvasScaled = true;
     }
@@ -1570,9 +1575,15 @@ void ARedFactionBrowserHUD::SetNativePixelHUD(bool bNative)
     CVarRFHUDNativePixels.AsVariable()->Set(bNative ? 1 : 0, ECVF_SetByConsole);
 }
 
-int32 ARedFactionBrowserHUD::GetRetailHUDCoordinateProfileWidth() const
+FIntPoint ARedFactionBrowserHUD::GetRetailHUDCoordinate(const int32 Index) const
 {
-    return bRetailHUDCanvasScaled ? FRedFactionHUDViewportFit::Width : RetailHUDActiveProfileWidth;
+    if (!bRetailHUDCanvasScaled || !Canvas) return ResolveRetailHUDCoordinate(RetailHUDDefinition, RetailHUDActiveProfileWidth, Index);
+    // Modified games may only bring the smallest layout.
+    const FRedFactionHUDLayoutProfile* Profile = RetailHUDDefinition.Profiles.Find(RetailHUDScaledProfileWidth);
+    if (!Profile) Profile = RetailHUDDefinition.Profiles.Find(640);
+    if (!Profile || !Profile->Coordinates.IsValidIndex(Index)) return FIntPoint(-1, -1);
+    return Profile->Coordinates[Index] +
+        FRedFactionHUDViewportFit::Shift(Index, FIntPoint(Canvas->SizeX - Profile->Width, Canvas->SizeY - Profile->Height));
 }
 
 UTexture2D* ARedFactionBrowserHUD::ResolveWeaponHUDTexture(
@@ -1718,7 +1729,8 @@ void ARedFactionBrowserHUD::DrawSniperScope(const float ZoomFactor)
         Aspect = float(CornerTexture->GetSizeX()) / CornerTexture->GetSizeY();
     const float ScopeHalfHeight = UsesNativePixelHUD() ? CenterY : FMath::Min(CenterY, CenterX / Aspect);
     const float ScopeHalfWidth = ScopeHalfHeight * Aspect;
-    const float WidgetScale = UsesNativePixelHUD() ? 1.0f : ScopeHalfHeight / 240.0f;
+    const float WidgetScale = UsesNativePixelHUD() ? 1.0f : FRedFactionHUDViewportFit::ForSize(Canvas->SizeX, Canvas->SizeY).Scale;
+    const float FrameScale = ScopeHalfHeight / 240.0f;
 
     DrawRect(FLinearColor(180.0f / 255.0f, 0.0f, 0.0f, 90.0f / 255.0f), 0.0f, 0.0f, ViewWidth, ViewHeight);
     DrawMirroredScannerTexture(
@@ -1757,13 +1769,13 @@ void ARedFactionBrowserHUD::DrawSniperScope(const float ZoomFactor)
         if (UTexture2D* NumbersTexture = ResolveWeaponHUDTexture(TEXT("scope_numbers.vbm"), true))
         {
             DrawTextureSimple(NumbersTexture,
-                UsesNativePixelHUD() ? ViewWidth*0.71f : CenterX+0.21f*640.0f*WidgetScale,
+                UsesNativePixelHUD() ? ViewWidth*0.71f : CenterX+0.21f*640.0f*FrameScale,
                 CenterY+4.0f*WidgetScale,WidgetScale,false);
         }
         if (UTexture2D* LightTexture = ResolveWeaponHUDTexture(TEXT("scope_light.vbm"), true))
         {
             DrawTextureSimple(LightTexture,
-                UsesNativePixelHUD() ? ViewWidth*0.26f : CenterX-0.24f*640.0f*WidgetScale,
+                UsesNativePixelHUD() ? ViewWidth*0.26f : CenterX-0.24f*640.0f*FrameScale,
                 CenterY-3.0f*WidgetScale,WidgetScale,false);
         }
     }
@@ -1786,7 +1798,8 @@ void ARedFactionBrowserHUD::DrawPrecisionScope(const float ZoomFactor)
         Aspect = float(CircleTexture->GetSizeX()) / CircleTexture->GetSizeY();
     const float ScopeHalfHeight = UsesNativePixelHUD() ? CenterY : FMath::Min(CenterY, CenterX / Aspect);
     const float ScopeHalfWidth = ScopeHalfHeight * Aspect;
-    const float WidgetScale = UsesNativePixelHUD() ? 1.0f : ScopeHalfHeight / 240.0f;
+    const float WidgetScale = UsesNativePixelHUD() ? 1.0f : FRedFactionHUDViewportFit::ForSize(Canvas->SizeX, Canvas->SizeY).Scale;
+    const float FrameScale = ScopeHalfHeight / 240.0f;
 
     DrawRect(FLinearColor(0.0f, 180.0f / 255.0f, 0.0f, 90.0f / 255.0f), 0.0f, 0.0f, ViewWidth, ViewHeight);
     DrawMirroredScannerTexture(
@@ -1803,8 +1816,8 @@ void ARedFactionBrowserHUD::DrawPrecisionScope(const float ZoomFactor)
     DrawRect(FLinearColor::Black, 0, CenterY+ScopeHalfHeight, ViewWidth, CenterY-ScopeHalfHeight);
 
 
-    const float GuideWidth = UsesNativePixelHUD() ? ViewWidth : 640.0f*WidgetScale;
-    const float GuideHeight = UsesNativePixelHUD() ? ViewHeight : 480.0f*WidgetScale;
+    const float GuideWidth = UsesNativePixelHUD() ? ViewWidth : 640.0f*FrameScale;
+    const float GuideHeight = UsesNativePixelHUD() ? ViewHeight : 480.0f*FrameScale;
     const float GuideBaseY = CenterY-GuideHeight*0.5f;
     const FLinearColor GuideColor(0.0f, 0.0f, 0.0f, 128.0f / 255.0f);
     DrawRect(GuideColor, CenterX, CenterY - GuideHeight * 0.35f, 1.0f, GuideHeight * 0.70f);
@@ -2140,18 +2153,15 @@ void ARedFactionBrowserHUD::DrawScannerThermalMarker(
     FVector2D ScreenCenter;
     FVector2D ScreenTop;
     FVector2D ScreenBottom;
-    if (!PlayerOwner->ProjectWorldLocationToScreen(
+    if (!ProjectToHUD(
             BoundsOrigin,
-            ScreenCenter,
-            RetailHUDUsesPlayerViewportRelativeProjection) ||
-        !PlayerOwner->ProjectWorldLocationToScreen(
+            ScreenCenter) ||
+        !ProjectToHUD(
             BoundsOrigin + FVector(0.0f, 0.0f, BoundsExtent.Z),
-            ScreenTop,
-            RetailHUDUsesPlayerViewportRelativeProjection) ||
-        !PlayerOwner->ProjectWorldLocationToScreen(
+            ScreenTop) ||
+        !ProjectToHUD(
             BoundsOrigin - FVector(0.0f, 0.0f, BoundsExtent.Z),
-            ScreenBottom,
-            RetailHUDUsesPlayerViewportRelativeProjection))
+            ScreenBottom))
     {
         return;
     }
@@ -2499,12 +2509,21 @@ void ARedFactionBrowserHUD::DrawRetailCoreHUD(
 
     FRedFactionHUDStatusSnapshot Snapshot;
     HUDOwner->GetRetailHUDStatusSnapshot(Snapshot);
+    const ARedFactionVehicleActor* Vehicle = HUDOwner->GetVehicle();
+    if (Vehicle)
+    {
+        // Only a vehicle's rockets run out.
+        const int32 Rounds = Vehicle->GetRounds(false) >= 0 ? Vehicle->GetRounds(false) : Vehicle->GetRounds(true);
+        Snapshot.bConsumesAmmo = Rounds >= 0;
+        Snapshot.bNativeAmmoIdentity = false;
+        Snapshot.AmmoType = TEXT("rocket");
+        Snapshot.AmmoIconFileName.Reset();
+        Snapshot.ClipSize = 0;
+        Snapshot.ReserveAmmo = Rounds;
+    }
     auto Coordinate = [this](const int32 Index)
     {
-        return FVector2D(ResolveRetailHUDCoordinate(
-            RetailHUDDefinition,
-            GetRetailHUDCoordinateProfileWidth(),
-            Index));
+        return FVector2D(GetRetailHUDCoordinate(Index));
     };
     auto ColorWithVisibility = [](const FColor& Color, const float Visibility)
     {
@@ -2741,6 +2760,21 @@ void ARedFactionBrowserHUD::DrawRetailCoreHUD(
     if (bCaptureRetailStatusDraws) CapturedRetailCorePasses.Add(TEXT("PlayerStatus"));
 #endif
 
+    if (Vehicle)
+    {
+        // RF 0x44DB02: in a jeep or driller its picture, frame and life take
+        // the place of the body. The others had them on cockpit instruments.
+        const bool bDriller = Vehicle->GetVehicleClass().ClassName.Equals(TEXT("Driller01"), ESearchCase::IgnoreCase);
+        const bool bJeep = Vehicle->GetVehicleClass().ClassName.Equals(TEXT("Jeep01"), ESearchCase::IgnoreCase);
+        const int32 First = bDriller ? 45 : 42;
+        const FLinearColor Tint(1.0f, 1.0f, 1.0f, 120.0f / 255.0f);
+        if (bDriller || bJeep)
+            DrawRetailStatusTexture(ResolveWeaponHUDTexture(bDriller ? TEXT("health_driller.tga") : TEXT("health_jeep.tga")), Coordinate(First), Tint);
+        DrawRetailStatusTexture(ResolveWeaponHUDTexture(TEXT("health_vehicleframe.tga")), Coordinate(First + 1), Tint);
+        DrawRetailHUDText(RetailHUDSmallFont, FString::FromInt(FMath::Max(FMath::CeilToInt(Vehicle->GetCurrentClutterLife()), 0)),
+            Coordinate(First + 2), FLinearColor(RetailHUDDefinition.FullColor));
+        return;
+    }
     const int32 HealthFrame = ResolveRetailHealthFrame(Snapshot.CurrentLife);
     const int32 SuitFrame = ResolveRetailSuitFrame(
         Snapshot.CurrentArmor,
@@ -2793,7 +2827,68 @@ void ARedFactionBrowserHUD::DrawRetailCoreHUD(
     }
 }
 
+bool ARedFactionBrowserHUD::ProjectToHUD(const FVector& World, FVector2D& OutPosition) const
+{
+    if (EyeScale <= 0.0f || !Canvas || !Canvas->SceneView)
+        return PlayerOwner && PlayerOwner->ProjectWorldLocationToScreen(World, OutPosition, RetailHUDUsesPlayerViewportRelativeProjection);
+    const FSceneView& View = *Canvas->SceneView;
+    const FVector4 Clip = View.ViewMatrices.GetViewProjectionMatrix().TransformFVector4(FVector4(World, 1.0));
+    if (Clip.W <= 0.0) return false;
+    const FVector2D Pixel((0.5 + Clip.X / Clip.W * 0.5) * View.UnscaledViewRect.Width(), (0.5 - Clip.Y / Clip.W * 0.5) * View.UnscaledViewRect.Height());
+    OutPosition = (Pixel - EyeOffset) / EyeScale;
+    return true;
+}
+
+void ARedFactionBrowserHUD::CoverView(const FLinearColor& Color)
+{
+    if (EyeScale <= 0.0f) { DrawRect(Color, 0.0f, 0.0f, Canvas->SizeX, Canvas->SizeY); return; }
+    const FVector2D From = -EyeOffset / EyeScale;
+    DrawRect(Color, From.X, From.Y, EyeSize.X / EyeScale, EyeSize.Y / EyeScale);
+}
+
 void ARedFactionBrowserHUD::DrawHUD()
+{
+    bool bHeadset = false;
+#if PLATFORM_MAC
+    bHeadset = UnrealRedDK2::IsStereoActive();
+#endif
+    if (!bHeadset || !Canvas || !Canvas->Canvas || !Canvas->SceneView)
+    {
+        DrawHUDContents();
+        return;
+    }
+    // The engine offers the HUD to one eye only. Both get it here, on a screen
+    // of the original's shape three meters away that the lenses show whole.
+    // Scopes and the scanner fill the eye.
+    const auto* Body = PlayerOwner ? Cast<ARedFactionBrowserCharacter>(PlayerOwner->GetPawn()) : nullptr;
+    const bool bWhole = Body && (Body->IsEquippedWeaponScannerActive() || Body->GetEquippedWeaponZoomFactor() > 1.0f);
+    const FIntRect Eye = Canvas->SceneView->UnscaledViewRect;
+    const int32 SizeX = Canvas->SizeX, SizeY = Canvas->SizeY;
+    const float ClipX = Canvas->ClipX, ClipY = Canvas->ClipY;
+    const FIntPoint Layout = bWhole ? Eye.Size() : FIntPoint(1024, 768);
+    constexpr float ShareOfEye = 0.74f, EyeToMiddle = 0.032f, Meters = 3.0f;
+    const float Scale = bWhole ? 1.0f : ShareOfEye * Eye.Width() / Layout.X;
+    const float Inward = bWhole ? 0.0f : Eye.Width() * 0.5f *
+        static_cast<float>(Canvas->SceneView->ViewMatrices.GetProjectionMatrix().M[0][0]) * EyeToMiddle / Meters;
+    for (int32 Side = 0; Side < 2; ++Side)
+    {
+        const FVector2D InEye((Eye.Width() - Layout.X * Scale) * 0.5 + (Side == 0 ? Inward : -Inward), (Eye.Height() - Layout.Y * Scale) * 0.5);
+        const FVector Move(Side * Eye.Width() - Eye.Min.X + InEye.X, InEye.Y, 0.0);
+        Canvas->Canvas->PushRelativeTransform(FScaleMatrix(FVector(Scale, Scale, 1.0)) * FTranslationMatrix(Move));
+        Canvas->SizeX = Layout.X; Canvas->SizeY = Layout.Y;
+        Canvas->ClipX = Layout.X; Canvas->ClipY = Layout.Y;
+        EyeScale = Scale;
+        EyeOffset = InEye;
+        EyeSize = FVector2D(Eye.Size());
+        DrawHUDContents();
+        EyeScale = 0.0f;
+        Canvas->Canvas->PopTransform();
+    }
+    Canvas->SizeX = SizeX; Canvas->SizeY = SizeY;
+    Canvas->ClipX = ClipX; Canvas->ClipY = ClipY;
+}
+
+void ARedFactionBrowserHUD::DrawHUDContents()
 {
     const ARedFactionBrowserCharacter* ScannerOwner = PlayerOwner
         ? Cast<ARedFactionBrowserCharacter>(PlayerOwner->GetPawn())
@@ -2843,9 +2938,20 @@ void ARedFactionBrowserHUD::DrawHUD()
         DrawRetailLateHUD(ScannerOwner);
         return;
     }
-    const FRedFactionHUDVisibilitySnapshot Visibility = BrowserController
+    FRedFactionHUDVisibilitySnapshot Visibility = BrowserController
         ? BrowserController->GetRetailHUDVisibilitySnapshot()
         : FRedFactionHUDVisibilitySnapshot();
+    if (GetNetMode() == NM_Standalone)
+    {
+        // A cutscene leaves only what is being said.
+        for (TActorIterator<ARedFactionImportedLevelActor> Level(GetWorld()); Level; ++Level)
+        {
+            if (!Level->IsImportedCutscenePlaying()) continue;
+            Visibility.bWeaponStatusEnabled = false;
+            Visibility.bPlayerStatusEnabled = false;
+            Visibility.bReticleEnabled = false;
+        }
+    }
     if (!ScannerOwner || !ScannerOwner->IsEquippedWeaponScannerActive())
     {
         // RF's ordinary compositor is deliberately ordered. The native
@@ -3050,10 +3156,9 @@ void ARedFactionBrowserHUD::DrawRetailWorldTargetBrackets(
 
         FVector2D ScreenCenter;
         FVector2D ScreenCorner;
-        if (!PlayerOwner->ProjectWorldLocationToScreen(
+        if (!ProjectToHUD(
                 BoundsOrigin,
-                ScreenCenter,
-                RetailHUDUsesPlayerViewportRelativeProjection))
+                ScreenCenter))
         {
             continue;
         }
@@ -3061,16 +3166,14 @@ void ARedFactionBrowserHUD::DrawRetailWorldTargetBrackets(
         const FVector CornerOffset =
             (CameraRight + CameraUp) *
             (TargetRadius * RetailWorldTargetRadiusScale);
-        if (!PlayerOwner->ProjectWorldLocationToScreen(
+        if (!ProjectToHUD(
                 BoundsOrigin + CornerOffset,
-                ScreenCorner,
-                RetailHUDUsesPlayerViewportRelativeProjection))
+                ScreenCorner))
         {
             FVector2D OppositeCorner;
-            if (!PlayerOwner->ProjectWorldLocationToScreen(
+            if (!ProjectToHUD(
                     BoundsOrigin - CornerOffset,
-                    OppositeCorner,
-                    RetailHUDUsesPlayerViewportRelativeProjection))
+                    OppositeCorner))
             {
                 continue;
             }
@@ -3130,10 +3233,7 @@ void ARedFactionBrowserHUD::DrawRetailMissionCountdown(
     }
 
     const FString CountdownText = FormatRetailMissionCountdown(RemainingSeconds);
-    const FIntPoint CountdownPosition = ResolveRetailHUDCoordinate(
-        RetailHUDDefinition,
-        GetRetailHUDCoordinateProfileWidth(),
-        39);
+    const FIntPoint CountdownPosition = GetRetailHUDCoordinate(39);
     DrawRetailHUDText(
         RetailHUDLargeFont,
         CountdownText,
@@ -3151,14 +3251,7 @@ void ARedFactionBrowserHUD::DrawRetailLateHUD(
 
     if (UGameplayStatics::IsGamePaused(this) && !IsSplitScreenViewport())
     {
-        const float ViewWidth = static_cast<float>(Canvas->SizeX);
-        const float ViewHeight = static_cast<float>(Canvas->SizeY);
-        DrawRect(
-            FLinearColor(0.0f, 0.0f, 0.0f, 128.0f / 255.0f),
-            0.0f,
-            0.0f,
-            ViewWidth,
-            ViewHeight);
+        CoverView(FLinearColor(0.0f, 0.0f, 0.0f, 128.0f / 255.0f));
         if (RetailHUDLargeFont.IsValid())
         {
             FRedFactionHUDCanvasScope Layout(*this);
@@ -3191,12 +3284,7 @@ void ARedFactionBrowserHUD::DrawRetailLateHUD(
     FLinearColor Tint(Snapshot.ScreenTintColor);
     Tint.A = static_cast<float>(FMath::Clamp(Snapshot.ScreenTintAlpha, 0, 255)) /
         255.0f;
-    DrawRect(
-        Tint,
-        0.0f,
-        0.0f,
-        static_cast<float>(Canvas->SizeX),
-        static_cast<float>(Canvas->SizeY));
+    CoverView(Tint);
 }
 
 void ARedFactionBrowserHUD::ResetRetailPersonaPresentation()
@@ -3226,7 +3314,7 @@ void ARedFactionBrowserHUD::DrawRetailMissionMessage(const FRedFactionHUDVisibil
     }
     auto Coordinate = [this](int32 Index)
     {
-        return FVector2D(ResolveRetailHUDCoordinate(RetailHUDDefinition,GetRetailHUDCoordinateProfileWidth(),Index));
+        return FVector2D(GetRetailHUDCoordinate(Index));
     };
     const int32 ViewWidth = Canvas->SizeX;
     // The normal gameplay default selected by 0x448110/0x58CF00 is
@@ -3334,8 +3422,8 @@ void ARedFactionBrowserHUD::DrawRetailMultiplayerNotifications(
     DrawRect(BorderColor, 159.0f, 114.0f, PanelWidth, 2.0f);
     DrawRect(FLinearColor(0.0f, 0.0f, 0.0f, BackingAlpha), 159.0f, 12.0f, PanelWidth, 102.0f);
 
-    const float RowHeight = RetailHUDSmallFont.IsValid()
-        ? static_cast<float>(RetailHUDSmallFont->GetHeight())
+    const float RowHeight = RetailHUDMediumFont.IsValid()
+        ? static_cast<float>(RetailHUDMediumFont->GetHeight())
         : 12.0f;
 
     struct FNotificationVisualLine
@@ -3357,7 +3445,7 @@ void ARedFactionBrowserHUD::DrawRetailMultiplayerNotifications(
             Row.Style == ERedFactionMultiplayerHUDNotificationStyle::RedPlayer ||
             Row.Style == ERedFactionMultiplayerHUDNotificationStyle::BluePlayer;
         const FString WrappedText = WrapRetailHUDText(
-            RetailHUDSmallFont,
+            RetailHUDMediumFont,
             Row.PrefixText + Row.SuffixText,
             MaximumTextWidth,
             8);
@@ -3430,15 +3518,15 @@ void ARedFactionBrowserHUD::DrawRetailMultiplayerNotifications(
         if (Row.bColorPrefixOnly)
         {
             DrawRetailHUDText(
-                RetailHUDSmallFont,
+                RetailHUDMediumFont,
                 Row.PrefixText,
                 FVector2D(165.0f, RowY),
                 RowColor);
-            const float PrefixWidth = RetailHUDSmallFont.IsValid()
-                ? RetailHUDSmallFont->Measure(Row.PrefixText).X
+            const float PrefixWidth = RetailHUDMediumFont.IsValid()
+                ? RetailHUDMediumFont->Measure(Row.PrefixText).X
                 : 0.0f;
             DrawRetailHUDText(
-                RetailHUDSmallFont,
+                RetailHUDMediumFont,
                 Row.SuffixText,
                 FVector2D(165.0f + PrefixWidth, RowY),
                 FLinearColor(1.0f, 1.0f, 1.0f, FadeAlpha));
@@ -3446,7 +3534,7 @@ void ARedFactionBrowserHUD::DrawRetailMultiplayerNotifications(
         else
         {
             DrawRetailHUDText(
-                RetailHUDSmallFont,
+                RetailHUDMediumFont,
                 Row.PrefixText + Row.SuffixText,
                 FVector2D(165.0f, RowY),
                 RowColor);
@@ -3491,15 +3579,23 @@ void ARedFactionBrowserHUD::DrawRetailMultiplayerLateOverlays(
     if (Snapshot.Presentation.bServerLoadingNewLevel)
     {
         const FString LoadingText = TEXT("Server is loading new level...");
-        const float LoadingWidth = RetailHUDSmallFont.IsValid()
-            ? RetailHUDSmallFont->Measure(LoadingText).X
+        const float LoadingWidth = RetailHUDMediumFont.IsValid()
+            ? RetailHUDMediumFont->Measure(LoadingText).X
             : 0.0f;
         DrawRetailHUDText(
-            RetailHUDSmallFont,
+            RetailHUDMediumFont,
             LoadingText,
             FVector2D((ViewWidth - LoadingWidth) * 0.5f, 10.0f),
             FLinearColor(0.0f, 1.0f, 0.0f, 128.0f / 255.0f));
     }
+}
+
+FString ARedFactionBrowserHUD::FitRetailHUDText(const TSharedPtr<FRedFactionVfFont>& Font, const FString& Text, const float MaximumWidth)
+{
+    if (!Font.IsValid() || Font->Measure(Text).X <= MaximumWidth) return Text;
+    FString Short = Text;
+    while (!Short.IsEmpty() && Font->Measure(Short + TEXT("...")).X > MaximumWidth) Short.LeftChopInline(1);
+    return Short + TEXT("...");
 }
 
 bool ARedFactionBrowserHUD::DrawRetailMultiplayerHUD(
@@ -3553,173 +3649,108 @@ bool ARedFactionBrowserHUD::DrawRetailMultiplayerHUD(
         {
             ModeTitle = TEXT("TEAM DEATHMATCH");
         }
-        DrawRetailHUDText(
-            RetailHUDBigFont,
-            ModeTitle,
-            FVector2D(CenterX - 150.0f, CenterY - 143.0f),
-            FLinearColor(215.0f / 255.0f, 215.0f / 255.0f, 215.0f / 255.0f, 1.0f),
-            300.0f);
-
-        const FString LevelName = MultiplayerGameState->GetSessionSnapshot()
-            .LevelIdentity.LogicalLevelFileName;
-        if (!LevelName.IsEmpty())
+        // RF.exe 0x492250: headers and names start at X, numbers end at X,
+        // titles are centred on X. Names are cut to the width of their column.
+        const FLinearColor TitleColor(215.0f / 255.0f, 215.0f / 255.0f, 215.0f / 255.0f, 1.0f);
+        enum class EAlign : uint8 { Left, Centre, Right };
+        const auto DrawAligned = [this, CenterX, CenterY](const TSharedPtr<FRedFactionVfFont>& Font, const EAlign Align,
+            const float X, const float Y, const FString& Text, const FLinearColor& Color)
         {
-            DrawRetailHUDText(
-                RetailHUDSmallFont,
-                LevelName,
-                FVector2D(CenterX - 200.0f, CenterY - 112.0f),
-                FLinearColor(215.0f / 255.0f, 215.0f / 255.0f, 215.0f / 255.0f, 1.0f),
-                400.0f);
-        }
+            if (!Font.IsValid()) return;
+            const float TextWidth = Font->Measure(Text).X;
+            const float Shift = Align == EAlign::Right ? TextWidth : Align == EAlign::Centre ? FMath::TruncToFloat(TextWidth * 0.5f) : 0.0f;
+            DrawRetailHUDText(Font, Text, FVector2D(CenterX + X - Shift, CenterY + Y), Color);
+        };
+        const auto DrawNumber = [this, &DrawAligned](const int32 Value, const float X, const float Y, const FLinearColor& Color)
+        { DrawAligned(RetailHUDMediumFont, EAlign::Right, X, Y, FString::FromInt(Value), Color); };
+        const auto DrawHeader = [this, &DrawAligned](const TCHAR* Text, const float X)
+        { DrawAligned(RetailHUDMediumFont, EAlign::Left, X, -35.0f, Text, FLinearColor::White); };
+        const auto DrawName = [this, &DrawAligned](const FString& Name, const float X, const float Y, const float MaximumWidth, const FLinearColor& Color)
+        { DrawAligned(RetailHUDMediumFont, EAlign::Left, X, Y, FitRetailHUDText(RetailHUDMediumFont, Name, MaximumWidth), Color); };
 
-        const auto ResolveRowColor = [LocalPlayerState](
-            const FRedFactionMultiplayerHUDPlayerRow& Row)
+        DrawAligned(RetailHUDLargeFont, EAlign::Centre, 0.0f, -143.0f, ModeTitle, TitleColor);
+        DrawAligned(RetailHUDMediumFont, EAlign::Centre, 0.0f, -112.0f,
+            MultiplayerGameState->GetSessionSnapshot().LevelIdentity.LogicalLevelFileName, TitleColor);
+
+        const auto ResolveRowColor = [LocalPlayerState](const FRedFactionMultiplayerHUDPlayerRow& Row)
         {
-            return LocalPlayerState &&
-                Row.PlayerName.Equals(
-                    LocalPlayerState->GetPlayerName(),
-                    ESearchCase::IgnoreCase)
+            return LocalPlayerState && Row.PlayerName.Equals(LocalPlayerState->GetPlayerName(), ESearchCase::IgnoreCase)
                 ? FLinearColor(224.0f / 255.0f, 217.0f / 255.0f, 44.0f / 255.0f, 1.0f)
                 : FLinearColor::White;
         };
+        constexpr float FirstRowY = -17.0f;
+        constexpr float LastRowY = 185.0f; // The panel ends here.
+        const float RowStep = RetailHUDMediumFont.IsValid() ? static_cast<float>(RetailHUDMediumFont->GetHeight()) : 12.0f;
 
-        if (Snapshot.Presentation.IsTeamMode())
+        if (Snapshot.Presentation.Mode == ERedFactionMultiplayerHUDMode::CaptureTheFlag)
         {
-            const bool bCaptureTheFlag =
-                Snapshot.Presentation.Mode ==
-                    ERedFactionMultiplayerHUDMode::CaptureTheFlag;
-            const float HeaderY = CenterY - 35.0f;
-            const float RedNameHeaderX = CenterX - (bCaptureTheFlag ? 258.0f : 248.0f);
-            const float RedFragsHeaderX = CenterX - (bCaptureTheFlag ? 151.0f : 121.0f);
-            const float RedPingHeaderX = CenterX - (bCaptureTheFlag ? 52.0f : 67.0f);
-            const float BlueNameHeaderX = CenterX + (bCaptureTheFlag ? 34.0f : 43.0f);
-            const float BlueFragsHeaderX = CenterX + (bCaptureTheFlag ? 141.0f : 170.0f);
-            const float BluePingHeaderX = CenterX + (bCaptureTheFlag ? 240.0f : 224.0f);
-            DrawRetailHUDText(RetailHUDSmallFont, TEXT("Player"), FVector2D(RedNameHeaderX, HeaderY), FLinearColor::White);
-            DrawRetailHUDText(RetailHUDSmallFont, TEXT("Frags"), FVector2D(RedFragsHeaderX, HeaderY), FLinearColor::White);
-            DrawRetailHUDText(RetailHUDSmallFont, TEXT("Ping"), FVector2D(RedPingHeaderX, HeaderY), FLinearColor::White);
-            DrawRetailHUDText(RetailHUDSmallFont, TEXT("Player"), FVector2D(BlueNameHeaderX, HeaderY), FLinearColor::White);
-            DrawRetailHUDText(RetailHUDSmallFont, TEXT("Frags"), FVector2D(BlueFragsHeaderX, HeaderY), FLinearColor::White);
-            DrawRetailHUDText(RetailHUDSmallFont, TEXT("Ping"), FVector2D(BluePingHeaderX, HeaderY), FLinearColor::White);
-            if (bCaptureTheFlag)
+            DrawRetailStatusTexture(ResolveWeaponHUDTexture(TEXT("hud_flag_red.tga")), FVector2D(CenterX - 115.0f, CenterY - 94.0f));
+            DrawRetailStatusTexture(ResolveWeaponHUDTexture(TEXT("hud_flag_blue.tga")), FVector2D(CenterX + 74.0f, CenterY - 94.0f));
+            for (const float Side : {-292.0f, 0.0f})
             {
-                DrawRetailHUDText(RetailHUDSmallFont, TEXT("Caps"), FVector2D(CenterX - 104.0f, HeaderY), FLinearColor::White);
-                DrawRetailHUDText(RetailHUDSmallFont, TEXT("Caps"), FVector2D(CenterX + 188.0f, HeaderY), FLinearColor::White);
-                DrawRetailStatusTexture(
-                    ResolveWeaponHUDTexture(TEXT("hud_flag_red.tga")),
-                    FVector2D(CenterX - 115.0f, CenterY - 94.0f));
-                DrawRetailStatusTexture(
-                    ResolveWeaponHUDTexture(TEXT("hud_flag_blue.tga")),
-                    FVector2D(CenterX + 74.0f, CenterY - 94.0f));
+                DrawHeader(TEXT("Player"), Side + 34.0f);
+                DrawHeader(TEXT("Frags"), Side + 141.0f);
+                DrawHeader(TEXT("Caps"), Side + 188.0f);
+                DrawHeader(TEXT("Ping"), Side + 240.0f);
             }
-            DrawRetailHUDText(
-                RetailHUDBigFont,
-                FString::FromInt(Snapshot.Presentation.RedTeamScore),
-                FVector2D(CenterX - 204.0f, CenterY - 88.0f),
-                FLinearColor(176.0f / 255.0f, 26.0f / 255.0f, 32.0f / 255.0f, 1.0f),
-                60.0f);
-            DrawRetailHUDText(
-                RetailHUDBigFont,
-                FString::FromInt(Snapshot.Presentation.BlueTeamScore),
-                FVector2D(CenterX + 144.0f, CenterY - 88.0f),
-                FLinearColor(25.0f / 255.0f, 22.0f / 255.0f, 209.0f / 255.0f, 1.0f),
-                60.0f);
-
-            float RedY = CenterY - 17.0f;
-            float BlueY = CenterY - 17.0f;
+            float RowY[2] = {FirstRowY, FirstRowY};
             for (const FRedFactionMultiplayerHUDPlayerRow& Row : Snapshot.Players)
             {
-                if (Row.Team != 0 && Row.Team != 1)
+                if (Row.Team != 0 && Row.Team != 1) continue;
+                const float Side = Row.Team == 0 ? -292.0f : 0.0f;
+                float& Y = RowY[Row.Team];
+                if (Y + RowStep > LastRowY) continue;
+                const FLinearColor Color = ResolveRowColor(Row);
+                DrawName(Row.PlayerName, Side + 23.0f, Y, 110.0f, Color);
+                DrawNumber(Row.Score, Side + 169.0f, Y, Color);
+                DrawNumber(Row.Captures, Side + 214.0f, Y, Color);
+                DrawNumber(Row.PingMilliseconds, Side + 269.0f, Y, Color);
+                const FString& Carrier = Row.Team == 1
+                    ? Snapshot.Presentation.RedFlagCarrierName : Snapshot.Presentation.BlueFlagCarrierName;
+                if (!Carrier.IsEmpty() && Carrier.Equals(Row.PlayerName, ESearchCase::IgnoreCase))
                 {
-                    continue;
+                    DrawRetailStatusTexture(
+                        ResolveWeaponHUDTexture(Row.Team == 1 ? TEXT("hud_microflag_red.tga") : TEXT("hud_microflag_blue.tga")),
+                        FVector2D(CenterX + (Row.Team == 1 ? 12.0f : -279.0f), CenterY + Y + 1.0f));
                 }
-                const bool bBlueTeam = Row.Team == 1;
-                float& RowY = bBlueTeam ? BlueY : RedY;
-                const FLinearColor RowColor = ResolveRowColor(Row);
-                const float NameX = CenterX + (bBlueTeam
-                    ? (bCaptureTheFlag ? 23.0f : 32.0f)
-                    : (bCaptureTheFlag ? -269.0f : -259.0f));
-                const float FragsX = CenterX + (bBlueTeam
-                    ? (bCaptureTheFlag ? 169.0f : 199.0f)
-                    : (bCaptureTheFlag ? -123.0f : -94.0f));
-                const float PingX = CenterX + (bBlueTeam
-                    ? (bCaptureTheFlag ? 269.0f : 254.0f)
-                    : (bCaptureTheFlag ? -23.0f : -37.0f));
-                DrawRetailHUDText(RetailHUDSmallFont, Row.PlayerName, FVector2D(NameX, RowY), RowColor);
-                DrawRetailHUDText(RetailHUDSmallFont, FString::FromInt(Row.Score), FVector2D(FragsX, RowY), RowColor);
-                if (bCaptureTheFlag)
-                {
-                    const float CapsX = CenterX + (bBlueTeam ? 214.0f : -78.0f);
-                    DrawRetailHUDText(RetailHUDSmallFont, FString::FromInt(Row.Captures), FVector2D(CapsX, RowY), RowColor);
-                    const FString& EnemyCarrier = bBlueTeam
-                        ? Snapshot.Presentation.RedFlagCarrierName
-                        : Snapshot.Presentation.BlueFlagCarrierName;
-                    if (EnemyCarrier.Equals(Row.PlayerName, ESearchCase::IgnoreCase))
-                    {
-                        DrawRetailStatusTexture(
-                            ResolveWeaponHUDTexture(bBlueTeam
-                                ? TEXT("hud_microflag_red.tga")
-                                : TEXT("hud_microflag_blue.tga")),
-                            FVector2D(CenterX + (bBlueTeam ? 12.0f : -279.0f), RowY + 1.0f));
-                    }
-                }
-                DrawRetailHUDText(RetailHUDSmallFont, FString::FromInt(Row.PingMilliseconds), FVector2D(PingX, RowY), RowColor);
-                RowY += 15.0f;
+                Y += RowStep;
             }
         }
         else
         {
-            const float HeaderY = CenterY - 35.0f;
-            const auto DrawDeathmatchRow = [this, &ResolveRowColor](
-                const FRedFactionMultiplayerHUDPlayerRow& Row,
-                const float NameX,
-                const float FragsX,
-                const float PingX,
-                const float RowY)
+            const bool bTeams = Snapshot.Presentation.IsTeamMode();
+            const bool bTwoColumns = bTeams || Snapshot.Players.Num() > 16;
+            const float ColumnX[2] = {bTwoColumns ? -291.0f : -142.0f, 0.0f};
+            for (int32 Column = 0; Column < (bTwoColumns ? 2 : 1); ++Column)
             {
-                const FLinearColor RowColor = ResolveRowColor(Row);
-                DrawRetailHUDText(RetailHUDSmallFont, Row.PlayerName, FVector2D(NameX, RowY), RowColor);
-                DrawRetailHUDText(RetailHUDSmallFont, FString::FromInt(Row.Score), FVector2D(FragsX, RowY), RowColor);
-                DrawRetailHUDText(RetailHUDSmallFont, FString::FromInt(Row.PingMilliseconds), FVector2D(PingX, RowY), RowColor);
-            };
-
-            if (Snapshot.Players.Num() > 16)
-            {
-                DrawRetailHUDText(RetailHUDSmallFont, TEXT("Player"), FVector2D(CenterX - 248.0f, HeaderY), FLinearColor::White);
-                DrawRetailHUDText(RetailHUDSmallFont, TEXT("Frags"), FVector2D(CenterX - 121.0f, HeaderY), FLinearColor::White);
-                DrawRetailHUDText(RetailHUDSmallFont, TEXT("Ping"), FVector2D(CenterX - 67.0f, HeaderY), FLinearColor::White);
-                DrawRetailHUDText(RetailHUDSmallFont, TEXT("Player"), FVector2D(CenterX + 43.0f, HeaderY), FLinearColor::White);
-                DrawRetailHUDText(RetailHUDSmallFont, TEXT("Frags"), FVector2D(CenterX + 170.0f, HeaderY), FLinearColor::White);
-                DrawRetailHUDText(RetailHUDSmallFont, TEXT("Ping"), FVector2D(CenterX + 224.0f, HeaderY), FLinearColor::White);
-                for (int32 PlayerIndex = 0; PlayerIndex < Snapshot.Players.Num(); ++PlayerIndex)
-                {
-                    const bool bRightColumn = PlayerIndex >= 16;
-                    const int32 ColumnIndex = bRightColumn ? PlayerIndex - 16 : PlayerIndex;
-                    DrawDeathmatchRow(
-                        Snapshot.Players[PlayerIndex],
-                        CenterX + (bRightColumn ? 32.0f : -259.0f),
-                        CenterX + (bRightColumn ? 199.0f : -94.0f),
-                        CenterX + (bRightColumn ? 254.0f : -37.0f),
-                        CenterY - 17.0f + 15.0f * static_cast<float>(ColumnIndex));
-                }
+                DrawHeader(TEXT("Player"), ColumnX[Column] + 43.0f);
+                DrawHeader(TEXT("Frags"), ColumnX[Column] + 170.0f);
+                DrawHeader(TEXT("Ping"), ColumnX[Column] + 224.0f);
             }
-            else
+            float RowY[2] = {FirstRowY, FirstRowY};
+            int32 RowIndex = 0;
+            for (const FRedFactionMultiplayerHUDPlayerRow& Row : Snapshot.Players)
             {
-                DrawRetailHUDText(RetailHUDSmallFont, TEXT("Player"), FVector2D(CenterX - 99.0f, HeaderY), FLinearColor::White);
-                DrawRetailHUDText(RetailHUDSmallFont, TEXT("Frags"), FVector2D(CenterX + 28.0f, HeaderY), FLinearColor::White);
-                DrawRetailHUDText(RetailHUDSmallFont, TEXT("Ping"), FVector2D(CenterX + 82.0f, HeaderY), FLinearColor::White);
-                for (int32 PlayerIndex = 0; PlayerIndex < Snapshot.Players.Num(); ++PlayerIndex)
-                {
-                    DrawDeathmatchRow(
-                        Snapshot.Players[PlayerIndex],
-                        CenterX - 110.0f,
-                        CenterX + 57.0f,
-                        CenterX + 112.0f,
-                        CenterY - 17.0f + 15.0f * static_cast<float>(PlayerIndex));
-                }
+                if (bTeams && Row.Team != 0 && Row.Team != 1) continue;
+                const int32 Column = bTeams ? Row.Team : (RowIndex++ >= 16 ? 1 : 0);
+                float& Y = RowY[Column];
+                if (Y + RowStep > LastRowY) continue;
+                const FLinearColor Color = ResolveRowColor(Row);
+                DrawName(Row.PlayerName, ColumnX[Column] + 32.0f, Y, 128.0f, Color);
+                DrawNumber(Row.Score, ColumnX[Column] + 199.0f, Y, Color);
+                DrawNumber(Row.PingMilliseconds, ColumnX[Column] + 254.0f, Y, Color);
+                Y += RowStep;
             }
         }
-        DrawRetailMultiplayerNotifications(Snapshot, true);
+        if (Snapshot.Presentation.IsTeamMode())
+        {
+            DrawAligned(RetailHUDBigFont, EAlign::Centre, -174.0f, -88.0f, FString::FromInt(Snapshot.Presentation.RedTeamScore),
+                FLinearColor(176.0f / 255.0f, 26.0f / 255.0f, 32.0f / 255.0f, 1.0f));
+            DrawAligned(RetailHUDBigFont, EAlign::Centre, 174.0f, -88.0f, FString::FromInt(Snapshot.Presentation.BlueTeamScore),
+                FLinearColor(25.0f / 255.0f, 22.0f / 255.0f, 209.0f / 255.0f, 1.0f));
+        }
+        // On a 480 line screen the message box would cover the title.
+        if (CenterY - 185.0f >= 116.0f) DrawRetailMultiplayerNotifications(Snapshot, true);
         return true;
     }
 
@@ -3727,8 +3758,8 @@ bool ARedFactionBrowserHUD::DrawRetailMultiplayerHUD(
 
     const float ViewWidth = static_cast<float>(Canvas->SizeX);
     const float ViewHeight = static_cast<float>(Canvas->SizeY);
-    const float FontHeight = RetailHUDSmallFont.IsValid()
-        ? static_cast<float>(RetailHUDSmallFont->GetHeight())
+    const float FontHeight = RetailHUDMediumFont.IsValid()
+        ? static_cast<float>(RetailHUDMediumFont->GetHeight())
         : 12.0f;
     const float DeltaSeconds = FMath::Max(World->GetDeltaSeconds(), 0.0f);
     if (Snapshot.Presentation.bMatchTimerActive)
@@ -3738,11 +3769,11 @@ bool ARedFactionBrowserHUD::DrawRetailMultiplayerHUD(
             192.0f);
         const FString TimeLeft = FRedFactionMultiplayerHUDPresentation::FormatTimeLeft(
             Snapshot.RemainingSeconds);
-        const FVector2D TimeSize = RetailHUDSmallFont.IsValid()
-            ? RetailHUDSmallFont->Measure(TimeLeft)
+        const FVector2D TimeSize = RetailHUDMediumFont.IsValid()
+            ? RetailHUDMediumFont->Measure(TimeLeft)
             : FVector2D::ZeroVector;
         DrawRetailHUDText(
-            RetailHUDSmallFont,
+            RetailHUDMediumFont,
             TimeLeft,
             FVector2D(ViewWidth - 161.0f - TimeSize.X, ViewHeight - 16.0f - FontHeight),
             FLinearColor(0.0f, 1.0f, 0.0f, RetailMultiplayerTimeAlpha / 255.0f));
@@ -3757,65 +3788,56 @@ bool ARedFactionBrowserHUD::DrawRetailMultiplayerHUD(
         const float PanelY = ViewHeight - 65.0f;
         DrawRect(FLinearColor(0.0f, 0.0f, 0.0f, 150.0f / 255.0f), 10.0f, PanelY, 185.0f, 55.0f);
 
+        const FString LocalName = LocalPlayerState ? LocalPlayerState->GetPlayerName() : FString();
         if (Snapshot.Presentation.Mode == ERedFactionMultiplayerHUDMode::CaptureTheFlag)
         {
-            const FString RedStatus = Snapshot.Presentation.ResolveFlagStatus(true);
-            const FString BlueStatus = Snapshot.Presentation.ResolveFlagStatus(false);
+            // RF.exe 0x49DCC0: the flag you carry pulses between alpha 50 and 255.
+            RetailMultiplayerFlagAlpha += (bRetailMultiplayerFlagFades ? -500.0f : 500.0f) * DeltaSeconds;
+            if (RetailMultiplayerFlagAlpha <= 50.0f) bRetailMultiplayerFlagFades = false;
+            else if (RetailMultiplayerFlagAlpha >= 255.0f) bRetailMultiplayerFlagFades = true;
+            RetailMultiplayerFlagAlpha = FMath::Clamp(RetailMultiplayerFlagAlpha, 50.0f, 255.0f);
+
             const FLinearColor FlagTextColor(53.0f / 255.0f, 207.0f / 255.0f, 22.0f / 255.0f, 1.0f);
-            DrawRetailHUDText(RetailHUDSmallFont, RedStatus, FVector2D(43.0f, ViewHeight - 57.0f), FlagTextColor);
-            DrawRetailHUDText(RetailHUDSmallFont, BlueStatus, FVector2D(43.0f, ViewHeight - 31.0f), FlagTextColor);
-
-            UTexture2D* ScoreLogo = ResolveWeaponHUDTexture(TEXT("score_rflogo.tga"));
-            if (LocalPlayerState && LocalPlayerState->GetRedFactionTeam() == 0)
+            for (const bool bRedFlag : {true, false})
             {
-                DrawRetailStatusTexture(ScoreLogo, FVector2D(17.0f, ViewHeight - 61.0f));
-            }
-            else if (LocalPlayerState && LocalPlayerState->GetRedFactionTeam() == 1)
-            {
-                DrawRetailStatusTexture(ScoreLogo, FVector2D(17.0f, ViewHeight - 35.0f));
-            }
-            DrawRetailStatusTexture(
-                ResolveWeaponHUDTexture(TEXT("hud_flag_red.tga")),
-                FVector2D(17.0f, ViewHeight - 61.0f));
-            DrawRetailStatusTexture(
-                ResolveWeaponHUDTexture(TEXT("hud_flag_blue.tga")),
-                FVector2D(17.0f, ViewHeight - 35.0f));
-
-            if (LocalPlayerState)
-            {
-                const FString LocalName = LocalPlayerState->GetPlayerName();
-                if (Snapshot.Presentation.RedFlagState == ERedFactionCTFFlagState::Carried &&
-                    Snapshot.Presentation.RedFlagCarrierName.Equals(LocalName, ESearchCase::IgnoreCase))
+                DrawRetailHUDText(RetailHUDMediumFont, Snapshot.Presentation.ResolveFlagStatus(bRedFlag),
+                    FVector2D(43.0f, ViewHeight - (bRedFlag ? 57.0f : 31.0f)), FlagTextColor);
+                const auto State = bRedFlag ? Snapshot.Presentation.RedFlagState : Snapshot.Presentation.BlueFlagState;
+                const FString& Carrier = bRedFlag ? Snapshot.Presentation.RedFlagCarrierName : Snapshot.Presentation.BlueFlagCarrierName;
+                if (State == ERedFactionCTFFlagState::Carried && !LocalName.IsEmpty() && Carrier.Equals(LocalName, ESearchCase::IgnoreCase))
                 {
                     DrawRetailStatusTexture(
-                        ResolveWeaponHUDTexture(TEXT("hud_microflag_red.tga")),
-                        FVector2D(205.0f, ViewHeight - 65.0f));
-                }
-                if (Snapshot.Presentation.BlueFlagState == ERedFactionCTFFlagState::Carried &&
-                    Snapshot.Presentation.BlueFlagCarrierName.Equals(LocalName, ESearchCase::IgnoreCase))
-                {
-                    DrawRetailStatusTexture(
-                        ResolveWeaponHUDTexture(TEXT("hud_microflag_blue.tga")),
-                        FVector2D(205.0f, ViewHeight - 65.0f));
+                        ResolveWeaponHUDTexture(bRedFlag ? TEXT("hud_flag_red.tga") : TEXT("hud_flag_blue.tga")),
+                        FVector2D(205.0f, ViewHeight - 65.0f),
+                        FLinearColor(1.0f, 1.0f, 1.0f, RetailMultiplayerFlagAlpha / 255.0f));
                 }
             }
         }
 
+        const int32 LocalTeam = LocalPlayerState ? LocalPlayerState->GetRedFactionTeam() : INDEX_NONE;
+        if (LocalTeam == 0 || LocalTeam == 1)
+        {
+            DrawRetailStatusTexture(ResolveWeaponHUDTexture(TEXT("hud_miniflag_hilight.tga")),
+                FVector2D(17.0f, ViewHeight - (LocalTeam == 0 ? 61.0f : 35.0f)));
+        }
+        DrawRetailStatusTexture(ResolveWeaponHUDTexture(TEXT("hud_miniflag_red.tga")), FVector2D(17.0f, ViewHeight - 61.0f));
+        DrawRetailStatusTexture(ResolveWeaponHUDTexture(TEXT("hud_miniflag_blue.tga")), FVector2D(17.0f, ViewHeight - 35.0f));
+
         const FString RedScore = FString::FromInt(Snapshot.Presentation.RedTeamScore);
         const FString BlueScore = FString::FromInt(Snapshot.Presentation.BlueTeamScore);
-        const float RedScoreWidth = RetailHUDSmallFont.IsValid()
-            ? RetailHUDSmallFont->Measure(RedScore).X
+        const float RedScoreWidth = RetailHUDMediumFont.IsValid()
+            ? RetailHUDMediumFont->Measure(RedScore).X
             : 0.0f;
-        const float BlueScoreWidth = RetailHUDSmallFont.IsValid()
-            ? RetailHUDSmallFont->Measure(BlueScore).X
+        const float BlueScoreWidth = RetailHUDMediumFont.IsValid()
+            ? RetailHUDMediumFont->Measure(BlueScore).X
             : 0.0f;
         DrawRetailHUDText(
-            RetailHUDSmallFont,
+            RetailHUDMediumFont,
             RedScore,
             FVector2D(190.0f - RedScoreWidth, ViewHeight - 57.0f),
             FLinearColor(192.0f / 255.0f, 0.0f, 0.0f, 1.0f));
         DrawRetailHUDText(
-            RetailHUDSmallFont,
+            RetailHUDMediumFont,
             BlueScore,
             FVector2D(190.0f - BlueScoreWidth, ViewHeight - 31.0f),
             FLinearColor(0.0f, 0.0f, 1.0f, 1.0f));
@@ -3827,9 +3849,9 @@ bool ARedFactionBrowserHUD::DrawRetailMultiplayerHUD(
         const float PanelHeight = 15.0f * static_cast<float>(Snapshot.Players.Num() + 1) + 30.0f;
         DrawRect(FLinearColor(0.0f, 0.0f, 0.0f, 128.0f / 255.0f), 185.0f, 35.0f, 305.0f, PanelHeight);
         const FLinearColor HeaderColor(0.0f, 128.0f / 255.0f, 0.0f, 1.0f);
-        DrawRetailHUDText(RetailHUDSmallFont, TEXT("Name"), FVector2D(200.0f, 50.0f), HeaderColor);
-        DrawRetailHUDText(RetailHUDSmallFont, TEXT("Team"), FVector2D(300.0f, 50.0f), HeaderColor);
-        DrawRetailHUDText(RetailHUDSmallFont, TEXT("Score"), FVector2D(400.0f, 50.0f), HeaderColor);
+        DrawRetailHUDText(RetailHUDMediumFont, TEXT("Name"), FVector2D(200.0f, 50.0f), HeaderColor);
+        DrawRetailHUDText(RetailHUDMediumFont, TEXT("Team"), FVector2D(300.0f, 50.0f), HeaderColor);
+        DrawRetailHUDText(RetailHUDMediumFont, TEXT("Score"), FVector2D(400.0f, 50.0f), HeaderColor);
 
         float RowY = 70.0f;
         for (const FRedFactionMultiplayerHUDPlayerRow& Row : Snapshot.Players)
@@ -3844,9 +3866,9 @@ bool ARedFactionBrowserHUD::DrawRetailMultiplayerHUD(
             {
                 RowColor = FLinearColor(0.0f, 0.0f, 1.0f, 1.0f);
             }
-            DrawRetailHUDText(RetailHUDSmallFont, Row.PlayerName, FVector2D(200.0f, RowY), RowColor);
-            DrawRetailHUDText(RetailHUDSmallFont, TeamLabel, FVector2D(300.0f, RowY), RowColor);
-            DrawRetailHUDText(RetailHUDSmallFont, FString::FromInt(Row.Score), FVector2D(400.0f, RowY), RowColor);
+            DrawRetailHUDText(RetailHUDMediumFont, Row.PlayerName, FVector2D(200.0f, RowY), RowColor);
+            DrawRetailHUDText(RetailHUDMediumFont, TeamLabel, FVector2D(300.0f, RowY), RowColor);
+            DrawRetailHUDText(RetailHUDMediumFont, FString::FromInt(Row.Score), FVector2D(400.0f, RowY), RowColor);
             RowY += 15.0f;
         }
 
@@ -3860,12 +3882,12 @@ bool ARedFactionBrowserHUD::DrawRetailMultiplayerHUD(
                 115.0f,
                 55.0f);
             DrawRetailHUDText(
-                RetailHUDSmallFont,
+                RetailHUDMediumFont,
                 FString::Printf(TEXT("Red Team: %d"), Snapshot.Presentation.RedTeamScore),
                 FVector2D(300.0f, RowY),
                 FLinearColor(192.0f / 255.0f, 0.0f, 0.0f, 1.0f));
             DrawRetailHUDText(
-                RetailHUDSmallFont,
+                RetailHUDMediumFont,
                 FString::Printf(TEXT("Blue Team: %d"), Snapshot.Presentation.BlueTeamScore),
                 FVector2D(300.0f, RowY + 15.0f),
                 FLinearColor(0.0f, 0.0f, 1.0f, 1.0f));

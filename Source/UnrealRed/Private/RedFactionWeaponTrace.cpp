@@ -55,6 +55,15 @@ namespace
             : nullptr;
     }
 
+    // RF.exe 0x52F1B0 skips every ShowSky face unless the query asks for sky
+    // (flag 0x800), so a shot into the sky leaves no mark at all.
+    bool IsSkyContact(const FHitResult& Hit)
+    {
+        const ARedFactionImportedLevelActor* Level =
+            Cast<ARedFactionImportedLevelActor>(Hit.GetActor());
+        return Level && Level->IsSkyImpact(Hit);
+    }
+
     bool IsActorIgnoredByQuery(
         const FCollisionQueryParams& QueryParams,
         const AActor* Actor)
@@ -86,12 +95,21 @@ bool RedFactionWeaponTrace::TraceWeaponShot(
 
     if (!WeaponProfile.bUseMultiplayerRules)
     {
-        return World->LineTraceSingleByChannel(
-            OutHit,
-            TraceStart,
-            TraceEnd,
-            ECC_Visibility,
-            WeaponQueryParams);
+        if (!World->LineTraceSingleByChannel(
+                OutHit,
+                TraceStart,
+                TraceEnd,
+                ECC_Visibility,
+                WeaponQueryParams))
+        {
+            return false;
+        }
+        if (IsSkyContact(OutHit))
+        {
+            OutHit = FHitResult();
+            return false;
+        }
+        return true;
     }
 
     // RF.exe sub_4D43E0 resolves world first, then compares every eligible
@@ -135,14 +153,16 @@ bool RedFactionWeaponTrace::TraceWeaponShot(
         }
     }
 
-    if (bHasNonCharacterHit)
-    {
-        OutHit = NonCharacterHit;
-    }
-    bool bHasBestHit = bHasNonCharacterHit;
+    // The sky ends the shot's reach but is never the thing that was hit.
     float BestTime = bHasNonCharacterHit
         ? NonCharacterHit.Time
         : 1.0f;
+    const bool bEndsInSky = bHasNonCharacterHit && IsSkyContact(NonCharacterHit);
+    bool bHasBestHit = bHasNonCharacterHit && !bEndsInSky;
+    if (bHasBestHit)
+    {
+        OutHit = NonCharacterHit;
+    }
 
     for (TActorIterator<ARedFactionBrowserCharacter> CharacterIterator(World);
          CharacterIterator;
@@ -168,7 +188,7 @@ bool RedFactionWeaponTrace::TraceWeaponShot(
             continue;
         }
 
-        if (!bHasBestHit || CharacterHit.Time < BestTime)
+        if ((!bHasBestHit && !bEndsInSky) || CharacterHit.Time < BestTime)
         {
             OutHit = CharacterHit;
             BestTime = CharacterHit.Time;

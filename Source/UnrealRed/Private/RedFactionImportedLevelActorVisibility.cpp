@@ -30,7 +30,7 @@ void ARedFactionImportedLevelActor::SetImportedCommonInactive(const int64 Uid, c
     if (!IsImportedProtectionCommonUid(Uid)) return;
     // Missing entity/clutter hosts are not fabricated from authored UIDs.
     if (ImportedLevel.Entities.ContainsByPredicate([Uid](const auto& E) { return E.EntityUid == Uid; }) &&
-        !ImportedEntityCommonObjects.Contains(Uid)) return;
+        !ImportedEntityCommonObjects.Contains(Uid) && !ImportedClutterCommonObjects.Contains(Uid)) return;
     if (ImportedLevel.Clutters.ContainsByPredicate([Uid](const auto& C) { return C.ClutterUid == Uid; }) &&
         !ImportedClutterCommonObjects.Contains(Uid)) return;
     if (ImportedLevel.Items.ContainsByPredicate([Uid](const auto& I) { return I.ItemUid == Uid; }) &&
@@ -38,6 +38,7 @@ void ARedFactionImportedLevelActor::SetImportedCommonInactive(const int64 Uid, c
             return IsValid(P) && !P->IsActorBeingDestroyed() && P->GetSourceItemUid() == Uid;
         })) return;
     MissionCommonInactiveOverrides.Add(Uid, bInactive);
+    if (auto* Body = FindPlacedBody(Uid)) Body->SetPlacedBodyInactive(bInactive);
     SetImportedActorInactive(ResolveRuntimeCharacterForImportedEntity(Uid), bInactive);
     for (ARedFactionImportedMeshActor* Clutter : SpawnedClutterActors)
         if (IsValid(Clutter) && Clutter->GetSourceClutterUid() == Uid) SetImportedActorInactive(Clutter, bInactive);
@@ -49,6 +50,7 @@ void ARedFactionImportedLevelActor::SetImportedCommonInactive(const int64 Uid, c
 bool ARedFactionImportedLevelActor::IsImportedCommonInactive(const int64 Uid) const
 {
     if (!IsImportedProtectionCommonUid(Uid)) return false;
+    if (const auto* Body = FindPlacedBody(Uid)) return Body->IsMissionInactive();
     if (const auto* Common = ImportedEntityCommonObjects.Find(Uid))
     {
         if (Common->LevelGeneration == GetImportedLevelGeneration() && Common->bSuspended)
@@ -122,8 +124,11 @@ void ARedFactionImportedLevelActor::UpdateImportedUnHide()
             [this, Generation](const int64 Uid)
             {
                 if (GetImportedLevelGeneration() != Generation || IsActorBeingDestroyed()) return true;
-                const auto* Source = ImportedLevel.Entities.FindByPredicate([Uid](const auto& E) { return E.EntityUid == Uid; });
+                // Security cameras have an entity record but no character.
+                const auto* Source = ImportedClutterCommonObjects.Contains(Uid) ? nullptr :
+                    ImportedLevel.Entities.FindByPredicate([Uid](const auto& E) { return E.EntityUid == Uid; });
                 auto* Character = Source ? ResolveRuntimeCharacterForImportedEntity(Uid) : nullptr;
+                if (Source && !Character) Character = FindPlacedBody(Uid);
                 if (Source && !Character)
                 {
                     // Streaming suspension retains a logical common object.
@@ -139,7 +144,7 @@ void ARedFactionImportedLevelActor::UpdateImportedUnHide()
                 if (Source && !Character) return true;
                 auto* Player = UGameplayStatics::GetPlayerCharacter(this, 0);
                 const bool bAdmitted = FRedFactionUnHideRuntime::CanReactivate(Player != nullptr, Source ? 0 : 1,
-                    Character ? Character->GetOriginalAIFriendlinessCode() : 0,
+                    !Character ? 0 : Character->IsPlacedByLevel() ? Source->FriendlinessCode : Character->GetOriginalAIFriendlinessCode(),
                     Source ? Source->ClassName : FString(),
                     []() { return false; }, // RF sequence owner is absent in the current standalone runtime.
                     [this, Player, Character]()

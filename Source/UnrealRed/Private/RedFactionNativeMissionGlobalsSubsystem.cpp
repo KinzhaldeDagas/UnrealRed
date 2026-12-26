@@ -411,6 +411,12 @@ bool URedFactionNativeMissionGlobalsSubsystem::TryReadNativeAlarm(const ARedFact
     if (!State || !State->IsCurrent(ImportedActor)) return false;
     OutActive = State->Values.bAlarm; return true;
 }
+bool URedFactionNativeMissionGlobalsSubsystem::SetNativeUndercover(const ARedFactionImportedLevelActor* ImportedActor, const bool bUndercover)
+{
+    if (!State || !State->IsCurrent(ImportedActor)) return false;
+    State->Values.bUndercover = bUndercover;
+    return true;
+}
 bool URedFactionNativeMissionGlobalsSubsystem::TryReadNativeUndercover(const ARedFactionImportedLevelActor* ImportedActor, bool& OutUndercover) const
 {
     OutUndercover = false;

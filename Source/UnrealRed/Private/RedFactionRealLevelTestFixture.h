@@ -63,6 +63,16 @@ namespace RedFactionRealLevelTest
         UGameplayStatics::FinishSpawningActor(Level, FTransform(DisplacedLevelLocation));
         return ImportDisplacedRetailLevel(Level, OutError, LevelFile) ? Level : nullptr;
     }
+
+    // Native weapon slots, idle timers and event ownership belong to a source
+    // entity that the published level knows and has bound to this body.
+    inline bool BindSourceEntity(ARedFactionImportedLevelActor* Level, ARedFactionBrowserCharacter* Body,
+        const FRedFactionLevelEntity& Source)
+    {
+        if (!Level || !Body) return false;
+        Level->ImportedLevel.Entities.Add(Source);
+        return Level->RegisterRuntimeCharacterForImportedEntity(Source.EntityUid, Body);
+    }
 }
 
 struct FRedFactionRealLevelFixture

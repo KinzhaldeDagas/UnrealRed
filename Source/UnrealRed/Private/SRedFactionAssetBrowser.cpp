@@ -250,7 +250,9 @@ void SRedFactionAssetBrowser::RefreshInstallRootFromSubsystem()
         return;
     }
 
-    const FString CurrentInstallRoot = OwnerController->GetCurrentInstallRoot();
+    FString CurrentInstallRoot = OwnerController->GetCurrentInstallRoot();
+    // Keeps a saved folder visible while its drive is missing.
+    if (CurrentInstallRoot.IsEmpty()) CurrentInstallRoot = OwnerController->GetSavedInstallRoot();
     if (!CurrentInstallRoot.IsEmpty())
     {
         InstallPathTextBox->SetText(FText::FromString(CurrentInstallRoot));
@@ -279,7 +281,14 @@ FReply SRedFactionAssetBrowser::HandleBrowseClicked()
             InstallPathTextBox->SetText(FText::FromString(PickedInstallRoot));
         }
 
-        SetStatusText(TEXT("Folder selected. Press Scan Assets to resolve the Data directory and index VPP archives."));
+        if (OwnerController->RememberInstallRoot(PickedInstallRoot, Error))
+        {
+            SetStatusText(TEXT("Folder selected and saved for the next start. Press Start to play, or Scan Assets to list its files."));
+        }
+        else
+        {
+            SetStatusText(Error);
+        }
     }
     else if (!Error.IsEmpty())
     {
@@ -418,6 +427,9 @@ FReply SRedFactionAssetBrowser::HandleStartClicked()
         SetStatusText(Error);
         return FReply::Handled();
     }
+    // A typed folder counts as chosen once it is started.
+    FString IgnoredError;
+    OwnerController->RememberInstallRoot(InstallRoot, IgnoredError);
     if (!OwnerController->StartRedFactionRuntime(Error))
     {
         SetStatusText(Error);
@@ -440,19 +452,28 @@ FReply SRedFactionAssetBrowser::HandleLoadSelectedLevelClicked()
         return FReply::Handled();
     }
 
+    if (bLoadingLevel) return FReply::Handled();
+    // The import blocks the game, so let the message reach the screen first.
+    bLoadingLevel = true;
+    SetStatusText(FString::Printf(TEXT("Loading %s, please wait..."), **SelectedLevelItem));
+    RegisterActiveTimer(0.1f, FWidgetActiveTimerDelegate::CreateSP(this, &SRedFactionAssetBrowser::LoadSelectedLevel));
+    return FReply::Handled();
+}
+
+EActiveTimerReturnType SRedFactionAssetBrowser::LoadSelectedLevel(double, float)
+{
+    bLoadingLevel = false;
+    if (!OwnerController.IsValid() || !SelectedLevelItem.IsValid()) return EActiveTimerReturnType::Stop;
+    const FString Level = *SelectedLevelItem;
     FString Error;
-    if (!OwnerController->LoadLevelPreview(*SelectedLevelItem, Error))
+    if (!OwnerController->OpenLevelFromBrowser(Level, Error))
     {
         SetStatusText(Error);
-        return FReply::Handled();
+        return EActiveTimerReturnType::Stop;
     }
-
-    SetStatusText(FString::Printf(TEXT("Loaded level preview: %s"), **SelectedLevelItem));
-    SetDetailsText(FString::Printf(
-        TEXT("Loaded level geometry for %s at world origin.\n\nThe default pawn was moved to a simple overview position so you can start orbiting around the import immediately."),
-        **SelectedLevelItem));
-
-    return FReply::Handled();
+    SetStatusText(FString::Printf(TEXT("Loaded level: %s"), *Level));
+    SetDetailsText(FString::Printf(TEXT("%s is running. Press K to pick another level."), *Level));
+    return EActiveTimerReturnType::Stop;
 }
 
 FReply SRedFactionAssetBrowser::HandleLoadSelectedMeshClicked()

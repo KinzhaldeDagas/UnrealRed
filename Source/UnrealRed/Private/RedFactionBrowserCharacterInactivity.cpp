@@ -41,6 +41,14 @@ void ARedFactionBrowserCharacter::SetActorHiddenInGame(const bool bNewHidden)
 {
     bRequestedActorHidden = bNewHidden;
     Super::SetActorHiddenInGame(bNewHidden || bMissionInactive);
+    // A body replaced by its corpse must not leave an invisible post behind.
+    const bool bReplacedByCorpse = bCombatDead && bDeathPresentationHidden && !bMultiplayerCorpsePresentation;
+    if (bReplacedByCorpse != bDeathCollisionRemoved && (bReplacedByCorpse || !bMultiplayerCorpsePresentation))
+    {
+        if (bReplacedByCorpse && !bRequestedActorCollision) return;
+        bDeathCollisionRemoved = bReplacedByCorpse;
+        SetCharacterCollisionEnabled(!bReplacedByCorpse);
+    }
 }
 
 void ARedFactionBrowserCharacter::SetCharacterCollisionEnabled(const bool bEnabled)

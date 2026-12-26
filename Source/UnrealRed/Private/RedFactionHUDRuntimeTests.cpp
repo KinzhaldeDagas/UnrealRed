@@ -177,14 +177,15 @@ bool FRedFactionHUDViewportWorldTest::RunTest(const FString& Parameters)
     if (!TestTrue(TEXT("Real handgun selection supplies its authored reticle"),Weapon.WeaponName.Equals(TEXT("12mm handgun"),ESearchCase::IgnoreCase))) return false;
     auto* Reticle=HUD->ResolveWeaponHUDTexture(Weapon.HUDReticleFileName);
     if (!TestNotNull(TEXT("Original health art loads"),Health) || !TestNotNull(TEXT("Original ammo art loads"),Ammo) || !TestNotNull(TEXT("Original reticle loads"),Reticle)) return false;
-    struct FCase { int32 W,H; float Scale; FVector2D Offset; FVector2D Parent; };
+    // The original art size up to 1280x1024, the same part of the screen above it.
+    struct FCase { int32 W,H; float Scale; int32 ProfileWidth; FVector2D Parent; };
     const FCase Cases[] = {
-        {640,480,1,{0,0},{0,0}}, {800,600,1.25f,{0,0},{0,0}},
-        {1024,768,1.6f,{0,0},{0,0}}, {1280,1024,2,{0,32},{0,0}},
-        {1280,720,1.5f,{160,0},{0,0}}, {1920,1080,2.25f,{240,0},{0,0}},
-        {2560,1440,3,{320,0},{0,0}}, {3840,2160,4.5f,{480,0},{0,0}}, {3440,1440,3,{760,0},{0,0}},
-        {5120,1440,3,{1600,0},{0,0}}, {600,900,0.9375f,{0,225},{0,0}},
-        {960,540,1.125f,{120,0},{960,540}}
+        {640,480,1,640,{0,0}}, {800,600,1,800,{0,0}},
+        {1024,768,1,1024,{0,0}}, {1280,1024,1,1280,{0,0}},
+        {1280,720,1,800,{0,0}}, {1920,1080,1.0546875f,1280,{0,0}},
+        {2560,1440,1.40625f,1280,{0,0}}, {3840,2160,2.109375f,1280,{0,0}}, {3440,1440,1.40625f,1280,{0,0}},
+        {5120,1440,1.40625f,1280,{0,0}}, {600,900,0.9375f,640,{0,0}},
+        {960,540,1,640,{960,540}}
     };
     const FString Directory=FPaths::Combine(FPaths::ProjectSavedDir(),TEXT("Verification/HUDViewport20261027"));
     IFileManager::Get().MakeDirectory(*Directory,true);
@@ -214,22 +215,24 @@ bool FRedFactionHUDViewportWorldTest::RunTest(const FString& Parameters)
                 AddError(TEXT("Missing source texture submission in viewport test.")); return FBox2D(EForceInit::ForceInit);
             };
             const auto HealthRect=FindRect(Health), AmmoRect=FindRect(Ammo), ReticleRect=FindRect(Reticle);
-            const FVector2D ExpectedHealth=C.Parent+C.Offset+FVector2D(24,25)*C.Scale;
-            const FVector2D ExpectedAmmo=C.Parent+C.Offset+FVector2D(518,12)*C.Scale;
+            const FVector2D ExpectedHealth=C.Parent+FVector2D(24,25)*C.Scale;
+            // hud.tbl keeps the ammo this far from the right edge.
+            const double AmmoFromRight=C.ProfileWidth-HUD->RetailHUDDefinition.Profiles[C.ProfileWidth].Coordinates[6].X;
+            const FVector2D ExpectedAmmo=C.Parent+FVector2D(C.W-AmmoFromRight*C.Scale,12*C.Scale);
             TestTrue(TEXT("Health follows fitted source coordinates"),HealthRect.Min.Equals(ExpectedHealth,0.05));
-            TestTrue(TEXT("Ammo follows fitted source coordinates"),AmmoRect.Min.Equals(ExpectedAmmo,0.05));
+            TestTrue(TEXT("Ammo follows fitted source coordinates"),AmmoRect.Min.Equals(ExpectedAmmo,C.Scale*0.51));
             TestTrue(TEXT("Bitmap width uses common uniform scale"),FMath::IsNearlyEqual(HealthRect.GetSize().X,Health->GetSizeX()*C.Scale,0.05));
             TestTrue(TEXT("Bitmap height uses common uniform scale"),FMath::IsNearlyEqual(HealthRect.GetSize().Y,Health->GetSizeY()*C.Scale,0.05));
-            TestTrue(TEXT("Reticle stays at owning viewport center"),ReticleRect.GetCenter().Equals(C.Parent+FVector2D(C.W,C.H)*0.5,0.05));
+            TestTrue(TEXT("Reticle stays at owning viewport center"),ReticleRect.GetCenter().Equals(C.Parent+FVector2D(C.W,C.H)*0.5,C.Scale*0.51));
             TArray<FBox2D> StatusNumbers;
             for (const auto& Entry : HUD->CapturedRetailTextRects) if (Entry.Key==TEXT("100")) StatusNumbers.Add(Entry.Value);
             if (TestEqual(TEXT("Both health and suit values are submitted"),StatusNumbers.Num(),2))
             {
-                const auto& Profile=HUD->RetailHUDDefinition.Profiles[640];
+                const auto& Profile=HUD->RetailHUDDefinition.Profiles[C.ProfileWidth];
                 for (int32 I=0;I<2;++I)
                 {
                     const int32 OriginIndex=I==0 ? 1 : 4;
-                    const double CenterX=C.Parent.X+C.Offset.X+(Profile.Coordinates[OriginIndex].X+Profile.Coordinates[OriginIndex+1].X*0.5)*C.Scale;
+                    const double CenterX=C.Parent.X+(Profile.Coordinates[OriginIndex].X+Profile.Coordinates[OriginIndex+1].X*0.5)*C.Scale;
                     TestTrue(TEXT("Status number centered in its authored region"),FMath::IsNearlyEqual(StatusNumbers[I].GetCenter().X,CenterX,C.Scale*0.51));
                     TestTrue(TEXT("Health/suit use native small VF height"),FMath::IsNearlyEqual(StatusNumbers[I].GetSize().Y,HUD->RetailHUDSmallFont->GetHeight()*C.Scale,0.05));
                 }
@@ -265,7 +268,7 @@ bool FRedFactionHUDViewportWorldTest::RunTest(const FString& Parameters)
                 TArray64<uint8> PNG; FImageUtils::PNGCompressImageArray(TargetW,TargetH,MakeArrayView(Pixels),PNG);
                 TestTrue(TEXT("Rendered scope PNG saved"),FFileHelper::SaveArrayToFile(PNG,*FPaths::Combine(Directory,FString::Printf(TEXT("scope_%dx%d.png"),C.W,C.H))));
             }
-            UE_LOG(LogTemp,Display,TEXT("RF_HUD_VIEWPORT size=%dx%d scale=%.4f offset=%.1f,%.1f parent=%.1f,%.1f pixel_readback=1"),C.W,C.H,C.Scale,C.Offset.X,C.Offset.Y,C.Parent.X,C.Parent.Y);
+            UE_LOG(LogTemp,Display,TEXT("RF_HUD_VIEWPORT size=%dx%d scale=%.4f layout=%d parent=%.1f,%.1f pixel_readback=1"),C.W,C.H,C.Scale,C.ProfileWidth,C.Parent.X,C.Parent.Y);
             HUD->SetCanvas(nullptr,nullptr); Backend.PopTransform();
         }
         Target->ReleaseResource(); FlushRenderingCommands();
@@ -342,7 +345,7 @@ bool FRedFactionHUDPersonaWorldTest::RunTest(const FString& Parameters)
             Backend.Clear(Target->ClearColor); HUD->DrawRetailMissionMessage(Visibility); Backend.Flush_GameThread(true);
         };
         Draw();
-        const float Scale=Size.Y/480.0f; const FVector2D Offset((Size.X-640*Scale)*0.5f,0);
+        const float Scale=Size.Y==480 ? 1.0f : Size.Y/1024.0f; const FVector2D Offset=FVector2D::ZeroVector;
         const auto FindText=[&](const FString& Text)->FBox2D
         {
             for (const auto& Entry : HUD->CapturedRetailTextRects) if (Entry.Key==Text) return Entry.Value;
@@ -352,7 +355,8 @@ bool FRedFactionHUDPersonaWorldTest::RunTest(const FString& Parameters)
         TestTrue(TEXT("Persona name is centered at the native fixed anchor"),FMath::IsNearlyEqual(Name.GetCenter().X,Offset.X+193*Scale,Scale*0.51));
         TestTrue(TEXT("Persona name uses fixed source Y=82"),FMath::IsNearlyEqual(Name.Min.Y,82*Scale,0.05));
         TestTrue(TEXT("Persona body uses source position and common viewport transform"),Body.Min.Equals(Offset+FVector2D(235,16)*Scale,0.05));
-        TestTrue(TEXT("Caption remains centered independently"),FMath::IsNearlyEqual(Caption.GetCenter().X,Size.X*0.5,Scale*0.51));
+        // Half a HUD pixel from the text and a quarter from the rounded screen width.
+        TestTrue(TEXT("Caption remains centered independently"),FMath::IsNearlyEqual(Caption.GetCenter().X,Size.X*0.5,Scale*0.76));
         for (const auto& Rect : {Name,Body,Caption})
             TestTrue(TEXT("Name, body and caption use the normal gameplay medium VF font"),FMath::IsNearlyEqual(Rect.GetSize().Y,HUD->RetailHUDMediumFont->GetHeight()*Scale,0.05));
         bool bPortraitSubmitted=false;

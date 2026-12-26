@@ -84,6 +84,8 @@ bool ARedFactionAIController::RequestUnrealCoverMove(const FVector& Destination,
     if (CoverMoveRevision != ExpectedRevision) { return HasNewerMovement(); }
     ClearUnrealInvestigation();
     if (CoverMoveRevision != ExpectedRevision) { return HasNewerMovement(); }
+    ClearUnrealSearch();
+    if (CoverMoveRevision != ExpectedRevision) { return HasNewerMovement(); }
     if (!IsLiveCoverPawn(this, Body) || AreUnrealMovementRequestsBlocked()) { return false; }
     if (GetCurrentMoveRequestID().IsValid())
     {

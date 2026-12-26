@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "RedFactionUnrealGeoPipeline.h"
 #include "RedFactionOriginalLightingMath.h"
+#include "RedFactionLevelEffects.h"
 #include "RedFactionImportTypes.generated.h"
 
 class UTexture2D;
@@ -1608,6 +1609,17 @@ struct FRedFactionClutterClassDefinition
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
     bool bIsScreen = false;
 
+    // Size of the picture on an is_screen object.
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
+    int32 ScreenWidth = 64;
+
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
+    int32 ScreenHeight = 64;
+
+    // The player can look through its camera.
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
+    bool bUsableMonitor = false;
+
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
     bool bHasAlpha = false;
 
@@ -1703,6 +1715,11 @@ struct FRedFactionGeometrySection
 
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
     bool bRfSurfaceRenderable = true;
+
+    // A drawn, non-liquid see-through face (grates, catwalks, fences). These are
+    // part of the world even when preview transparency is switched off.
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
+    bool bRfWorldSeeThrough = false;
 
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
     bool bShowSky = false;
@@ -2505,8 +2522,70 @@ enum class ERedFactionLevelEventKind : uint8
     UnHide,
     PushRegionState,
     IgniteEntity,
-    Alarm
+    Alarm,
+    // Applied by RedFactionImportedLevelActorMissionEvents.cpp. Keep this block
+    // contiguous: IsRedFactionMissionEffectKind tests the range.
+    PlaySound,
+    MusicStart,
+    MusicStop,
+    SlayObject,
+    ContinuousDamage,
+    Heal,
+    Armor,
+    Explode,
+    GiveItemToPlayer,
+    StripPlayerWeapons,
+    ItemPickupState,
+    ShakePlayer,
+    PlayVclip,
+    Teleport,
+    TeleportPlayer,
+    SetGravity,
+    BlackOutPlayer,
+    GotoPlayer,
+    Attack,
+    ShootOnce,
+    ShootAt,
+    LookAt,
+    FollowWaypoints,
+    EnableNavpoint,
+    CyclicTimer,
+    WhenCountdownReaches,
+    WhenCountdownOver,
+    WhenLifeReaches,
+    WhenArmorReaches,
+    WhenHit,
+    GoalCreate,
+    GoalSet,
+    MonitorState,
+    ForceMonitorUpdate,
+    ParticleState,
+    BoltState,
+    Cutscene,
+    WhenCutsceneOver,
+    WhenEnterVehicle,
+    WhenTryExitVehicle,
+    NeverLeaveVehicle,
+    Endgame,
+    ClearEndgameIfKilled,
+    AlarmSiren,
+    HeadlampState,
+    SetLiquidDepth,
+    TurnOffPhysics,
+    FireWeaponNoAnim,
+    GoUndercover,
+    MakeFly,
+    Detach,
+    SpawnObject,
+    DefuseNuke,
+    ActivateCapekShield,
+    GoalCheck
 };
+
+inline bool IsRedFactionMissionEffectKind(const ERedFactionLevelEventKind Kind)
+{
+    return Kind >= ERedFactionLevelEventKind::PlaySound && Kind <= ERedFactionLevelEventKind::GoalCheck;
+}
 
 USTRUCT(BlueprintType)
 struct FRedFactionLevelEvent
@@ -2617,6 +2696,17 @@ struct FRedFactionLevelEntity
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction|AI")
     int32 AlarmEventUid = INDEX_NONE;
 
+    // A security camera that alerts this guard.
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction|AI")
+    int32 AlertCameraUid = INDEX_NONE;
+
+    // How far a security camera turns from its placement. Positive is left.
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction|AI")
+    int32 SweepMinimumDegrees = 0;
+
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction|AI")
+    int32 SweepMaximumDegrees = 0;
+
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction|AI")
     bool bInitialReadyState = false;
 
@@ -2635,6 +2725,14 @@ struct FRedFactionLevelEntity
     // This is separate from ready/holstered state and from actor retirement.
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
     bool bInitialInactive = false;
+
+    // The route of the entity is run, not walked.
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
+    bool bRunsWaypoints = false;
+
+    // The mission is lost when this one dies.
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction|Mission")
+    bool bEndsGameIfKilled = false;
 
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
     FString WaypointListName;
@@ -2765,6 +2863,51 @@ struct FRedFactionLevelTargetMarker
 
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
     uint8 RawTailByte = 0;
+};
+
+/** A picture the level designer put on a wall or floor: signs, dirt, blood. */
+USTRUCT(BlueprintType)
+struct FRedFactionLevelDecal
+{
+    GENERATED_BODY()
+
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
+    int64 DecalUid = 0;
+
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
+    FString ClassName;
+
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
+    FVector Position = FVector::ZeroVector;
+
+    // Forward points into the surface that carries the picture.
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
+    FRedFactionOrientation Orientation;
+
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
+    FString ScriptName;
+
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
+    uint8 RawEditorByte = 0;
+
+    // Whole width, height and depth in centimetres.
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
+    FVector Size = FVector::ZeroVector;
+
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
+    FString TextureName;
+
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
+    int32 Alpha = 255;
+
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
+    bool bSelfIlluminated = false;
+
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
+    int32 Tiling = 0;
+
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
+    float Scale = 1.0f;
 };
 
 USTRUCT(BlueprintType)
@@ -3233,6 +3376,12 @@ struct FRedFactionLevelGeometry
 
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
     TArray<FRedFactionLevelTargetMarker> TargetMarkers;
+
+    // Emitters, bolts and cutscenes.
+    FRedFactionLevelEffects Effects;
+
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction")
+    TArray<FRedFactionLevelDecal> Decals;
 
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Red Faction|Movers")
     TArray<FRedFactionLevelMovingGroup> MovingGroups;

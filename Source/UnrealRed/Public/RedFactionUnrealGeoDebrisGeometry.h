@@ -58,4 +58,7 @@ UNREALRED_API bool ValidateRedFactionUnrealGeoDetachedSolidGeometry(
     FUnrealGeoValidatedDetachedSolid& OutGeometry,
     FString& OutError,
     bool bBuildCollisionGeometry = true,
-    double MinimumNormalWindingDot = 0.5);
+    double MinimumNormalWindingDot = 0.5,
+    // Set by callers that turn away a solid without a kernel point: splitting
+    // such a solid into hulls can take a minute, for nothing.
+    bool bOnlyWithKernel = false);

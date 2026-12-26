@@ -5,6 +5,7 @@
 #include "Engine/World.h"
 #include "GameFramework/GameStateBase.h"
 #include "ProceduralMeshComponent.h"
+#include "RedFactionGlassPhysics.h"
 #include "RedFactionGlassShardActor.h"
 #include "RedFactionMaterialPhysics.h"
 #include "RedFactionWeaponImpactDecalActor.h"
@@ -546,9 +547,8 @@ bool ARedFactionImportedLevelActor::ApplyGlassImpact(
     }
 
     int32 SectionIndex = INDEX_NONE;
-    HitComponent->GetMaterialFromCollisionFaceIndex(
-        ImpactResult.FaceIndex,
-        SectionIndex);
+    // Not the engine's face lookup, which also counts non-colliding sections.
+    ResolveImpactMeshSectionIndex(ImpactResult, SectionIndex);
     if (!ImportedMeshSections.IsValidIndex(SectionIndex) ||
         !IsRedFactionGlassTextureName(
             ImportedMeshSections[SectionIndex].TextureName))
@@ -891,6 +891,17 @@ int32 ARedFactionImportedLevelActor::ApplyGlassRadialDamage(
     return BrokenPaneCount;
 }
 
+void ARedFactionImportedLevelActor::MulticastStrikeGlassPieces_Implementation(
+    const FVector Start,
+    const FVector End,
+    const float ImpulseStrength)
+{
+    if (auto* Glass = URedFactionGlassPhysicsSubsystem::Find(this))
+    {
+        Glass->Shoot(Start, End, ImpulseStrength);
+    }
+}
+
 void ARedFactionImportedLevelActor::MulticastReactivateOriginalGlassShards_Implementation(
     const FVector WorldOrigin,
     const float RadiusCentimeters,
@@ -899,6 +910,10 @@ void ARedFactionImportedLevelActor::MulticastReactivateOriginalGlassShards_Imple
     if (GetNetMode() == NM_DedicatedServer)
     {
         return;
+    }
+    if (auto* Glass = URedFactionGlassPhysicsSubsystem::Find(this))
+    {
+        Glass->Blast(WorldOrigin, RadiusCentimeters, 3200.0f);
     }
     ARedFactionGlassShardActor::ReactivateOriginalShardsForRadialDamage(
         this,
@@ -1152,15 +1167,21 @@ bool ARedFactionImportedLevelActor::ApplyGlassBreakRecord(
         }
         else
         {
-            ARedFactionGlassShardActor::SpawnUnrealFragments(
-                this,
-                this,
-                RemovedGlassTriangles,
-                InOutRecord.WorldImpactPoint,
-                InOutRecord.WorldImpulseDirection,
-                InOutRecord.ImpulseStrength,
-                Bucket,
-                InOutRecord.Sequence);
+            auto* Glass = URedFactionGlassPhysicsSubsystem::Find(this);
+            if (!Glass || !Glass->BreakPane(this, RemovedGlassTriangles, InOutRecord.WorldImpactPoint,
+                    InOutRecord.WorldImpulseDirection, InOutRecord.ImpulseStrength,
+                    !InOutRecord.bUseDirectionalShardLaunch, Bucket, InOutRecord.Sequence))
+            {
+                ARedFactionGlassShardActor::SpawnUnrealFragments(
+                    this,
+                    this,
+                    RemovedGlassTriangles,
+                    InOutRecord.WorldImpactPoint,
+                    InOutRecord.WorldImpulseDirection,
+                    InOutRecord.ImpulseStrength,
+                    Bucket,
+                    InOutRecord.Sequence);
+            }
         }
     }
 

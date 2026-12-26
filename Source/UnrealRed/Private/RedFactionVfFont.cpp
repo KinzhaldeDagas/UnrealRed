@@ -495,6 +495,25 @@ FString FRedFactionVfFont::Wrap(const FString& Text, const float MaximumWidth) c
     return Result;
 }
 
+void FRedFactionVfFont::PaintLine(FSlateWindowElementList& OutDrawElements, const int32 LayerId,
+    const FGeometry& Geometry, FVector2f Origin, const FString& Line, const FLinearColor& Tint) const
+{
+    for (int32 Index = 0; Index < Line.Len(); ++Index)
+    {
+        const uint8 Character = ToRfCharacter(Line[Index]);
+        const uint8 NextCharacter = Index + 1 < Line.Len() ? ToRfCharacter(Line[Index + 1]) : 0;
+        const FRedFactionVfGlyph* Glyph = FindGlyph(Character);
+        const FSlateBrush* GlyphBrush = FindGlyphBrush(Character);
+        if (Glyph && GlyphBrush && Glyph->BitmapWidth > 0)
+        {
+            FSlateDrawElement::MakeBox(OutDrawElements, LayerId, Geometry.ToPaintGeometry(
+                FVector2f(Glyph->BitmapWidth, GetHeight()), FSlateLayoutTransform(Origin)),
+                GlyphBrush, ESlateDrawEffect::None, Tint);
+        }
+        Origin.X += GetAdvance(Character, NextCharacter);
+    }
+}
+
 void SRedFactionVfText::Construct(const FArguments& InArgs)
 {
     Font = InArgs._Font;

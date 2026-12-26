@@ -63,3 +63,6 @@ headless probe passed in 11.05 seconds, including native segment and geometry
 query regressions, live Original target/movement/damage, mode changes, and bot
 counts3→40→0→3. The test process exited normally. Evidence:
 `Saved/BuildLogs/NativeAcquisition_20261218/validation.json` and `runtime_excerpt.log`.
+
+Subsequent graph-query implementation and current remaining state/cache limits
+are documented in [Native avoidance graph execution](native_avoidance_graph.md).

@@ -153,6 +153,9 @@ struct FRedFactionMultiplayerHUDNotificationRow
     UPROPERTY() bool bVictimFemale = false;
     UPROPERTY() int64 SessionRevision = 0;
     UPROPERTY() int64 LevelGeneration = 0;
+    // The player who did it reads this instead.
+    UPROPERTY() FString ActorIdentity;
+    UPROPERTY() FString ActorText;
 
     FRedFactionMultiplayerHUDNotificationRow ResolveForViewer(const FString& ViewerIdentity) const;
 };
@@ -460,6 +463,10 @@ public:
         const ARedFactionMultiplayerPlayerState* VictimPlayer,
         const ARedFactionMultiplayerPlayerState* KillerPlayer,
         bool bRiotStickKill, bool bVictimFemale);
+    bool AddLocalMultiplayerFlagNotification(
+        const ARedFactionMultiplayerPlayerState* Player, const FString& PlayerText,
+        const FString& PrefixText, const FString& SuffixText,
+        ERedFactionMultiplayerHUDNotificationStyle Style);
     bool ClearRetailHUDNotifications();
     void BuildRetailHUDSnapshot(
         const ARedFactionMultiplayerPlayerState* LocalPlayerState,
