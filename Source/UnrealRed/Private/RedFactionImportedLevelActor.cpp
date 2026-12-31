@@ -36864,6 +36864,7 @@ void ARedFactionImportedLevelActor::Tick(const float DeltaSeconds)
     UpdateUnrealLiquidSurfaces();
     UpdateLevelOverlays();
     RefreshShadowShape();
+    RefreshBouncedLight();
     UpdatePendingUnrealGeoLightingRefresh();
     UpdatePendingUnrealGeoNavigationRefresh(DeltaSeconds);
     CapturePersistentUnrealGeoDebrisStates(DeltaSeconds);
@@ -36953,6 +36954,7 @@ void ARedFactionImportedLevelActor::Tick(const float DeltaSeconds)
 
 void ARedFactionImportedLevelActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+    ClearBouncedLight();
     StopImportedCutscene(false);
     DestroyImportedLevelEffects();
     // Unlike retained source geometry, loose runtime drops must not remain
@@ -43131,6 +43133,7 @@ bool ARedFactionImportedLevelActor::RebuildImportedMesh(
         ProceduralMeshComponent->UpdateBounds();
         ProceduralMeshComponent->InvalidateLumenSurfaceCache();
         QueueUnrealGeoLightingRefresh();
+        bBouncedLightShapeChanged = true;
         RebuildUnrealGeoSectionBounds();
         if (bBuildNavMeshOnImport && bCreateCollision)
         {
@@ -43220,6 +43223,7 @@ bool ARedFactionImportedLevelActor::RebuildImportedMeshSections(const TArray<int
         ProceduralMeshComponent->UpdateBounds();
         ProceduralMeshComponent->InvalidateLumenSurfaceCache();
         QueueUnrealGeoLightingRefresh();
+        bBouncedLightShapeChanged = true;
         UpdateUnrealGeoSectionBounds(SectionIndices);
         QueueUnrealGeoNavigationRefresh();
     }
@@ -45476,7 +45480,8 @@ void ARedFactionImportedLevelActor::ApplyImportedModernEnvironmentPresentationSt
     {
         FPostProcessSettings& Settings =
             ImportedEnvironmentPostProcessVolume->Settings;
-        Settings.IndirectLightingIntensity = State.IndirectLightingIntensity;
+        // Bounced light that was worked out is right as it is.
+        Settings.IndirectLightingIntensity = IsBouncedLightShown() ? 1.0f : State.IndirectLightingIntensity;
         Settings.AutoExposureBias = State.ExposureBias;
         Settings.LumenSkylightLeaking = State.SkylightLeaking;
         Settings.LumenSkylightLeakingTint = State.SkylightLeakingTint;

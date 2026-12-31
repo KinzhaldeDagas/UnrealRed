@@ -31,6 +31,8 @@ public:
         FString& OutError);
 #endif
 
+    static bool FindTextureMeanColor(UObject* WorldContextObject, const FString& TextureName, FLinearColor& OutColor);
+
     static bool LoadVirtualTexturePreview(
         UObject* WorldContextObject,
         const FString& TextureName,

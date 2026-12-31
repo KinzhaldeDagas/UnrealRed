@@ -32,6 +32,8 @@ struct FRedFactionMoverOccupancyState;
 class ARedFactionSkyActor;
 enum class ERedFactionSkyKind : uint8;
 class ARedFactionMovingGeometryActor;
+class FRedFactionBouncedLight;
+namespace RedFactionBouncedLight { struct FLamp; struct FLevelShape; }
 class FRedFactionOriginalAINavigationScene;
 class UProceduralMeshComponent;
 class UArrowComponent;
@@ -883,6 +885,15 @@ public:
     // True while imported geometry exists but its collision is still cooking.
     bool IsImportedCollisionCookPending() const;
     bool IsInsideJumpPad(const FVector& WorldPosition) const;
+
+    // Wanted, but still being worked out.
+    bool IsBouncedLightPending() const;
+#if !UE_BUILD_SHIPPING
+    bool SaveBouncedLight(const FString& Path) const;
+    // Switches a lamp and breaks walls in view, one after the other, and logs
+    // how frames and bounced light follow. Call every frame until true.
+    bool CheckBouncedLightChanges(const FTransform& Eye, const FString& PictureBase);
+#endif
 
     UFUNCTION(BlueprintPure, Category="Red Faction|Import")
     int64 GetImportedLevelGeneration() const
@@ -1948,6 +1959,15 @@ private:
     UPROPERTY(Transient)
     TObjectPtr<UProceduralMeshComponent> ShadowShapeMeshComponent;
     uint32 ShadowShapeFingerprint = 0;
+    // Light bounced off the walls, behind RF.BouncedLight.
+    void RefreshBouncedLight();
+    void ClearBouncedLight();
+    bool IsBouncedLightShown() const;
+    void GatherBouncedLightShape(RedFactionBouncedLight::FLevelShape& Scene);
+    bool GatherBouncedLightLamps(TArray<RedFactionBouncedLight::FLamp>& Lamps) const;
+    TSharedPtr<FRedFactionBouncedLight> BouncedLight;
+    bool bBouncedLightShapeChanged = false;
+    double NextBouncedLightLampCheck = 0.0;
     float ResolveUnrealLightFillPressure(int32 ViewRoomIndex, int32 LightCount) const;
     void RefreshOriginalRuntimeLightReceiversAfterGeometryMutation();
     void ClearOriginalDynamicLightMesh();

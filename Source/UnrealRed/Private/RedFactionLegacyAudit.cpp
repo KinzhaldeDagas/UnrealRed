@@ -42,12 +42,13 @@ namespace RedFactionLegacyAudit
     // -RFAuditSwitch= compares any other on/off console variable the same way.
     FString Switch = TEXT("r.LegacyPBR.Enable");
     float SwitchOn = 1.0f;
+    int32 BounceWaits = 0;
     // Exposure needs longer than materials do to follow a change.
     float SettleSeconds = 1.0f;
     // Off, on, on, off: slow drift such as heat cancels out.
     const bool Passes[] = {false, true, true, false};
 
-    enum class EStep { Wait, Load, Ready, Aim, Settle, Measure, Shot };
+    enum class EStep { Wait, Load, Ready, Aim, Settle, Measure, Shot, Change };
     EStep Step = EStep::Wait;
     int32 LevelIndex = 0, Pass = 0, View = 0, Frames = 0;
     double Since = 0.0;
@@ -259,6 +260,7 @@ namespace RedFactionLegacyAudit
         FFileHelper::SaveStringToFile(Text, *FString::Printf(TEXT("%s_%s.scene.json"), *Name, State));
         FFileHelper::SaveArrayToFile(TArrayView<const uint8>(reinterpret_cast<const uint8*>(Corners.GetData()), Corners.Num() * sizeof(FVector3f)),
             *FString::Printf(TEXT("%s_%s.triangles"), *Name, State));
+        if (const ARedFactionImportedLevelActor* Level = FindLevel(World)) Level->SaveBouncedLight(FString::Printf(TEXT("%s_%s.bounce"), *Name, State));
     }
 
     void Save()
@@ -408,10 +410,17 @@ namespace RedFactionLegacyAudit
             if (Player->GetViewTarget() != Camera.Get()) Player->SetViewTarget(Camera.Get());
             Camera->SetActorTransform(Views[View]);
             Samples.Reset();
+            BounceWaits = 0;
             Next(EStep::Settle);
             break;
         case EStep::Settle:
             if (GShaderCompilingManager && GShaderCompilingManager->IsCompiling() && Waited < 600.0) break;
+            if (const ARedFactionImportedLevelActor* Level = FindLevel(World); Level && Level->IsBouncedLightPending() && ++BounceWaits < 6000)
+            {
+                Since = FPlatformTime::Seconds();
+                Frames = 0;
+                break;
+            }
             // The first look at a place also adapts the exposure and fills histories.
             if (Waited < (View == 0 ? 2.0 : 1.0) * SettleSeconds || Frames < 30) break;
             Next(EStep::Measure);
@@ -441,6 +450,23 @@ namespace RedFactionLegacyAudit
             if (++View < Views.Num()) { Next(EStep::Aim); break; }
             View = 0;
             if (++Pass < UE_ARRAY_COUNT(Passes)) { Next(EStep::Aim); break; }
+            if (FParse::Param(FCommandLine::Get(), TEXT("RFAuditChanges")))
+            {
+                SetConsole(*Switch, SwitchOn);
+                Camera->SetActorTransform(Views[0]);
+                Next(EStep::Change);
+                break;
+            }
+            Next(EStep::Change);
+            [[fallthrough]];
+        case EStep::Change:
+            if (FParse::Param(FCommandLine::Get(), TEXT("RFAuditChanges")))
+            {
+                // -RFAuditChanges: what happens to bounced light, and to frames, in play.
+                ARedFactionImportedLevelActor* Level = FindLevel(World);
+                if (Waited < 3.0 || (Level && Level->IsBouncedLightPending())) break;
+                if (Level && !Level->CheckBouncedLightChanges(Views[0], Folder / FPaths::GetBaseFilename(Levels[LevelIndex]))) break;
+            }
             LevelReport->SetArrayField(TEXT("timings"), Timings);
             LevelRows.Add(MakeShared<FJsonValueObject>(LevelReport));
             Save();

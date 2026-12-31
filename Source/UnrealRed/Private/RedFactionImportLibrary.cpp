@@ -637,6 +637,23 @@ namespace
         Cutout
     };
 
+    // Linear, over the first frame.
+    FLinearColor MeanTextureColor(const FRedFactionDecodedTextureAsset& Texture)
+    {
+        if (Texture.Frames.IsEmpty() || Texture.Frames[0].Mips.IsEmpty() || Texture.Frames[0].Mips[0].BgraPixels.Num() < 4)
+        {
+            return FLinearColor(0.2f, 0.2f, 0.2f);
+        }
+        const TArray<uint8>& Pixels = Texture.Frames[0].Mips[0].BgraPixels;
+        double Sum[3] = {};
+        const int32 Count = Pixels.Num() / 4;
+        for (int32 Pixel = 0; Pixel < Count; ++Pixel)
+        {
+            for (int32 Channel = 0; Channel < 3; ++Channel) Sum[Channel] += FLinearColor::sRGBToLinearTable[Pixels[Pixel * 4 + Channel]];
+        }
+        return FLinearColor(Sum[2] / Count, Sum[1] / Count, Sum[0] / Count);
+    }
+
     ERedFactionTextureAlphaShape ClassifyTextureAlpha(const FRedFactionDecodedTextureAsset& Texture)
     {
         if (!Texture.bHasAlpha || Texture.Frames.IsEmpty() || Texture.Frames[0].Mips.IsEmpty())
@@ -1120,6 +1137,7 @@ namespace
         TMap<FString, TArray<TStrongObjectPtr<UTexture2D>>> TextureFramesByLogicalName;
         TMap<FString, bool> TextureAlphaByLogicalName;
         TMap<FString, ERedFactionTextureAlphaShape> TextureAlphaShapeByLogicalName;
+        TMap<FString, FLinearColor> TextureMeanColorByLogicalName;
         TMap<FString, float> TextureFramesPerSecondByLogicalName;
         // Hashes identify the exact mounted RF TGA/VBM bytes from which each
         // decoded source texture was created. A same-name mod replacement must
@@ -14589,6 +14607,9 @@ namespace
         Cache.TextureAlphaShapeByLogicalName.Add(
             NormalizeTextureFilename(OutResolvedLogicalName),
             ClassifyTextureAlpha(DecodedTexture));
+        Cache.TextureMeanColorByLogicalName.Add(
+            NormalizeTextureFilename(OutResolvedLogicalName),
+            MeanTextureColor(DecodedTexture));
         TouchPreviewTexture(Cache, OutResolvedLogicalName);
         PrunePreviewTextureCache(Cache, OutResolvedLogicalName);
         OutError.Reset();
@@ -35554,6 +35575,7 @@ void URedFactionImportLibrary::ResetRuntimePreviewCaches()
     Cache.TextureFramesByLogicalName.Empty();
     Cache.TextureAlphaByLogicalName.Empty();
     Cache.TextureAlphaShapeByLogicalName.Empty();
+    Cache.TextureMeanColorByLogicalName.Empty();
     Cache.TextureFramesPerSecondByLogicalName.Empty();
     Cache.TextureSourceSha256ByLogicalName.Empty();
     Cache.TextureEstimatedBytesByLogicalName.Empty();
@@ -35726,6 +35748,20 @@ bool URedFactionImportLibrary::LoadVirtualTexturePreview(
         bOutHasAlpha,
         OutResolvedLogicalName,
         OutError);
+}
+
+bool URedFactionImportLibrary::FindTextureMeanColor(
+    UObject* WorldContextObject,
+    const FString& TextureName,
+    FLinearColor& OutColor)
+{
+    UTexture2D* Texture = nullptr;
+    bool bHasAlpha = false;
+    FString ResolvedName, Error;
+    if (!ResolvePreviewTexture(WorldContextObject, TextureName, Texture, bHasAlpha, ResolvedName, Error)) return false;
+    const FLinearColor* Found = GetTexturePreviewCache().TextureMeanColorByLogicalName.Find(NormalizeTextureFilename(ResolvedName));
+    if (Found) OutColor = *Found;
+    return Found != nullptr;
 }
 
 bool URedFactionImportLibrary::LoadVirtualAnimatedTexturePreview(
