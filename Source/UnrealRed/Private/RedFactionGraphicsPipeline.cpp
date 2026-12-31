@@ -1,5 +1,6 @@
 #include "RedFactionGraphicsPipeline.h"
 #include "RedFactionSky.h"
+#include "RedFactionMuzzleBlast.h"
 #include "RedFactionUnrealAudio.h"
 #include "RedFactionSurfaceDetail.h"
 
@@ -562,6 +563,17 @@ void URedFactionGraphicsPipelineSubsystem::SetPBREnabled(const bool bEnabled)
     PBRChanged.Broadcast();
 }
 
+// Compares or switches off the reconstructed materials while a level is open.
+static TAutoConsoleVariable<int32> CVarLegacyPBREnable(TEXT("r.LegacyPBR.Enable"), 1,
+    TEXT("1 uses the library named by -LegacyPBRLibrary for the surfaces it covers, 0 the usual materials."),
+    FConsoleVariableDelegate::CreateLambda([](IConsoleVariable*)
+    {
+        for (const FWorldContext& Context : GEngine ? GEngine->GetWorldContexts() : TIndirectArray<FWorldContext>())
+            if (auto* Subsystem = Context.OwningGameInstance
+                    ? Context.OwningGameInstance->GetSubsystem<URedFactionGraphicsPipelineSubsystem>() : nullptr)
+                Subsystem->OnPBRChanged().Broadcast();
+    }));
+
 namespace RedFactionFrameRate
 {
     TAutoConsoleVariable<float> UnrealFrameRate(TEXT("RF.UnrealFrameRate"), 60.0f,
@@ -769,6 +781,7 @@ void URedFactionGraphicsPipelineSubsystem::Initialize(FSubsystemCollectionBase& 
     GRedFactionUnrealPBR = true;
     FRedFactionSky::ResetFromCommandLine();
     FRedFactionUnrealAudio::ResetFromCommandLine();
+    FRedFactionMuzzleBlast::ResetFromCommandLine();
     FString CommandLineDismemberment;
     FParse::Value(FCommandLine::Get(), TEXT("RFDismemberment="), CommandLineDismemberment);
     GRedFactionDismemberment = !CommandLineDismemberment.Equals(TEXT("Off"), ESearchCase::IgnoreCase);

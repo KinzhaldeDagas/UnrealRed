@@ -7,6 +7,8 @@
 #include "RedFactionDecodeV3cCommandlet.h"
 #include "RedFactionImportPBRMaterialsCommandlet.h"
 #include "RedFactionPBRMaterialLibrary.h"
+#include "LegacySurface.h"
+#include "RedFactionLegacyAudit.h"
 #include "RedFactionVppMountOrder.h"
 #include "RFStreamVirtualFilesAsyncAction.h"
 
@@ -1610,8 +1612,11 @@ namespace
         // Reverse reports are developer diagnostics, not an import prerequisite.
         // Automation must stay side-effect free so world-backed import tests cannot
         // overwrite or accumulate files in the checked-in retail capture corpus.
-        return !GIsAutomationTesting ||
-            FParse::Param(FCommandLine::Get(), TEXT("RFReverseCaptureDuringAutomation"));
+        if (GIsAutomationTesting)
+            return FParse::Param(FCommandLine::Get(), TEXT("RFReverseCaptureDuringAutomation"));
+        // A game loads meshes and animations while it is played, and waiting for
+        // the disk to store a report of each one stalled it for a tenth of a second.
+        return GIsEditor || IsRunningCommandlet() || FParse::Param(FCommandLine::Get(), TEXT("RFReverseCapture"));
 #else
         return FParse::Param(FCommandLine::Get(), TEXT("RFReverseCapture"));
 #endif
@@ -11086,6 +11091,9 @@ namespace
         Shape->ParameterName = TEXT("BloodShape");
         Shape->Texture = LoadObject<UTexture2D>(nullptr, TEXT("/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture"));
         Shape->SamplerType = SAMPLERTYPE_Color;
+        auto* Face = AddPreviewMaterialExpression<UMaterialExpressionVectorParameter>(Stain);
+        Face->ParameterName = TEXT("BloodFace");
+        Face->DefaultValue = FLinearColor(0.0f, 0.0f, 0.0f, 0.0f);
         // Blood spreads by lowering the depth from which it shows. X and Y are
         // the slope of its surface, Z its thickness, W how much it covers.
         auto* Film = AddMaterialCode(Stain, TEXT(
@@ -11101,9 +11109,15 @@ namespace
             "    Depth[i] = saturate((lerp(Texture.r, Texture.a, FromAlpha) - From) / max(Softness, 0.01));\n"
             "}\n"
             "float Cover = smoothstep(0.0, 0.18, Depth[0]) * lerp(0.80, 0.98, Depth[0]);\n"
+            // A puddle beside a wall must not be drawn up the wall in bars.
+            "float3 Across = cross(ddx(World), ddy(World));\n"
+            "float Facing = abs(dot(Across, Face)) / max(length(Across), 1e-6);\n"
+            "Cover *= lerp(1.0, smoothstep(0.35, 0.65, Facing), saturate(dot(Face, Face)));\n"
             "return float4((Depth[0] - Depth[1]) * 1.3, (Depth[0] - Depth[2]) * 1.3, Depth[0], Cover);"),
             CMOT_Float4,
             {{TEXT("Uv"), Uv}, {TEXT("Shape"), Shape},
+                {TEXT("World"), AddPreviewMaterialExpression<UMaterialExpressionWorldPosition>(Stain)},
+                {TEXT("Face"), Face},
                 {TEXT("Time"), AddPreviewMaterialExpression<UMaterialExpressionTime>(Stain)},
                 {TEXT("Birth"), Scalar(Stain, TEXT("BloodBirth"), 0.0f)},
                 {TEXT("SpreadSeconds"), Scalar(Stain, TEXT("BloodSpreadSeconds"), 0.1f)},
@@ -11122,8 +11136,8 @@ namespace
                 {TEXT("DrySeconds"), Scalar(Stain, TEXT("BloodDrySeconds"), 35.0f)},
                 {TEXT("Limit"), Scalar(Stain, TEXT("BloodDryLimit"), 1.0f)}});
         auto* Color = AddMaterialCode(Stain, TEXT(
-            "float3 Wet = lerp(float3(0.270, 0.009, 0.007), float3(0.095, 0.0025, 0.002), sqrt(Film.z));\n"
-            "float3 Old = lerp(float3(0.130, 0.014, 0.008), float3(0.050, 0.006, 0.004), Film.z);\n"
+            "float3 Wet = lerp(float3(0.200, 0.006, 0.005), float3(0.062, 0.0018, 0.0015), sqrt(Film.z));\n"
+            "float3 Old = lerp(float3(0.100, 0.012, 0.007), float3(0.034, 0.005, 0.003), Film.z);\n"
             "return lerp(Wet, Old, Dry);"),
             CMOT_Float3, {{TEXT("Film"), Film}, {TEXT("Dry"), Dryness}});
         auto* Normal = AddMaterialCode(Stain, TEXT("return normalize(float3(Film.xy, 1.0));"), CMOT_Float3, {{TEXT("Film"), Film}});
@@ -11147,7 +11161,7 @@ namespace
         if (!Drop) return false;
         Drop->bUsedWithInstancedStaticMeshes = true;
         auto* DropColor = AddPreviewMaterialExpression<UMaterialExpressionConstant3Vector>(Drop);
-        DropColor->Constant = FLinearColor(0.50f, 0.016f, 0.012f);
+        DropColor->Constant = FLinearColor(0.36f, 0.010f, 0.008f);
         Drop->GetEditorOnlyData()->BaseColor.Connect(0, DropColor);
         // Stands in for the baked light, which flying things do not receive.
         Drop->GetEditorOnlyData()->EmissiveColor.Connect(0,
@@ -11185,7 +11199,187 @@ namespace
         FleshOutputs->EmissiveColor.Connect(0, AddMaterialCode(Flesh, TEXT("return Layers.rgb * 0.07;"), CMOT_Float3, {{TEXT("Layers"), Layers}}));
         FleshOutputs->Roughness.Connect(0, AddMaterialCode(Flesh, TEXT("return Layers.a;"), CMOT_Float1, {{TEXT("Layers"), Layers}}));
         Flesh->PostEditChange();
-        return SavePreviewPipelineAsset(Flesh, OutError);
+        if (!SavePreviewPipelineAsset(Flesh, OutError)) return false;
+
+        // A hole in skin or cloth, raw at its edge, with blood soaking outwards.
+        UMaterial* Wound = BeginUnrealGoreMaterial(TEXT("M_RFUnrealWound"), OutError);
+        if (!Wound) return false;
+        Wound->BlendMode = BLEND_Masked;
+        Wound->OpacityMaskClipValue = 0.33f;
+        auto* WoundUv = AddPreviewMaterialExpression<UMaterialExpressionTextureCoordinate>(Wound);
+        auto* WoundShape = AddPreviewMaterialExpression<UMaterialExpressionTextureObjectParameter>(Wound);
+        WoundShape->ParameterName = TEXT("BloodShape");
+        WoundShape->Texture = Shape->Texture;
+        WoundShape->SamplerType = SAMPLERTYPE_Color;
+        auto* WoundBirth = Scalar(Wound, TEXT("BloodBirth"), 0.0f);
+        auto* WoundTime = AddPreviewMaterialExpression<UMaterialExpressionTime>(Wound);
+        auto* WoundFilm = AddMaterialCode(Wound, TEXT(
+            "float2 P = Uv - 0.5;\n"
+            "float A = atan2(P.y, P.x);\n"
+            "float R = length(P) / max(Hole, 0.01) * (1.0 + 0.16 * sin(A * 3.0 + Birth) + 0.10 * sin(A * 7.0 + Birth * 2.0));\n"
+            "float Age = max(Time - Birth, 0.0);\n"
+            "float Grown = 1.0 - exp(-Age / 3.5);\n"
+            "float Inside = step(max(abs(P.x), abs(P.y)), 0.5);\n"
+            "float Depth = Texture2DSample(Shape, ShapeSampler, saturate(Uv)).r * Inside;\n"
+            "float Film = saturate((Depth - lerp(0.72, 0.16, Grown)) / 0.35);\n"
+            "float Soaked = smoothstep(0.0, 0.10, Film);\n"
+            "return float4(R, Film, saturate(Age / 50.0), max(Soaked, step(R, 1.35)));"),
+            CMOT_Float4,
+            {{TEXT("Uv"), WoundUv}, {TEXT("Shape"), WoundShape}, {TEXT("Time"), WoundTime}, {TEXT("Birth"), WoundBirth},
+                {TEXT("Hole"), Scalar(Wound, TEXT("WoundHole"), 0.1f)}});
+        auto* WoundColor = AddMaterialCode(Wound, TEXT(
+            "float3 Wet = lerp(float3(0.185, 0.006, 0.005), float3(0.085, 0.0026, 0.0022), Film.y);\n"
+            "Wet = lerp(Wet, float3(0.065, 0.008, 0.005), Film.z * 0.8);\n"
+            "float3 Raw = float3(0.240, 0.022, 0.016);\n"
+            "float3 Deep = float3(0.012, 0.0008, 0.0007);\n"
+            "float3 C = lerp(Raw, Wet, smoothstep(0.95, 1.35, Film.x));\n"
+            "return lerp(Deep, C, smoothstep(0.45, 0.85, Film.x));"),
+            CMOT_Float3, {{TEXT("Film"), WoundFilm}});
+        UMaterialEditorOnlyData* WoundOutputs = Wound->GetEditorOnlyData();
+        WoundOutputs->BaseColor.Connect(0, WoundColor);
+        WoundOutputs->EmissiveColor.Connect(0, AddMaterialCode(Wound, TEXT("return Color * 0.07;"), CMOT_Float3, {{TEXT("Color"), WoundColor}}));
+        WoundOutputs->Roughness.Connect(0, AddMaterialCode(Wound, TEXT("return lerp(lerp(0.42, 0.18, Film.y), 0.72, Film.z);"), CMOT_Float1, {{TEXT("Film"), WoundFilm}}));
+        WoundOutputs->OpacityMask.Connect(0, AddMaterialCode(Wound, TEXT("return Film.w;"), CMOT_Float1, {{TEXT("Film"), WoundFilm}}));
+        Wound->PostEditChange();
+        if (!SavePreviewPipelineAsset(Wound, OutError)) return false;
+
+        // Fine spray too small to see as drops: a soft ball without an edge.
+        UMaterial* Mist = BeginUnrealGoreMaterial(TEXT("M_RFUnrealBloodMist"), OutError);
+        if (!Mist) return false;
+        Mist->BlendMode = BLEND_Translucent;
+        Mist->TranslucencyLightingMode = TLM_VolumetricNonDirectional;
+        Mist->bUsedWithInstancedStaticMeshes = true;
+        auto* MistFade = AddPreviewMaterialExpression<UMaterialExpressionPerInstanceCustomData>(Mist);
+        MistFade->DataIndex = 0;
+        MistFade->ConstDefaultValue = 0.0f;
+        auto* MistFadePixel = AddPreviewMaterialExpression<UMaterialExpressionVertexInterpolator>(Mist);
+        MistFadePixel->Input.Expression = MistFade;
+        auto* MistColor = AddPreviewMaterialExpression<UMaterialExpressionConstant3Vector>(Mist);
+        MistColor->Constant = FLinearColor(0.24f, 0.007f, 0.006f);
+        Mist->GetEditorOnlyData()->BaseColor.Connect(0, MistColor);
+        Mist->GetEditorOnlyData()->EmissiveColor.Connect(0,
+            AddMaterialCode(Mist, TEXT("return Color * 0.10;"), CMOT_Float3, {{TEXT("Color"), MistColor}}));
+        Mist->GetEditorOnlyData()->Opacity.Connect(0, AddMaterialCode(Mist, TEXT(
+            "float Facing = saturate(abs(dot(normalize(Normal), normalize(View))));\n"
+            "float3 P = World * 0.16;\n"
+            "float Clots = 0.5 + 0.5 * sin(P.x + 2.0 * sin(P.y * 1.3)) * sin(P.y + 2.0 * sin(P.z * 1.7)) * sin(P.z + 1.5 * sin(P.x * 1.1));\n"
+            "return pow(Facing, 3.0) * Fade * lerp(0.25, 0.70, Clots);"), CMOT_Float1,
+            {{TEXT("Normal"), AddPreviewMaterialExpression<UMaterialExpressionVertexNormalWS>(Mist)},
+                {TEXT("View"), AddPreviewMaterialExpression<UMaterialExpressionCameraVectorWS>(Mist)},
+                {TEXT("World"), AddPreviewMaterialExpression<UMaterialExpressionWorldPosition>(Mist)},
+                {TEXT("Fade"), MistFadePixel}}));
+        Mist->PostEditChange();
+        return SavePreviewPipelineAsset(Mist, OutError);
+    }
+
+    // Burning gas, sparks and smoke of guns in the Unreal look.
+    bool BuildUnrealMuzzleMaterialAssets(FString& OutError)
+    {
+        const auto Coordinates = [](UMaterial* Material, const int32 Index)
+        {
+            auto* Node = AddPreviewMaterialExpression<UMaterialExpressionTextureCoordinate>(Material);
+            Node->CoordinateIndex = Index;
+            return Node;
+        };
+        const auto VertexColor = [](UMaterial* Material, const int32 Output)
+        {
+            auto* Node = AddPreviewMaterialExpression<UMaterialExpressionVertexColor>(Material);
+            auto* Mask = AddPreviewMaterialExpression<UMaterialExpressionComponentMask>(Material);
+            Mask->Input.Connect(Output, Node);
+            Mask->R = true;
+            Mask->G = Mask->B = Output == 0;
+            Mask->A = false;
+            return Mask;
+        };
+        const TCHAR* Noise = TEXT(
+            "struct FNoise { float Hash(float2 p) { return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453); }\n"
+            "float At(float2 p) { float2 i = floor(p), f = frac(p); f = f * f * (3.0 - 2.0 * f);\n"
+            "return lerp(lerp(Hash(i), Hash(i + float2(1, 0)), f.x), lerp(Hash(i + float2(0, 1)), Hash(i + float2(1, 1)), f.x), f.y); }\n"
+            "float Sum(float2 p) { return At(p) * 0.55 + At(p * 2.1 + 7.3) * 0.3 + At(p * 4.3 + 1.7) * 0.15; } } N;\n");
+
+        UMaterial* Flame = BeginUnrealGoreMaterial(TEXT("M_RFUnrealMuzzleFire"), OutError);
+        if (!Flame) return false;
+        Flame->BlendMode = BLEND_Additive;
+        Flame->SetShadingModel(MSM_Unlit);
+        Flame->TwoSided = true;
+        Flame->bDisableDepthTest = false;
+        auto* Burning = AddMaterialCode(Flame, *(FString(Noise) + TEXT(
+            "float Fade = saturate(Opacity), Kind = Shape.x, Seed = Shape.y, Heat = 0.0;\n"
+            "if (Kind < 0.5) {\n"
+            // Seen along the barrel: uneven points around a white middle.
+            "  float2 P = UV * 2.0 - 1.0; float R = length(P); float A = atan2(P.y, P.x);\n"
+            "  float2 Round = float2(cos(A), sin(A));\n"
+            "  float Uneven = N.Sum(Round * 2.6 + Seed);\n"
+            "  float Point = pow(saturate(0.5 + 0.5 * cos(A * More.x + (Uneven - 0.5) * 2.2)), 2.2);\n"
+            "  float Reach = lerp(0.30, 0.96, Point * lerp(0.55, 1.0, N.At(Round * 1.7 + Seed * 1.3)));\n"
+            "  float Torn = N.Sum(P * 5.0 + Seed * 2.0);\n"
+            "  float Body = saturate(1.0 - R / max(Reach, 0.05));\n"
+            "  Heat = pow(Body, 1.35) * lerp(0.65, 1.35, Torn) + 0.9 * exp(-R * R * 26.0) + (More.y > 0.5 ? 0.10 * pow(saturate(1.0 - R), 2.0) : 0.22 * pow(saturate(1.0 - R), 1.6));\n"
+            "  Heat *= saturate((1.0 - R) * 8.0);\n"
+            "} else if (Kind < 1.5) {\n"
+            // Along the barrel: narrow at the muzzle, widest at a third, torn at the end.
+            "  float Along = 1.0 - UV.y, Off = abs(UV.x * 2.0 - 1.0);\n"
+            "  float Torn = N.Sum(float2(UV.x * 3.5, Along * 4.5) + Seed);\n"
+            "  float Wide = (0.22 + 0.62 * smoothstep(0.0, 0.34, Along)) * pow(saturate(1.0 - Along), 0.6);\n"
+            "  Wide *= lerp(1.0, 0.45 + 1.1 * Torn, smoothstep(0.1, 0.7, Along));\n"
+            "  float Body = saturate(1.0 - Off / max(Wide, 0.03));\n"
+            "  Heat = pow(Body, 1.2) * lerp(1.25, 0.35, Along) * lerp(0.75, 1.25, Torn);\n"
+            "  Heat *= saturate(Along * 14.0);\n"
+            "} else {\n"
+            "  float Off = UV.x * 2.0 - 1.0; Heat = saturate(1.0 - Off * Off) * smoothstep(0.0, 0.7, 1.0 - UV.y) * (More.y > 0.5 ? 1.1 : 1.5);\n"
+            "}\n"
+            "Heat *= Fade;\n"
+            // The tint of the weapon at the rim, white in the hottest part.
+            // A discharge is no fire: colder and harder.
+            "if (More.y > 0.5) return (Tint * Tint * smoothstep(0.0, 0.35, Heat) * 0.7 + Tint * float3(1.0, 0.92, 0.85) * smoothstep(0.25, 0.8, Heat) * 1.1 + lerp(Tint, 1.0, 0.75) * smoothstep(0.7, 1.3, Heat) * 2.2) * Brightness;\n"
+            "float3 Rim = Tint * Tint * Tint, Mid = Tint * float3(1.0, 0.80, 0.55);\n"
+            "float3 C = Rim * (Heat * 0.9 + 0.5 * smoothstep(0.08, 0.5, Heat)) + Mid * smoothstep(0.30, 0.95, Heat) * 0.65 + lerp(Tint, 1.0, 0.5) * smoothstep(0.75, 1.5, Heat) * 1.5;\n"
+            "return C * Brightness;")), CMOT_Float3,
+            {{TEXT("UV"), Coordinates(Flame, 0)}, {TEXT("Shape"), Coordinates(Flame, 1)}, {TEXT("More"), Coordinates(Flame, 2)},
+                {TEXT("Tint"), VertexColor(Flame, 0)}, {TEXT("Opacity"), VertexColor(Flame, 4)},
+                {TEXT("Brightness"), [Flame]
+                {
+                    auto* Node = AddPreviewMaterialExpression<UMaterialExpressionScalarParameter>(Flame);
+                    Node->ParameterName = TEXT("FlashBrightness");
+                    Node->DefaultValue = 1.0f;
+                    return Node;
+                }()}});
+        // A flash is as bright on screen in a dark room as in a light one.
+        auto* Adapted = AddPreviewMaterialExpression<UMaterialExpressionEyeAdaptationInverse>(Flame);
+        Adapted->LightValueInput.Expression = Burning;
+        auto* Always = AddPreviewMaterialExpression<UMaterialExpressionConstant>(Flame);
+        Always->R = 1.0f;
+        Adapted->AlphaInput.Expression = Always;
+        Flame->GetEditorOnlyData()->EmissiveColor.Connect(0, Adapted);
+        Flame->PostEditChange();
+        if (!SavePreviewPipelineAsset(Flame, OutError)) return false;
+
+        UMaterial* Smoke = BeginUnrealGoreMaterial(TEXT("M_RFUnrealGunSmoke"), OutError);
+        if (!Smoke) return false;
+        Smoke->BlendMode = BLEND_Translucent;
+        Smoke->SetShadingModel(MSM_DefaultLit);
+        Smoke->TranslucencyLightingMode = TLM_VolumetricNonDirectional;
+        Smoke->TwoSided = true;
+        auto* SmokeColor = AddPreviewMaterialExpression<UMaterialExpressionConstant3Vector>(Smoke);
+        SmokeColor->Constant = FLinearColor(0.46f, 0.45f, 0.43f);
+        Smoke->GetEditorOnlyData()->BaseColor.Connect(0, SmokeColor);
+        // Stands in for the baked light, which flying things do not receive.
+        Smoke->GetEditorOnlyData()->EmissiveColor.Connect(0,
+            AddMaterialCode(Smoke, TEXT("return Color * 0.17;"), CMOT_Float3, {{TEXT("Color"), SmokeColor}}));
+        Smoke->GetEditorOnlyData()->Opacity.Connect(0, AddMaterialCode(Smoke, *(FString(Noise) + TEXT(
+            "float2 P = UV * 2.0 - 1.0; float R = length(P), Age = More.x;\n"
+            "float2 Curl = float2(N.Sum(P * 1.6 + Shape.y + Age), N.Sum(P * 1.6 - Shape.y - Age)) - 0.5;\n"
+            "float Cloud = N.Sum(P * 2.1 + Curl * 1.8 + Shape.y * 3.0);\n"
+            "float Ball = pow(saturate(1.0 - R), 0.9);\n"
+            "float Body = saturate(Ball * 1.7 - (1.0 - Cloud) * lerp(0.55, 1.15, Age));\n"
+            "float Soft = More.y > 0.0 ? saturate((Behind - Depth) / max(More.y, 0.01)) : 1.0;\n"
+            "return Body * saturate(Opacity) * Soft;")), CMOT_Float1,
+            {{TEXT("UV"), Coordinates(Smoke, 0)}, {TEXT("Shape"), Coordinates(Smoke, 1)}, {TEXT("More"), Coordinates(Smoke, 2)},
+                {TEXT("Opacity"), VertexColor(Smoke, 4)},
+                {TEXT("Behind"), AddPreviewMaterialExpression<UMaterialExpressionSceneDepth>(Smoke)},
+                {TEXT("Depth"), AddPreviewMaterialExpression<UMaterialExpressionPixelDepth>(Smoke)}}));
+        Smoke->PostEditChange();
+        return SavePreviewPipelineAsset(Smoke, OutError);
     }
 
     UMaterial* BuildOriginalGammaRampMaterialAsset(FString& OutError)
@@ -11473,6 +11667,10 @@ namespace
             return false;
         }
         if (!BuildUnrealBloodMaterialAssets(OutError))
+        {
+            return false;
+        }
+        if (!BuildUnrealMuzzleMaterialAssets(OutError))
         {
             return false;
         }
@@ -16666,12 +16864,58 @@ namespace
             !bSelfIlluminationCurveCanIlluminate &&
             SourceMaterialState.SelfIlluminationStrength <= KINDA_SMALL_NUMBER;
         const bool bTakesSurfaceMaps = bMayTakeSurfaceMaps && !bUseMasked;
+        const bool bHasVertexColors = Section.VertexColors.Num() == Section.Positions.Num() && Section.VertexColors.Num() > 0;
+        const bool bUsesSurfaceShading = bHasVertexColors && Section.bUseVertexColorsAsSurfaceShading;
+        UTexture2D* SourceLightmapTexture = Section.SourceLightmapTexture.Get();
+        const bool bHasSourceLightmapTexture =
+            SourceLightmapTexture != nullptr &&
+            Section.UV1.Num() == Section.Positions.Num() &&
+            Section.UV1.Num() > 0 &&
+            !Section.bUseVertexColorsAsSurfaceShading &&
+            !Section.bUnrealGeoInteriorSurface &&
+            !Section.bUnrealGeoDebrisSurface;
+        const bool bUsesVertexLightmapFallback =
+            !bUseOriginalDynamicLightOverlay &&
+            !bUseOriginalNonWorldVertexLighting &&
+            bHasVertexColors &&
+            !bUsesSurfaceShading &&
+            !bHasSourceLightmapTexture;
+        const bool bUsesLightmapPreview =
+            bHasSourceLightmapTexture || bUsesVertexLightmapFallback;
+        // Only reviewed opaque, one-sided, static Unreal surfaces may opt in.
+        // Validate the active archive bytes before any replacement path changes Texture.
+        UMaterialInterface* LegacyParent = nullptr;
+        const TCHAR* const LegacyRefusal =
+            GraphicsPipeline != ERedFactionGraphicsPipeline::Unreal ? TEXT("original look") :
+            !URedFactionGraphicsPipelineSubsystem::IsPBREnabledFor(GraphicsPipeline) ? TEXT("PBR off") :
+            bUsingFallbackTexture ? TEXT("missing texture") :
+            bContainsSpecialWorldFace ? TEXT("sky, liquid or see-through") :
+            bUseMasked || bUseTranslucent || bUseAdditive ? TEXT("alpha") :
+            !bSourceIsSingleFrameTexture ? TEXT("animated") :
+            Section.bFullBright || !bTakesSurfaceMaps ? TEXT("self-lit or special material") :
+            bUseTwoSided || bDisableDepthTest ? TEXT("two-sided or no depth test") :
+            Section.bUnrealGeoInteriorSurface || Section.bUnrealGeoDebrisSurface ? TEXT("cut or debris") :
+            bUsesSurfaceShading ? TEXT("vertex shaded") :
+            bUsesVertexLightmapFallback ? TEXT("vertex lightmap") :
+            IsRedFactionLampTextureName(Section.TextureName) ? TEXT("lamp") :
+            IsRedFactionSandbagTextureName(ResolvedLogicalName) ? TEXT("sandbag shape") :
+            // The game sinks the joints of these floors and walls deeper than one picture suggests.
+            IsRedFactionTileTextureName(ResolvedLogicalName) ? TEXT("tile joints") : nullptr;
+        if (!LegacyRefusal)
+        {
+            if (const UTexture2D* Active = Cast<UTexture2D>(Texture))
+            {
+                LegacyParent = ULegacyLibrary::Resolve(ResolvedLogicalName,
+                    Cache.TextureSourceSha256ByLogicalName.FindRef(ResolvedLogicalName),
+                    FIntPoint(Active->GetSizeX(), Active->GetSizeY()), bHasSourceLightmapTexture);
+            }
+        }
         // Maps worked out from the picture itself fit it; generated ones do not.
         const bool bTileSurface = bTakesSurfaceMaps && IsRedFactionTileTextureName(ResolvedLogicalName);
         const ERedFactionWorldSurface WorldSurface = bMayTakeSurfaceMaps && !bTileSurface
             ? ClassifyRedFactionWorldSurface(ResolvedLogicalName)
             : ERedFactionWorldSurface::None;
-        if (bTakesSurfaceMaps && WorldSurface == ERedFactionWorldSurface::None)
+        if (!LegacyParent && bTakesSurfaceMaps && WorldSurface == ERedFactionWorldSurface::None)
         {
             FString StableMaterialsError;
             bUsingStableMaterialPbr = ResolveStableMaterialsTextureSet(
@@ -16732,7 +16976,11 @@ namespace
         }
         FRedFactionSurfaceDetailTextures SurfaceDetail;
         ERedFactionSurfaceDetailKind SurfaceDetailKind = ERedFactionSurfaceDetailKind::None;
-        if (bTileSurface &&
+        if (LegacyParent)
+        {
+            // It brings its own maps; building these would only take memory.
+        }
+        else if (bTileSurface &&
             StableMaterialTextureSet.AppearancePolicy == ERedFactionPBRAppearancePolicy::SourcePreserving)
         {
             SurfaceDetailKind = ERedFactionSurfaceDetailKind::Tile;
@@ -16772,24 +17020,6 @@ namespace
         {
             SurfaceDetailKind = ERedFactionSurfaceDetailKind::None;
         }
-        const bool bHasVertexColors = Section.VertexColors.Num() == Section.Positions.Num() && Section.VertexColors.Num() > 0;
-        const bool bUsesSurfaceShading = bHasVertexColors && Section.bUseVertexColorsAsSurfaceShading;
-        UTexture2D* SourceLightmapTexture = Section.SourceLightmapTexture.Get();
-        const bool bHasSourceLightmapTexture =
-            SourceLightmapTexture != nullptr &&
-            Section.UV1.Num() == Section.Positions.Num() &&
-            Section.UV1.Num() > 0 &&
-            !Section.bUseVertexColorsAsSurfaceShading &&
-            !Section.bUnrealGeoInteriorSurface &&
-            !Section.bUnrealGeoDebrisSurface;
-        const bool bUsesVertexLightmapFallback =
-            !bUseOriginalDynamicLightOverlay &&
-            !bUseOriginalNonWorldVertexLighting &&
-            bHasVertexColors &&
-            !bUsesSurfaceShading &&
-            !bHasSourceLightmapTexture;
-        const bool bUsesLightmapPreview =
-            bHasSourceLightmapTexture || bUsesVertexLightmapFallback;
         const TCHAR* ShadingMode = bUsingFallbackTexture
             ? TEXT("fallback")
             : (bUseOriginalNonWorldVertexLighting
@@ -16848,7 +17078,7 @@ namespace
                 StableMaterialTextureSet.SourceWidth,
                 StableMaterialTextureSet.SourceHeight)
             : FVector2D::UnitVector;
-        const FString StableMaterialsCacheIdentity = bUsingStableMaterialPbr
+        const FString StableMaterialsCacheIdentity = LegacyParent ? LegacyParent->GetPathName() : bUsingStableMaterialPbr
             ? FString::Printf(
                 TEXT("%s:spatial=%.3f:aspect=%.6f,%.6f"),
                 *StableMaterialTextureSet.CacheIdentity,
@@ -16978,7 +17208,11 @@ namespace
                 bUseTwoSided,
                 bDisableDepthTest,
                 bUseUnrealPhysicalGlass);
-        if (bUsingStableMaterialPbr &&
+        if (LegacyParent)
+        {
+            BaseMaterial = LegacyParent;
+        }
+        else if (bUsingStableMaterialPbr &&
             StableMaterialTextureSet.Material &&
             StableMaterialTextureSet.Material->Parent == BaseMaterial)
         {
@@ -17003,6 +17237,8 @@ namespace
         // Reflection/detail resolution below can load assets before the caller
         // receives this MID. Weak cache entries do not keep it alive during GC.
         TStrongObjectPtr<UMaterialInstanceDynamic> MaterialOwner(MaterialInstance);
+        NoteRedFactionLegacySurface(MaterialInstance, ResolvedLogicalName,
+            LegacyParent ? TEXT("bound") : LegacyRefusal ? LegacyRefusal : TEXT("not in library"));
 
         const FLinearColor PreviewTint = bUsingFallbackTexture
             ? FLinearColor(0.42f, 0.42f, 0.42f, 1.0f)
@@ -38257,7 +38493,7 @@ URedFactionBuildPreviewMaterialsCommandlet::URedFactionBuildPreviewMaterialsComm
     LogToConsole = true;
     ShowErrorCount = true;
     HelpDescription = TEXT("Builds the cooked Red Faction Original/Unreal runtime preview material templates.");
-    HelpUsage = TEXT("UnrealEditor <Project> -run=RedFactionBuildPreviewMaterials [-UnrealGlassOnly|-UnrealLiquidOnly|-UnrealBloodOnly|-UnrealSkyOnly|-PBRReliefOnly]");
+    HelpUsage = TEXT("UnrealEditor <Project> -run=RedFactionBuildPreviewMaterials [-UnrealGlassOnly|-UnrealLiquidOnly|-UnrealBloodOnly|-UnrealMuzzleOnly|-UnrealSkyOnly|-PBRReliefOnly]");
 }
 
 int32 URedFactionBuildPreviewMaterialsCommandlet::Main(const FString& Params)
@@ -38278,6 +38514,15 @@ int32 URedFactionBuildPreviewMaterialsCommandlet::Main(const FString& Params)
     if (FParse::Param(*Params, TEXT("UnrealBloodOnly")))
     {
         if (BuildUnrealBloodMaterialAssets(Error))
+        {
+            return 0;
+        }
+        UE_LOG(LogRedFactionImport, Error, TEXT("RedFactionBuildPreviewMaterialsCommandlet: %s"), *Error);
+        return 1;
+    }
+    if (FParse::Param(*Params, TEXT("UnrealMuzzleOnly")))
+    {
+        if (BuildUnrealMuzzleMaterialAssets(Error))
         {
             return 0;
         }

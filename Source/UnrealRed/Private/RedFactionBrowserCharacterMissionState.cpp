@@ -36,7 +36,8 @@ void ARedFactionBrowserCharacter::SitInVehicle(ARedFactionVehicleActor* Vehicle)
     SeatVehicle.Reset();
     ClearOriginalAIScriptedAnimationContext();
     if (EquippedWeaponMeshComponent) EquippedWeaponMeshComponent->SetHiddenInGame(false);
-    SetActorEnableCollision(true);
+    // Whoever died in the seat stays without the capsule of the living.
+    SetCharacterCollisionEnabled(!bDeathCollisionRemoved);
     if (const ARedFactionVehicleActor* Seat = Former.Get(); Seat && !Seat->IsTurret())
     {
         // Out through the door on the driver's side, or the other one.

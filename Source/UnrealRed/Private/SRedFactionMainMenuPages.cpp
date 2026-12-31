@@ -330,6 +330,7 @@ TArray<FRedFactionPageRow> SRedFactionMainMenu::BuildGamePage()
     struct FExtra { const TCHAR* Name; ESet Setting; };
     static const FExtra Extras[] = {{TEXT("Enemy AI"), ESet::AI}, {TEXT("Dismemberment"), ESet::Dismemberment},
         {TEXT("Glass physics"), ESet::GlassPhysics}, {TEXT("Unreal animation"), ESet::UnrealAnimation},
+        {TEXT("Muzzle flash"), ESet::MuzzleBlast},
         {TEXT("Real sky"), ESet::RealSky}, {TEXT("Clouds"), ESet::Clouds},
         {TEXT("Day and night"), ESet::DayCycle}, {TEXT("Unreal sound"), ESet::UnrealAudio},
         {TEXT("Damage in geo regions"), ESet::GeoRegionDamage}};

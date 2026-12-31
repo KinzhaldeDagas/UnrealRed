@@ -62,6 +62,9 @@ private:
 
 namespace
 {
+    // The message space on popup_top.
+    constexpr float ModalMessageWidth = 350.0f;
+    constexpr float ModalMessageHeight = 76.0f;
     constexpr int32 MenuHighlightEvent = 40;
     constexpr int32 MenuSelectEvent = 41;
     constexpr int32 PanelHighlightEvent = 42;
@@ -231,16 +234,22 @@ void SRedFactionMainMenu::Construct(const FArguments& InArgs)
                 ]
             ]
             + SOverlay::Slot()
+            [
+                // Keeps the mouse off the menu behind an open popup.
+                SNew(SBorder)
+                .BorderImage(FStyleDefaults::GetNoBrush())
+                .Visibility_Lambda([this]() { return bModalVisible ? EVisibility::Visible : EVisibility::Collapsed; })
+            ]
+            + SOverlay::Slot()
             .HAlign(HAlign_Left)
             .VAlign(VAlign_Top)
             [
                 SNew(SBox)
                 .WidthOverride(FRedFactionMainMenuModel::LogicalWidth)
                 .HeightOverride(FRedFactionMainMenuModel::LogicalHeight)
-                .RenderTransform(this, &SRedFactionMainMenu::GetLogicalScreenRenderTransform)
+                .RenderTransform(this, &SRedFactionMainMenu::GetUniformScreenRenderTransform)
                 .RenderTransformPivot(FVector2D::ZeroVector)
-                .HAlign(HAlign_Center)
-                .VAlign(VAlign_Center)
+                .Visibility(EVisibility::SelfHitTestInvisible)
                 [
                     BuildModalLayer()
                 ]
@@ -279,6 +288,9 @@ void SRedFactionMainMenu::ReleaseLoadedRuntimeResources()
     BarLeftBrush = FSlateBrush();
     BarRightBrush = FSlateBrush();
     TitleBrush = FSlateBrush();
+    PopupTopBrush = FSlateBrush();
+    PopupButtonsBrush = FSlateBrush();
+    PopupSelectedBrush = FSlateBrush();
     ButtonBrush = FSlateBrush();
     ButtonMoreBrush = FSlateBrush();
     SelectedButtonBrush = FSlateBrush();
@@ -327,6 +339,9 @@ bool SRedFactionMainMenu::InitializeMenuFromSelectedInstall(FString& OutError)
         !LoadTextureBrush(TEXT("bar_left.tga"), BarLeftBrush, OutError) ||
         !LoadTextureBrush(TEXT("bar_right.tga"), BarRightBrush, OutError) ||
         !LoadTextureBrush(TEXT("main_title.tga"), TitleBrush, OutError) ||
+        !LoadTextureBrush(TEXT("popup_top.tga"), PopupTopBrush, OutError) ||
+        !LoadTextureBrush(TEXT("popup_buttons.tga"), PopupButtonsBrush, OutError) ||
+        !LoadGlowBrush(TEXT("popup_button_select.tga"), PopupSelectedBrush, OutError) ||
         !LoadTextureBrush(TEXT("button.tga"), ButtonBrush, OutError) ||
         !LoadGlowBrush(TEXT("button_selected.tga"), SelectedButtonBrush, OutError) ||
         !LoadGlowBrush(TEXT("lit_button_selected.tga"), LitButtonSelectedBrush, OutError))
@@ -830,13 +845,17 @@ TSharedRef<SWidget> SRedFactionMainMenu::BuildMainMenuLayer()
     [
         SNew(SImage).Image(&BarLeftBrush)
     ];
+    // The title runs behind the right bar.
+    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Alignment(FVector2D::ZeroVector).Offset_Lambda([this]()
+    {
+        return FRedFactionMainMenuModel::GetTitleOffset(GetCachedGeometry().GetLocalSize(), TitleBrush.ImageSize);
+    })
+    [
+        SNew(SImage).Image(&TitleBrush)
+    ];
     Canvas->AddSlot().Anchors(FAnchors(1, 0)).Alignment(FVector2D(1, 0)).Offset(FMargin(0, 0, 64, 480))
     [
         SNew(SImage).Image(&BarRightBrush)
-    ];
-    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Alignment(FVector2D::ZeroVector).Offset(FMargin(0, 58, 640, 120))
-    [
-        SNew(SImage).Image(&TitleBrush)
     ];
     for (int32 Index = 0; Index < static_cast<int32>(ERedFactionMainMenuEntry::Count); ++Index)
     {
@@ -1197,78 +1216,101 @@ TSharedRef<SWidget> SRedFactionMainMenu::BuildPanelButton(const int32 EntryIndex
 
 TSharedRef<SWidget> SRedFactionMainMenu::BuildModalLayer()
 {
-    return SNew(SBorder)
-        .Visibility_Lambda([this]() { return bModalVisible ? EVisibility::Visible : EVisibility::Collapsed; })
-        .BorderImage(FAppStyle::GetBrush("Brushes.Panel"))
-        .BorderBackgroundColor(FLinearColor(0.02f, 0.02f, 0.02f, 0.96f))
-        .Padding(24.0f)
+    using FModel = FRedFactionMainMenuModel;
+    TSharedRef<SConstraintCanvas> Canvas = SNew(SConstraintCanvas)
+        .Visibility_Lambda([this]() { return bModalVisible ? EVisibility::SelfHitTestInvisible : EVisibility::Collapsed; });
+    // Half-dark behind the button places, which are holes in the picture.
+    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Alignment(FVector2D::ZeroVector).Offset_Lambda([this]()
+    {
+        return FMargin(FModel::PopupX + 10.0f, FModel::GetPopupButtonsY(ModalChoiceLabels.Num()) + 10.0f,
+            PopupButtonsBrush.ImageSize.X - 20.0f, PopupButtonsBrush.ImageSize.Y - 20.0f);
+    })
+    [
+        SNew(SImage)
+        .Image(FAppStyle::GetBrush("WhiteBrush"))
+        .ColorAndOpacity(FLinearColor(0.0f, 0.0f, 0.0f, 128.0f / 255.0f))
+    ];
+    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Alignment(FVector2D::ZeroVector).Offset_Lambda([this]()
+    {
+        return FMargin(FModel::PopupX, FModel::GetPopupButtonsY(ModalChoiceLabels.Num()),
+            PopupButtonsBrush.ImageSize.X, PopupButtonsBrush.ImageSize.Y);
+    })
+    [
+        SNew(SImage).Image(&PopupButtonsBrush)
+    ];
+    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Alignment(FVector2D::ZeroVector).Offset_Lambda([this]()
+    {
+        return FMargin(FModel::PopupX, FModel::PopupY, PopupTopBrush.ImageSize.X, PopupTopBrush.ImageSize.Y);
+    })
+    [
+        SNew(SImage).Image(&PopupTopBrush)
+    ];
+    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Alignment(FVector2D::ZeroVector)
+        .Offset(FMargin(FModel::PopupX + 20.0f, FModel::PopupY + 8.0f, 350.0f, 20.0f))
+    [
+        SNew(SRedFactionVfText)
+        .Font_Lambda([this]() { return MediumFont; })
+        .Text_Lambda([this]() { return FText::FromString(ModalTitle); })
+        .ColorAndOpacity(FLinearColor::Black)
+    ];
+    Canvas->AddSlot().Anchors(FAnchors(0, 0)).Alignment(FVector2D::ZeroVector)
+        .Offset(FMargin(FModel::PopupX + 20.0f, FModel::PopupY + 40.0f, ModalMessageWidth, ModalMessageHeight))
+    [
+        SNew(SRedFactionVfText)
+        .Font(this, &SRedFactionMainMenu::GetModalMessageFont)
+        .Text_Lambda([this]() { return FText::FromString(ModalMessage); })
+        .ColorAndOpacity(FLinearColor::Black)
+        .WrapWidth(ModalMessageWidth)
+    ];
+    for (int32 Index = 0; Index < 4; ++Index)
+    {
+        Canvas->AddSlot().Anchors(FAnchors(0, 0)).Alignment(FVector2D::ZeroVector).Offset_Lambda([this, Index]()
+        {
+            return FMargin(FModel::PopupX + FModel::PopupChoiceX,
+                FModel::GetPopupButtonsY(ModalChoiceLabels.Num()) + FModel::GetPopupChoiceY(Index),
+                PopupSelectedBrush.ImageSize.X, PopupSelectedBrush.ImageSize.Y);
+        })
         [
-            SNew(SBox).WidthOverride(520.0f)
+            BuildModalChoice(Index)
+        ];
+    }
+    return Canvas;
+}
+
+TSharedRef<SWidget> SRedFactionMainMenu::BuildModalChoice(const int32 ChoiceIndex)
+{
+    return SNew(SButton)
+        .ButtonStyle(FAppStyle::Get(), "NoBorder")
+        .ContentPadding(0.0f)
+        .HAlign(HAlign_Fill)
+        .VAlign(VAlign_Fill)
+        .Visibility(this, &SRedFactionMainMenu::GetModalChoiceVisibility, ChoiceIndex)
+        .OnClicked(this, &SRedFactionMainMenu::HandleModalChoiceClicked, ChoiceIndex)
+        .OnHovered(this, &SRedFactionMainMenu::HandleModalChoiceHovered, ChoiceIndex)
+        [
+            SNew(SOverlay)
+            + SOverlay::Slot()
             [
-                SNew(SVerticalBox)
-                + SVerticalBox::Slot().AutoHeight()
-                [
-                    SNew(SRedFactionVfText)
-                    .Font_Lambda([this]() { return MediumFont; })
-                    .Text_Lambda([this]() { return FText::FromString(ModalTitle); })
-                    .ColorAndOpacity(FLinearColor::White)
-                ]
-                + SVerticalBox::Slot().AutoHeight().Padding(0, 16)
-                [
-                    SNew(SBox).WidthOverride(472.0f)
-                    [
-                        SNew(SRedFactionVfText)
-                        .Font_Lambda([this]() { return MediumFont; })
-                        .Text_Lambda([this]() { return FText::FromString(ModalMessage); })
-                        .ColorAndOpacity(FLinearColor::White)
-                        .WrapWidth(472.0f)
-                    ]
-                ]
-                + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
-                [
-                    SNew(SHorizontalBox)
-                    + SHorizontalBox::Slot().AutoWidth().Padding(4)
-                    [
-                        SNew(SButton)
-                        .ContentPadding(FMargin(12.0f, 6.0f))
-                        .Visibility(this, &SRedFactionMainMenu::GetModalChoiceVisibility, 0)
-                        .OnClicked(this, &SRedFactionMainMenu::HandleModalChoiceClicked, 0)
-                        [
-                            SNew(SRedFactionVfText)
-                            .Font_Lambda([this]() { return MediumFont; })
-                            .Text(this, &SRedFactionMainMenu::GetModalChoiceText, 0)
-                            .ColorAndOpacity(this, &SRedFactionMainMenu::GetModalChoiceTextColor, 0)
-                        ]
-                    ]
-                    + SHorizontalBox::Slot().AutoWidth().Padding(4)
-                    [
-                        SNew(SButton)
-                        .ContentPadding(FMargin(12.0f, 6.0f))
-                        .Visibility(this, &SRedFactionMainMenu::GetModalChoiceVisibility, 1)
-                        .OnClicked(this, &SRedFactionMainMenu::HandleModalChoiceClicked, 1)
-                        [
-                            SNew(SRedFactionVfText)
-                            .Font_Lambda([this]() { return MediumFont; })
-                            .Text(this, &SRedFactionMainMenu::GetModalChoiceText, 1)
-                            .ColorAndOpacity(this, &SRedFactionMainMenu::GetModalChoiceTextColor, 1)
-                        ]
-                    ]
-                    + SHorizontalBox::Slot().AutoWidth().Padding(4)
-                    [
-                        SNew(SButton)
-                        .ContentPadding(FMargin(12.0f, 6.0f))
-                        .Visibility(this, &SRedFactionMainMenu::GetModalChoiceVisibility, 2)
-                        .OnClicked(this, &SRedFactionMainMenu::HandleModalChoiceClicked, 2)
-                        [
-                            SNew(SRedFactionVfText)
-                            .Font_Lambda([this]() { return MediumFont; })
-                            .Text(this, &SRedFactionMainMenu::GetModalChoiceText, 2)
-                            .ColorAndOpacity(this, &SRedFactionMainMenu::GetModalChoiceTextColor, 2)
-                        ]
-                    ]
-                ]
+                SNew(SImage)
+                .Image(&PopupSelectedBrush)
+                .Visibility_Lambda([this, ChoiceIndex]() { return SelectedModalChoice == ChoiceIndex ? EVisibility::Visible : EVisibility::Hidden; })
+            ]
+            + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center)
+            [
+                SNew(SRedFactionVfText)
+                .Font_Lambda([this]() { return MediumFont; })
+                .Text(this, &SRedFactionMainMenu::GetModalChoiceText, ChoiceIndex)
+                .ColorAndOpacity(this, &SRedFactionMainMenu::GetModalChoiceTextColor, ChoiceIndex)
             ]
         ];
+}
+
+TSharedPtr<FRedFactionVfFont> SRedFactionMainMenu::GetModalMessageFont() const
+{
+    // Some of our own messages are longer than the three lines of RF.exe.
+    const bool bFits = !MediumFont.IsValid() ||
+        MediumFont->Measure(MediumFont->Wrap(ModalMessage, ModalMessageWidth)).Y <= ModalMessageHeight;
+    return bFits ? MediumFont : SmallFont;
 }
 
 void SRedFactionMainMenu::ShowMoviePlayback()
@@ -1348,6 +1390,19 @@ TOptional<FSlateRenderTransform> SRedFactionMainMenu::GetLogicalScreenRenderTran
     return FSlateRenderTransform(FScale2D(FVector2f(
         static_cast<float>(DisplayScale.X),
         static_cast<float>(DisplayScale.Y))));
+}
+
+TOptional<FSlateRenderTransform> SRedFactionMainMenu::GetUniformScreenRenderTransform() const
+{
+    const FVector2D ScreenSize = GetCachedGeometry().GetLocalSize();
+    if (ScreenSize.X <= 0.0f || ScreenSize.Y <= 0.0f)
+    {
+        return FSlateRenderTransform();
+    }
+    const float Scale = FRedFactionMainMenuModel::GetUniformDisplayScale(ScreenSize);
+    return FSlateRenderTransform(Scale, FVector2f(
+        (static_cast<float>(ScreenSize.X) - FRedFactionMainMenuModel::LogicalWidth * Scale) * 0.5f,
+        (static_cast<float>(ScreenSize.Y) - FRedFactionMainMenuModel::LogicalHeight * Scale) * 0.5f));
 }
 
 void SRedFactionMainMenu::RefreshSessionState()
@@ -1518,7 +1573,7 @@ void SRedFactionMainMenu::ProcessInputEvent(const uint16 Event)
         {
             HandleModalChoiceClicked(SelectedModalChoice);
         }
-        // The choices stand side by side, the first one on the left.
+        // The choices stand on top of each other, the first one at the bottom.
         else if (Event == RightInputEvent)
         {
             SelectedModalChoice = (SelectedModalChoice + 1) % FMath::Max(ModalChoiceActions.Num(), 1);
@@ -1996,6 +2051,15 @@ FReply SRedFactionMainMenu::HandleModalChoiceClicked(const int32 ChoiceIndex)
         Action();
     }
     return FReply::Handled();
+}
+
+void SRedFactionMainMenu::HandleModalChoiceHovered(const int32 ChoiceIndex)
+{
+    if (ModalChoiceActions.IsValidIndex(ChoiceIndex) && SelectedModalChoice != ChoiceIndex)
+    {
+        SelectedModalChoice = ChoiceIndex;
+        PlaySoundEvent(PanelHighlightEvent);
+    }
 }
 
 EVisibility SRedFactionMainMenu::GetEntryVisibility(const int32 EntryIndex) const

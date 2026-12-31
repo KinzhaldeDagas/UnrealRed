@@ -7,6 +7,7 @@
 #include "Navigation/PathFollowingComponent.h"
 #include "NavMesh/RecastNavMesh.h"
 #include "GameFramework/CharacterMovementComponent.h"
+#include "RedFactionAutonomy.h"
 #include "RedFactionBrowserCharacter.h"
 #include "RedFactionCaptureTheFlag.h"
 #include "RedFactionImportedLevelActor.h"
@@ -123,8 +124,14 @@ bool ARedFactionAIController::ChooseUnrealPatrolPoint(
                 Candidate.NearestPeerDistanceCentimeters, static_cast<float>(FVector::Dist(Place.Location, Peer)));
         }
     }
-    const int32 Goal = FRedFactionAltAIPatrolSelection::Select(
-        Candidates, bGuards ? GuardWalk : RoamWalk, MaximumWalk).StableIdentifier;
+    // First what the character remembers, then the general rules for a walk.
+    auto* Autonomy = URedFactionAutonomySubsystem::Find(this);
+    int32 Goal = Autonomy ? Autonomy->Choose(*this, *Grid, Feet, Candidates) : INDEX_NONE;
+    if (Goal == INDEX_NONE)
+    {
+        Goal = FRedFactionAltAIPatrolSelection::Select(
+            Candidates, bGuards ? GuardWalk : RoamWalk, MaximumWalk).StableIdentifier;
+    }
     if (Goal == INDEX_NONE) return false;
 
     if (PatrolVisits.Num() > 4000)

@@ -256,7 +256,7 @@ bool ARedFactionMovingGeometryActor::CaptureNativeShapeSweepFramesRF(
         Value.CommonFlags = Solid.NativeCommonFlags124; Value.CommonFlagsKnownMask = Solid.NativeCommonFlags124KnownMask;
         //48A2B0 calls4B7E00(type9,flags0):40000 starts clear. Mission
         //inactive4000 and UE collision/hidden state are separate predicates.
-        if (Solid.Contributors.IsEmpty() && Pose.Equals(Solid.AuthoredPose, 0.0) && Solid.NativeAuthoredBasisRF.Num() == 9)
+        if (Solid.Contributors.IsEmpty() && Solid.NativeComposedPose.Equals(Solid.AuthoredPose, 0.0) && Solid.NativeAuthoredBasisRF.Num() == 9)
         {
             const auto& B = Solid.NativeAuthoredBasisRF;
             Value.CurrentPosition = Solid.NativeAuthoredPositionRF;
@@ -557,7 +557,8 @@ bool ARedFactionMovingGeometryActor::Initialize(const FRedFactionLevelGeometry& 
         ApplySolidLightingChannels(Solid, Pipeline);
         Solid.Mesh->SetMobility(EComponentMobility::Movable);
         Solid.Mesh->SetRelativeTransform(Pose);
-        Solid.NativePickupPose = Pose;
+        Solid.NativeComposedPose = Pose;
+        Solid.NativePickupPose = Solid.Mesh->GetRelativeTransform();
         //519E60 leaves the empty-source sphere untouched. Its constructor's
         //empty metadata owner is not represented; do not invent zero bounds.
         if (Solid.NativePickupScene.IsValid() && !Solid.NativePickupScene->Vertices.IsEmpty() &&
@@ -792,20 +793,21 @@ bool ARedFactionMovingGeometryActor::ApplyPoses(float DeltaSeconds, FString& Out
         // Movable query/physics triangle meshes are kinematic. Preserve the
         // source surfaces instead of replacing lifts/doors with simple boxes.
         auto& Solid = Solids[Index];
-        if (Solid.bNativePickupBoundsReady && !Solid.NativePickupPose.Equals(Poses[Index], 0.0))
+        if (Solid.bNativePickupBoundsReady && !Solid.NativeComposedPose.Equals(Poses[Index], 0.0))
         {
             //48B500 creates swept common bounds from E4/F0, then expands by
             //the native source radius. Prior/current UE poses are the explicit
             //host physics-phase adapter; no mesh bounds or triangle AABB.
             RedFactionMovingNativePickupPrivate::BuildCommonBounds(
-                RedFactionMovingNativePickupPrivate::RawPoint(Solid.NativePickupPose.GetLocation()),
+                RedFactionMovingNativePickupPrivate::RawPoint(Solid.NativeComposedPose.GetLocation()),
                 RedFactionMovingNativePickupPrivate::RawPoint(Poses[Index].GetLocation()),
                 Solid.NativePickupCommonRadiusRF, Solid.NativePickupBoundsMinRF, Solid.NativePickupBoundsMaxRF);
             Solid.bNativePickupBoundsReady = !Solid.NativePickupBoundsMinRF.ContainsNaN() &&
                 !Solid.NativePickupBoundsMaxRF.ContainsNaN();
         }
-        Solid.NativePickupPose = Poses[Index];
+        Solid.NativeComposedPose = Poses[Index];
         Mesh->SetRelativeTransform(Poses[Index], false, nullptr, ETeleportType::None);
+        Solid.NativePickupPose = Mesh->GetRelativeTransform();
         Mesh->ComponentVelocity = DeltaSeconds > 0 ? (Mesh->GetComponentLocation() - Before) / DeltaSeconds : FVector::ZeroVector;
     }
     return true;
@@ -914,7 +916,8 @@ bool ARedFactionMovingGeometryActor::StartSound(int64 Uid, int32 Slot, FString& 
     const auto* Mover = FindMover(Uid);
     if (!Mover || !Mover->GetSource().Sounds.IsValidIndex(Slot)) { OutError.Reset(); return true; }
     const auto& Sound = Mover->GetSource().Sounds[Slot];
-    if (Sound.Name.IsEmpty()) { OutError.Reset(); return true; }
+    // Some levels hold a single blank where a mover has no sound.
+    if (Sound.Name.TrimStartAndEnd().IsEmpty()) { OutError.Reset(); return true; }
     PruneFinishedVoices();
     USoundWaveProcedural* Wave = nullptr;
     // RF derives backend looping from bluebeard.bty, independent of slot.

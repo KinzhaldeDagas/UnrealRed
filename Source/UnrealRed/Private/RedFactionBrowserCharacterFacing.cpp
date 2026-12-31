@@ -1033,6 +1033,32 @@ RedFactionOriginalFacing::FResult ARedFactionBrowserCharacter::RequestDecodedOri
     return Applied;
 }
 
+RedFactionOriginalFacing::FResult ARedFactionBrowserCharacter::TurnOriginalAIBodyToward(const FVector3f& DestinationRF)
+{
+    const auto Result = RequestDecodedOriginalAIFacingRF(DestinationRF);
+    if (!IsValid(this) || Result.Status == RedFactionOriginalFacing::EStatus::OwnerChanged || IsCombatDead()) return Result;
+    // The request above only computes the original's angular velocity. Nothing
+    // else turns the visible body, and one that faces away gets no forward input.
+    // So turn it here, no faster than its class can.
+    const UWorld* World = GetWorld();
+    const ARedFactionImportedLevelActor* Level = PreviewEnemyLevelActor.Get();
+    float RadiansPerSecond = 0.0f;
+    FString Error;
+    FTransform Model;
+    if (!World || !Level || !CanRequestPreviewEnemyHostSteering() ||
+        !CaptureDecodedOriginalAIClassMaximumRotationalVelocity(RadiansPerSecond, Error) ||
+        !GetDecodedBurnModelWorldFrame(Model)) return Result;
+    const FVector Goal = Level->GetActorTransform().TransformPosition(
+        FVector(DestinationRF.X, -DestinationRF.Z, DestinationRF.Y) * 100.0);
+    const FVector Wanted = (Goal - Model.GetLocation()).GetSafeNormal2D();
+    const FVector Forward = Model.TransformVectorNoScale(FVector(0, -1, 0)).GetSafeNormal2D();
+    if (Wanted.IsNearlyZero() || Forward.IsNearlyZero() || Wanted.ContainsNaN()) return Result;
+    const double Most = FMath::RadiansToDegrees(RadiansPerSecond) * World->GetDeltaSeconds();
+    const double Turn = FMath::Clamp(FMath::FindDeltaAngleDegrees(Forward.Rotation().Yaw, Wanted.Rotation().Yaw), -Most, Most);
+    if (FMath::Abs(Turn) > UE_KINDA_SMALL_NUMBER) AddActorWorldRotation(FRotator(0, Turn, 0));
+    return Result;
+}
+
 RedFactionOriginalFacing::FEffectResult ARedFactionBrowserCharacter::PrepareDecodedOriginalAISpringForces(
     const RedFactionOriginalFacing::FBodySnapshot& Body, RedFactionOriginalFacing::FMutation& Out) const
 {

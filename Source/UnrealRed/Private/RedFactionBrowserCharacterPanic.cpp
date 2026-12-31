@@ -2915,7 +2915,7 @@ bool ARedFactionBrowserCharacter::TickOriginalAIPanic(const float DeltaSeconds)
                 if (auto* Movement = GetCharacterMovement()) Movement->StopMovementImmediately();
                 return FinishNativePanicTick();
             }
-            const auto Steering = RequestDecodedOriginalAIFacingRF(FacingPoint);
+            const auto Steering = TurnOriginalAIBodyToward(FacingPoint);
             if (!IsCurrentRequest()) return FinishNativePanicTick();
             if (!Steering.bCompleted && !State->bReportedMovementUnavailable)
             {
@@ -2947,7 +2947,7 @@ bool ARedFactionBrowserCharacter::TickOriginalAIPanic(const float DeltaSeconds)
                 Movement->bOrientRotationToMovement = false;
                 Movement->bUseControllerDesiredRotation = false;
             }
-            const auto Steering = RequestDecodedOriginalAIFacingRF(FacingPoint);
+            const auto Steering = TurnOriginalAIBodyToward(FacingPoint);
             if (!IsCurrentRequest()) return FinishNativePanicTick();
             if (!Steering.bCompleted && !State->bReportedMovementUnavailable)
             {
@@ -3418,7 +3418,7 @@ ERedFactionOriginalAIRouteResult ARedFactionBrowserCharacter::RunDecodedOriginal
                     Movement->bOrientRotationToMovement = false;
                     Movement->bUseControllerDesiredRotation = false;
                 }
-                const auto Steering = RequestDecodedOriginalAIFacingRF(Facing);
+                const auto Steering = TurnOriginalAIBodyToward(Facing);
                 if (!Backend.Current()) return Backend.InterruptionStatus();
                 if (!ControllerCurrent()) return ERedFactionOriginalAIRouteResult::OwnerChanged;
                 if (!Steering.bCompleted) Backend.Fail(Steering.Diagnostic);
@@ -3480,7 +3480,7 @@ ERedFactionOriginalAIRouteResult ARedFactionBrowserCharacter::RunDecodedOriginal
         if (!MotionCurrent() || PreviewEnemyCombatTargetRevision != TargetRevision)
             return ERedFactionOriginalAIRouteResult::OwnerChanged;
     }
-    const auto Steering = RequestDecodedOriginalAIFacingRF(Facing);
+    const auto Steering = TurnOriginalAIBodyToward(Facing);
     if (!MotionCurrent()) return ERedFactionOriginalAIRouteResult::OwnerChanged;
     if (!Steering.bCompleted) Backend.Fail(Steering.Diagnostic);
     if (!MotionCurrent()) return ERedFactionOriginalAIRouteResult::OwnerChanged;
@@ -4006,7 +4006,7 @@ FRedFactionOriginalAIGotoResult ARedFactionBrowserCharacter::TickDecodedOriginal
         Result.Outcome = !Local() || Driver->bRevoked ? EOutcome::OwnerChanged :
             (FrameComplete && Driver->Diagnostic.IsEmpty() ? EOutcome::Completed : EOutcome::EffectsUnavailable);
         Result.bRequestRetained = !FrameComplete && !Driver->bRevoked &&
-            (!Driver->bTargetPermanentGap || Driver->bTargetTemporaryPending) && Local();
+            (Driver->Step > 4 || !Driver->bTargetPermanentGap || Driver->bTargetTemporaryPending) && Local();
         Result.Diagnostic = Driver->Diagnostic;
         Result.CommittedEffects |= Driver->CommittedEffects;
         if (Local() && !Result.Diagnostic.IsEmpty() && State->GotoLastDiagnostic != Result.Diagnostic)
@@ -4098,7 +4098,15 @@ FRedFactionOriginalAIGotoResult ARedFactionBrowserCharacter::TickDecodedOriginal
         {
             //A missing native producer is parked metadata, not runnable
             //pending work. Preserve consumed prefixes without polling/replay.
-            if (Driver->bTargetPermanentGap && !Driver->bTargetTemporaryPending) return Finish(Driver->TargetDiagnostic);
+            //The scan only looks for somebody to attack. The route in step 10
+            //does not depend on it, so the walk goes on without a new target.
+            const auto SkipScan = [&]()
+            {
+                Diagnose(Driver->TargetDiagnostic);
+                Driver->TargetScan.Retire();
+                ++Driver->Step;
+            };
+            if (Driver->bTargetPermanentGap && !Driver->bTargetTemporaryPending) { SkipScan(); break; }
             Driver->bTargetTemporaryPending = false;
             Driver->TargetDiagnostic.Reset();
             FOriginalAIPanicState::FTargetScanBackend Backend(State, Driver, *this);
@@ -4128,6 +4136,8 @@ FRedFactionOriginalAIGotoResult ARedFactionBrowserCharacter::TickDecodedOriginal
                     if (Status != ERedFactionOriginalAITargetScanStatus::Ready)
                     {
                         if (Status == ERedFactionOriginalAITargetScanStatus::Unsupported) Driver->bTargetPermanentGap = true;
+                        if (Driver->TargetDiagnostic.IsEmpty()) Driver->TargetDiagnostic = Error;
+                        if (Driver->bTargetPermanentGap && !Driver->bTargetTemporaryPending) { SkipScan(); break; }
                         return Finish(Driver->TargetDiagnostic.IsEmpty() ? Error : Driver->TargetDiagnostic);
                     }
                 }
@@ -4143,6 +4153,8 @@ FRedFactionOriginalAIGotoResult ARedFactionBrowserCharacter::TickDecodedOriginal
                 if (!Scan.bEffectsComplete)
                 {
                     if (Scan.Status == ERedFactionOriginalAITargetScanStatus::Unsupported) Driver->bTargetPermanentGap = true;
+                    if (Driver->TargetDiagnostic.IsEmpty()) Driver->TargetDiagnostic = Scan.Diagnostic;
+                    if (Driver->bTargetPermanentGap && !Driver->bTargetTemporaryPending) { SkipScan(); break; }
                     return Finish(Driver->TargetDiagnostic.IsEmpty() ? Scan.Diagnostic : Driver->TargetDiagnostic);
                 }
             }
@@ -4414,7 +4426,7 @@ bool ARedFactionBrowserCharacter::TickDecodedOriginalAIEvasion()
         const FVector Goal = RedFactionCharacterPanicPrivate::ToWorld(Lease.Level->GetActorTransform(),Point);
         FVector3f Look = Point;
         if ((PreviewEnemyOriginalGotoOwnerFlagMask & 8u) && !State->ResolveTargetFacingPointRF(Look,false)) return false;
-        if (!StillTarget() || !RequestDecodedOriginalAIFacingRF(Look).bCompleted || !StillTarget()) return false;
+        if (!StillTarget() || !TurnOriginalAIBodyToward(Look).bCompleted || !StillTarget()) return false;
         AddMovementInput((Goal-GetActorLocation()).GetSafeNormal2D(),1.0f);
         Committed = true;
         return StillTarget();
@@ -4523,7 +4535,7 @@ bool ARedFactionBrowserCharacter::TickDecodedOriginalAIEvasion()
     if (!RefreshProbes()) return Stop(Error.IsEmpty() ? TEXT("Mode12 filtered probes unavailable.") : Error);
     FVector3f Look;
     if (!State->ResolveTargetFacingPointRF(Look,true) || !StillTarget() ||
-        !RequestDecodedOriginalAIFacingRF(Look).bCompleted || !StillTarget()) return Stop(TEXT("Mode12 facing unavailable."));
+        !TurnOriginalAIBodyToward(Look).bCompleted || !StillTarget()) return Stop(TEXT("Mode12 facing unavailable."));
     bool Records = false, Crouched = false;
     float Lower = 0;
     if (!State->CoverState24C.IsSet() || !ResolveOriginalCoverStance(false,Records,Lower,Crouched,Error) ||

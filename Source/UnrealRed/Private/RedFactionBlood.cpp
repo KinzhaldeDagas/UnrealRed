@@ -4,6 +4,7 @@
 #include "RedFactionImportedLevelActor.h"
 #include "RedFactionImportLibrary.h"
 #include "RedFactionImportTypes.h"
+#include "Components/CapsuleComponent.h"
 #include "Components/DecalComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
@@ -108,7 +109,8 @@ namespace RedFactionBloodPrivate
         return LoadObject<UMaterialInterface>(nullptr, *FString::Printf(TEXT("/Game/RedFaction/Materials/%s.%s"), Name, Name));
     }
 
-    // A decal looks along its X axis. Along points to the right of the picture.
+    // A decal looks along its X axis. The engine draws the picture's right along
+    // Z and its down along Y. Along points to the right of the picture.
     FQuat FaceSurface(const FVector& Normal, const FVector& Along)
     {
         FVector Right = FVector::VectorPlaneProject(Along, Normal).GetSafeNormal();
@@ -117,7 +119,7 @@ namespace RedFactionBloodPrivate
             FVector Other;
             Normal.FindBestAxisVectors(Right, Other);
         }
-        return FRotationMatrix::MakeFromXY(-Normal, Right).ToQuat();
+        return FRotationMatrix::MakeFromXZ(-Normal, Right).ToQuat();
     }
 }
 
@@ -196,6 +198,57 @@ bool BuildRedFactionBloodShape(
                 }
             break;
         }
+        case ERedFactionBloodShape::Smear:
+            // A wet patch that is dragged out: broad and closed where it starts,
+            // torn into thin waving lines where it ends.
+            for (int32 Blob = 0; Blob < 14; ++Blob)
+                Dab(OutDepth, Size, FVector2f(Random.FRandRange(0.20f, 0.42f), 0.5f + Random.FRandRange(-0.13f, 0.13f)), Random.FRandRange(0.05f, 0.09f), 0.22f);
+            for (int32 Index = 0; Index < 22; ++Index)
+            {
+                const float Off = Random.FRand() + Random.FRand() - 1.0f;
+                const float From = Random.FRandRange(0.22f, 0.45f), To = Random.FRandRange(0.50f, 0.90f) - 0.18f * FMath::Abs(Off);
+                const float Phase = Random.FRandRange(0.0f, UE_TWO_PI), Width = Random.FRandRange(0.006f, 0.022f);
+                FVector2f At(From, 0.5f + Off * 0.24f);
+                for (int32 Part = 1; Part <= 8; ++Part)
+                {
+                    const float T = Part / 8.0f;
+                    const FVector2f Next(FMath::Lerp(From, To, T), 0.5f + Off * (0.24f - 0.05f * T) + 0.012f * FMath::Sin(Phase + T * 5.0f));
+                    // The line breaks off now and then.
+                    if (Random.FRand() > 0.18f * T) Streak(OutDepth, Size, At, Next, Width * (1.0f - 0.6f * T), Width * (0.9f - 0.6f * T), 0.16f);
+                    At = Next;
+                }
+            }
+            for (int32 Index = 0; Index < 34; ++Index)
+                Dab(OutDepth, Size, FVector2f(Random.FRandRange(0.10f, 0.90f), Random.FRandRange(0.15f, 0.85f)), Random.FRandRange(0.003f, 0.010f), 0.6f);
+            break;
+        case ERedFactionBloodShape::Print:
+            for (int32 Y = 0; Y < Size; ++Y)
+                for (int32 X = 0; X < Size; ++X)
+                {
+                    const FVector2f At((X + 0.5f) / Size, (Y + 0.5f) / Size);
+                    const FVector2f Sole((At.X - 0.65f) / 0.26f, (At.Y - 0.5f) / 0.155f), Heel((At.X - 0.21f) / 0.13f, (At.Y - 0.5f) / 0.125f);
+                    const float Inside = 1.0f - FMath::Min(FMath::Pow(FMath::Abs(Sole.X), 2.6f) + FMath::Pow(FMath::Abs(Sole.Y), 2.6f),
+                        FMath::Pow(FMath::Abs(Heel.X), 2.6f) + FMath::Pow(FMath::Abs(Heel.Y), 2.6f));
+                    // The tread keeps gaps, and no step carries blood everywhere.
+                    const float Tread = FMath::Sin(At.X * 95.0f + Variant) > -0.35f ? 1.0f : 0.25f;
+                    const float Patchy = 0.65f + 0.35f * FMath::Sin(At.X * 21.0f + Variant * 2.0f) * FMath::Sin(At.Y * 27.0f + Variant * 3.0f);
+                    OutDepth[Y * Size + X] = FMath::Clamp(Inside * 3.0f, 0.0f, 1.0f) * Tread * Patchy;
+                }
+            break;
+        case ERedFactionBloodShape::Soak:
+            for (int32 Blob = 0; Blob < 26; ++Blob)
+                Dab(OutDepth, Size, Middle + Ray(Random.FRandRange(0.0f, UE_TWO_PI)) * Random.FRandRange(0.0f, 0.17f),
+                    Random.FRandRange(0.05f, 0.13f), 0.20f);
+            // It runs down the cloth.
+            for (int32 Index = 0; Index < 5; ++Index)
+            {
+                const float Side = 0.5f + Random.FRandRange(-0.13f, 0.13f), Width = Random.FRandRange(0.012f, 0.026f);
+                Streak(OutDepth, Size, FVector2f(Side, 0.55f), FVector2f(Side + Random.FRandRange(-0.03f, 0.03f), Random.FRandRange(0.70f, 0.93f)),
+                    Width, Width * 0.7f, 0.22f);
+            }
+            for (int32 Index = 0; Index < 40; ++Index)
+                Dab(OutDepth, Size, Middle + Ray(Random.FRandRange(0.0f, UE_TWO_PI)) * Random.FRandRange(0.15f, 0.44f), Random.FRandRange(0.004f, 0.014f), 0.6f);
+            break;
         default:
             for (int32 Index = 0; Index < 9; ++Index)
                 Dab(OutDepth, Size, Middle + Ray(Random.FRandRange(0.0f, UE_TWO_PI)) * Random.FRandRange(0.0f, Index == 0 ? 0.02f : 0.38f),
@@ -234,8 +287,13 @@ void URedFactionBloodSubsystem::OnWorldBeginPlay(UWorld& InWorld)
 {
     Super::OnWorldBeginPlay(InWorld);
     if (InWorld.GetNetMode() == NM_DedicatedServer) return;
-    for (const TCHAR* Name : {TEXT("M_RFUnrealBlood"), TEXT("M_RFUnrealBloodDrop"), TEXT("M_RFUnrealFlesh")})
+    for (const TCHAR* Name : {TEXT("M_RFUnrealBlood"), TEXT("M_RFUnrealBloodDrop"), TEXT("M_RFUnrealFlesh"), TEXT("M_RFUnrealWound"), TEXT("M_RFUnrealBloodMist")})
         ReadyMaterials.Add(RedFactionBloodPrivate::LoadBloodMaterial(Name));
+    // Made now, once per session: a picture that is still on its way to the
+    // graphics card would show the first blood as dark squares.
+    for (int32 Shape = 0; Shape < static_cast<int32>(ERedFactionBloodShape::Count); ++Shape)
+        for (int32 Variant = 0; Variant < RedFactionBloodPrivate::Variants; ++Variant)
+            RedFactionBloodPrivate::GetShapeTexture(static_cast<ERedFactionBloodShape>(Shape), Variant);
     ReadyDrop = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Sphere.Sphere"));
 }
 
@@ -254,6 +312,10 @@ void URedFactionBloodSubsystem::Clear()
     Drops.Reset();
     Wounds.Reset();
     MistCount = 0;
+    Puffs.Reset();
+    Soles.Reset();
+    PrintCount = SmearCount = 0;
+    if (IsValid(PuffMesh)) PuffMesh->ClearInstances();
     Chunks.Reset();
     if (IsValid(ChunkMesh)) ChunkMesh->ClearAllMeshSections();
     if (IsValid(DropMesh)) DropMesh->ClearInstances();
@@ -282,14 +344,24 @@ bool URedFactionBloodSubsystem::Trace(
     if (Ignore) Query.AddIgnoredActor(Ignore);
     FCollisionObjectQueryParams Objects(ECC_WorldStatic);
     Objects.AddObjectTypesToQuery(ECC_WorldDynamic);
-    return GetWorld()->LineTraceSingleByObjectType(OutHit, From, To, Objects, Query) &&
-        OutHit.GetComponent() && !OutHit.ImpactNormal.IsNearlyZero() && !Cast<APawn>(OutHit.GetActor()) &&
-        !(Cast<ARedFactionImportedLevelActor>(OutHit.GetActor()) &&
-            CastChecked<ARedFactionImportedLevelActor>(OutHit.GetActor())->IsSkyImpact(OutHit));
+    TArray<FHitResult> Hits;
+    GetWorld()->LineTraceMultiByObjectType(Hits, From, To, Objects, Query);
+    for (const FHitResult& Hit : Hits)
+    {
+        // Trigger zones and pickup ranges are not there to be bled on, and bodies carry their own blood.
+        const UPrimitiveComponent* Component = Hit.GetComponent();
+        if (!Component || Component->GetCollisionResponseToChannel(ECC_Visibility) != ECR_Block || Cast<APawn>(Hit.GetActor())) continue;
+        if (Hit.ImpactNormal.IsNearlyZero()) return false;
+        if (const auto* Level = Cast<ARedFactionImportedLevelActor>(Hit.GetActor()); Level && Level->IsSkyImpact(Hit)) return false;
+        OutHit = Hit;
+        return true;
+    }
+    return false;
 }
 
 bool URedFactionBloodSubsystem::AddStain(
-    const ERedFactionBloodShape Shape, const FHitResult& Surface, const FVector& Along, const FVector2D& Size)
+    const ERedFactionBloodShape Shape, const FHitResult& Surface, const FVector& Along, const FVector2D& Size,
+    const float Strength)
 {
     using namespace RedFactionBloodPrivate;
     UMaterialInterface* Material = LoadBloodMaterial(TEXT("M_RFUnrealBlood"));
@@ -309,7 +381,7 @@ bool URedFactionBloodSubsystem::AddStain(
     }
     UDecalComponent* Stain = NewObject<UDecalComponent>(Owner, NAME_None, RF_Transient);
     Stain->SetUsingAbsoluteScale(true);
-    Stain->DecalSize = FVector(StainDepth, Size.X * 0.5, Size.Y * 0.5);
+    Stain->DecalSize = FVector(StainDepth, Size.Y * 0.5, Size.X * 0.5);
     Stain->SortOrder = NextSortOrder++;
     Stain->SetFadeScreenSize(0.002f);
     Stain->SetWorldLocationAndRotation(Surface.ImpactPoint, FaceSurface(Surface.ImpactNormal, Along));
@@ -323,12 +395,13 @@ bool URedFactionBloodSubsystem::AddStain(
     UMaterialInstanceDynamic* Instance = UMaterialInstanceDynamic::Create(Material, Stain);
     const bool bPool = Shape == ERedFactionBloodShape::Pool;
     Instance->SetTextureParameterValue(TEXT("BloodShape"), Texture);
+    Instance->SetVectorParameterValue(TEXT("BloodFace"), FLinearColor(Surface.ImpactNormal));
     Instance->SetScalarParameterValue(TEXT("BloodBirth"), GetWorld()->GetTimeSeconds());
-    Instance->SetScalarParameterValue(TEXT("BloodSpreadSeconds"), bPool ? 9.0f : (Shape == ERedFactionBloodShape::Drip ? 2.5f : 0.12f));
+    Instance->SetScalarParameterValue(TEXT("BloodSpreadSeconds"), bPool ? 14.0f : (Shape == ERedFactionBloodShape::Drip ? 2.5f : 0.12f));
     Instance->SetScalarParameterValue(TEXT("BloodStartDepth"), bPool ? 0.92f : 0.75f);
-    Instance->SetScalarParameterValue(TEXT("BloodEndDepth"), bPool ? 0.04f : 0.20f);
+    Instance->SetScalarParameterValue(TEXT("BloodEndDepth"), FMath::Lerp(0.78f, bPool ? 0.04f : 0.20f, FMath::Clamp(Strength, 0.0f, 1.0f)));
     Instance->SetScalarParameterValue(TEXT("BloodSoftness"), bPool ? 0.10f : 0.35f);
-    Instance->SetScalarParameterValue(TEXT("BloodDrySeconds"), bPool ? 75.0f : 35.0f);
+    Instance->SetScalarParameterValue(TEXT("BloodDrySeconds"), bPool ? 110.0f : 45.0f);
     Stain->SetDecalMaterial(Instance);
     Stain->SetFadeOut(StainSeconds - 10.0f, 10.0f, false);
     Stains.Add(Stain);
@@ -348,13 +421,13 @@ UDecalComponent* URedFactionBloodSubsystem::CreateLevelBlood(
     if (!Owner || !Material || !URedFactionImportLibrary::LoadVirtualTexturePreview(
             Owner, Decal.TextureName, Texture, bHasAlpha, ResolvedName, Error) || !Texture) return nullptr;
     UDecalComponent* Stain = NewObject<UDecalComponent>(Owner, NAME_None, RF_Transient);
-    Stain->DecalSize = FVector(FMath::Min(Decal.Size.Z * 0.5, 12.0), Decal.Size.X * 0.5, Decal.Size.Y * 0.5);
+    Stain->DecalSize = FVector(FMath::Min(Decal.Size.Z * 0.5, 12.0), Decal.Size.Y * 0.5, Decal.Size.X * 0.5);
     Stain->SetFadeScreenSize(0.002f);
     Stain->SetupAttachment(Owner->GetRootComponent());
     Stain->RegisterComponent();
     // The picture's own right and down, as the designer turned it.
     Stain->SetWorldLocationAndRotation(Center,
-        FRotationMatrix::MakeFromXZ(Decal.Orientation.Forward, -Decal.Orientation.Up).ToQuat());
+        FRotationMatrix::MakeFromXZ(Decal.Orientation.Forward, Decal.Orientation.Right).ToQuat());
     static_cast<void>(Normal);
     UMaterialInstanceDynamic* Instance = UMaterialInstanceDynamic::Create(Material, Stain);
     Instance->SetTextureParameterValue(TEXT("BloodShape"), Texture);
@@ -384,7 +457,7 @@ void URedFactionBloodSubsystem::Hit(
     const FVector Way = Direction.GetSafeNormal(UE_SMALL_NUMBER, FVector::UpVector);
     // A blast has no single wound: the body itself sprays.
     const FVector Source = bBlast && Victim ? Victim->GetActorLocation() : Point;
-    const int32 Count = FMath::RoundToInt32(FMath::Lerp(10.0f, 44.0f, Force / 1.6f));
+    const int32 Count = FMath::RoundToInt32(FMath::Lerp(16.0f, 64.0f, Force / 1.6f));
     for (int32 Index = 0; Index < Count; ++Index)
     {
         FVector Aim;
@@ -409,21 +482,22 @@ void URedFactionBloodSubsystem::Hit(
             Random.FRandRange(0.35f, 1.1f), Index % 3 == 0);
     }
 
-    AddMist(Source, Way, FMath::RoundToInt32(12.0f + 22.0f * Force), 160.0f + 160.0f * Force);
+    AddMist(Source, Way, FMath::RoundToInt32(14.0f + 26.0f * Force), 160.0f + 160.0f * Force);
+    AddPuff(Source + Way * 5.0, Way * (90.0f + 110.0f * Force), 9.0f + 9.0f * Force, 0.45f + 0.2f * Force);
     if (Force > 1.0f || (bBlast && Force > 0.6f))
         for (int32 Index = bBlast ? 5 : 2; Index > 0; --Index)
             AddChunk(Source, Random.VRandCone(Way, bBlast ? 1.2f : 0.5f) * Random.FRandRange(180.0f, 480.0f) + FVector(0.0, 0.0, 140.0), false);
 
     // What leaves the body on the far side paints the wall behind it.
-    const int32 Rays = bBlast ? 5 : (Force > 0.5f ? 2 : 1);
+    const int32 Rays = bBlast ? 7 : (Force > 0.5f ? 3 : 2);
     for (int32 Index = 0; Index < Rays; ++Index)
     {
         const FVector Aim = Random.VRandCone(Way, bBlast ? 0.9f : 0.10f);
         FHitResult Surface;
-        constexpr double Reach = 320.0;
+        constexpr double Reach = 380.0;
         if (!Trace(Source, Source + Aim * Reach, Victim, Surface)) continue;
         const double Away = Surface.Distance / Reach;
-        const double Size = FMath::Lerp(40.0, 100.0, FMath::Min(Force, 1.0f)) * (1.0 + 0.5 * Away) * Random.FRandRange(0.8f, 1.2f);
+        const double Size = FMath::Lerp(44.0, 125.0, FMath::Min(Force, 1.0f)) * (1.0 + 0.5 * Away) * Random.FRandRange(0.8f, 1.2f);
         const double Slant = -(Aim | Surface.ImpactNormal);
         const bool bWall = FMath::Abs(Surface.ImpactNormal.Z) < 0.4;
         if (Slant < 0.45)
@@ -464,15 +538,19 @@ void URedFactionBloodSubsystem::Burst(
     if (Point.ContainsNaN() || Direction.ContainsNaN() || !(Force > 0.0f)) return;
     const FVector Way = Direction.GetSafeNormal(UE_SMALL_NUMBER, FVector::UpVector);
     Hit(Point, Way, 95.0f * FMath::Min(Force, 1.6f), false, Victim);
-    AddMist(Point, Way, 36, 330.0f * Force);
-    const int32 Scraps = FMath::RoundToInt32(4.0f + 4.0f * Force);
+    AddMist(Point, Way, 40, 330.0f * Force);
+    AddPuff(Point, Way * 120.0f * Force, 20.0f * Force, 0.8f);
+    for (int32 Index = 0; Index < 2; ++Index)
+        AddChunk(Point, Random.VRandCone(Way, 0.9f) * Random.FRandRange(90.0f, 260.0f) * Force + FVector(0.0, 0.0, 90.0), false,
+            Random.FRandRange(0.8f, 1.2f), Random.FRandRange(0.5f, 1.4f));
+    const int32 Scraps = FMath::RoundToInt32(6.0f + 6.0f * Force);
     for (int32 Index = 0; Index < Scraps; ++Index)
     {
         AddChunk(Point + Random.VRand() * 4.0, Random.VRandCone(Way, 0.8f) * Random.FRandRange(110.0f, 430.0f) * Force +
             FVector(0.0, 0.0, Random.FRandRange(60.0f, 230.0f)), Index % 4 == 3);
     }
     // The floor around catches the rest.
-    for (int32 Index = 0; Index < 3; ++Index)
+    for (int32 Index = 0; Index < 5; ++Index)
     {
         FHitResult Floor;
         const FVector Beside = Point + FVector(Random.FRandRange(-60.0f, 60.0f), Random.FRandRange(-60.0f, 60.0f), 0.0) + Way * 40.0;
@@ -482,7 +560,110 @@ void URedFactionBloodSubsystem::Burst(
     }
 }
 
-void URedFactionBloodSubsystem::AddChunk(const FVector& Position, const FVector& Velocity, const bool bBone)
+void URedFactionBloodSubsystem::Gib(const FVector& Point, const FVector& Direction, const float Size, const float Force,
+    const bool bSkull, const AActor* Victim)
+{
+    if (Point.ContainsNaN() || Direction.ContainsNaN() || !(Force > 0.0f) || !(Size > 0.0f)) return;
+    const FVector Way = Direction.GetSafeNormal(UE_SMALL_NUMBER, FVector::UpVector);
+    Burst(Point, Way, Force, Victim);
+    for (int32 Index = 0; Index < 3; ++Index)
+        AddPuff(Point + Random.VRand() * Size * 0.6, (Way + Random.VRand() * 0.8) * 110.0f * Force, Size * Random.FRandRange(1.6f, 2.8f), Random.FRandRange(0.6f, 1.1f));
+    const int32 Pieces = FMath::Clamp(FMath::RoundToInt32(Size * 1.3f), 8, 20);
+    for (int32 Index = 0; Index < Pieces; ++Index)
+    {
+        const FVector Out = (Way * 0.8 + Random.VRand()).GetSafeNormal();
+        const bool bBone = Index % (bSkull ? 2 : 3) == 0;
+        AddChunk(Point + Random.VRand() * Size * 0.5, Out * Random.FRandRange(120.0f, 520.0f) * Force + FVector(0.0, 0.0, Random.FRandRange(60.0f, 260.0f)),
+            bBone, Random.FRandRange(0.9f, 1.7f), !bBone && Index % 4 == 1 ? Random.FRandRange(0.6f, 1.5f) : 0.0f);
+    }
+    // Everything near is painted.
+    for (int32 Index = 0; Index < 6; ++Index)
+    {
+        FHitResult Surface;
+        const FVector Aim = (Way * 0.7 + Random.VRand()).GetSafeNormal();
+        if (!Trace(Point, Point + Aim * 330.0, Victim, Surface)) continue;
+        const double Wide = Random.FRandRange(45.0f, 105.0f);
+        const bool bWall = FMath::Abs(Surface.ImpactNormal.Z) < 0.4;
+        AddStain(bWall ? ERedFactionBloodShape::Drip : (Index % 2 ? ERedFactionBloodShape::Spray : ERedFactionBloodShape::Splat), Surface,
+            bWall ? FVector::CrossProduct(Surface.ImpactNormal, FVector::UpVector) : Aim, FVector2D(Wide * (bWall ? 1.3 : 1.2), Wide));
+    }
+}
+
+void URedFactionBloodSubsystem::AddPuff(const FVector& Position, const FVector& Velocity, const float Radius, const float Seconds)
+{
+    if (Puffs.Num() >= 28 || Position.ContainsNaN() || Velocity.ContainsNaN()) return;
+    Puffs.Add({Position, Velocity, Radius, 0.0f, Seconds});
+}
+
+void URedFactionBloodSubsystem::Step(const AActor* Walker, const FVector& Foot, const FVector& Forward, const bool bLeft)
+{
+    if (!Walker || Stains.IsEmpty() || Foot.ContainsNaN()) return;
+    Soles.RemoveAll([](const FSole& Sole) { return !Sole.Walker.IsValid(); });
+    FSole* Sole = Soles.FindByPredicate([Walker](const FSole& Known) { return Known.Walker.Get() == Walker; });
+    const double Now = GetWorld()->GetTimeSeconds();
+    bool bInBlood = false;
+    for (int32 Index = 0; Index < Stains.Num() && !bInBlood; ++Index)
+    {
+        const UDecalComponent* Stain = Stains[Index];
+        // Large, on a floor, and still wet.
+        if (SmallStains[Index] || !IsValid(Stain) || Stain->GetForwardVector().Z > -0.7 || StainEnds[Index] - StainSeconds + 60.0 < Now) continue;
+        const FVector Offset = Foot - Stain->GetComponentLocation();
+        bInBlood = FMath::Abs(Offset.Z) < 25.0 && Offset.Size2D() < 0.55 * FMath::Min(Stain->DecalSize.Y, Stain->DecalSize.Z);
+    }
+    if (bInBlood)
+    {
+        if (!Sole)
+        {
+            Sole = &Soles.AddDefaulted_GetRef();
+            Sole->Walker = Walker;
+        }
+        Sole->Wet = 1.0f;
+        return;
+    }
+    if (!Sole || Sole->Wet < 0.12f) return;
+    FHitResult Floor;
+    if (!Trace(Foot + FVector(0.0, 0.0, 25.0), Foot - FVector(0.0, 0.0, 30.0), Walker, Floor) || Floor.ImpactNormal.Z < 0.6) return;
+    if (AddStain(ERedFactionBloodShape::Print, Floor, FRotator(0.0, bLeft ? -7.0 : 7.0, 0.0).RotateVector(Forward), FVector2D(27.5, 27.5), Sole->Wet))
+        ++PrintCount;
+    Sole->Wet *= 0.80f;
+}
+
+UTexture2D* URedFactionBloodSubsystem::GetSoakTexture(const int32 Variant)
+{
+    return RedFactionBloodPrivate::GetShapeTexture(ERedFactionBloodShape::Soak, Variant);
+}
+
+void URedFactionBloodSubsystem::SmearFloor(FWound& Wound, const USceneComponent& From)
+{
+    const FVector Here = From.GetComponentLocation();
+    if (!Wound.bMarked)
+    {
+        Wound.bMarked = true;
+        Wound.LastMark = Here;
+        return;
+    }
+    const FVector Moved = Here - Wound.LastMark;
+    const double Length = Moved.Size();
+    if (Length < 26.0) return;
+    const FVector Middle = Wound.LastMark + Moved * 0.5;
+    Wound.LastMark = Here;
+    FHitResult Floor;
+    // Only what touches the floor smears it, and a jump leaves nothing.
+    // A body does not smear faster than it soaks the floor.
+    const double Now = GetWorld()->GetTimeSeconds();
+    if (Length > 75.0 || Now - LastSmearSeconds < 0.05) return;
+    const UCapsuleComponent* Part = Cast<UCapsuleComponent>(&From);
+    if (!Trace(Middle, Middle - FVector(0.0, 0.0, (Part ? Part->GetScaledCapsuleRadius() : 10.0f) + 6.0), From.GetOwner(), Floor) || Floor.ImpactNormal.Z < 0.6) return;
+    const float Left = 1.0f - Wound.Age / Wound.Seconds;
+    if (AddStain(ERedFactionBloodShape::Smear, Floor, Moved, FVector2D(Length + 34.0, Random.FRandRange(26.0f, 38.0f)), 0.45f + 0.55f * Left))
+    {
+        ++SmearCount;
+        LastSmearSeconds = Now;
+    }
+}
+
+void URedFactionBloodSubsystem::AddChunk(const FVector& Position, const FVector& Velocity, const bool bBone,
+    const float LargeScale, const float Bend)
 {
     if (Position.ContainsNaN() || Velocity.ContainsNaN()) return;
     if (Chunks.Num() >= MaximumChunks) Chunks.RemoveAt(0);
@@ -491,10 +672,13 @@ void URedFactionBloodSubsystem::AddChunk(const FVector& Position, const FVector&
     Chunk.Velocity = Velocity;
     Chunk.Turn = FQuat(Random.VRand(), Random.FRandRange(0.0f, UE_TWO_PI));
     Chunk.Spin = Random.VRand() * Random.FRandRange(4.0f, 16.0f);
-    const float Large = Random.FRandRange(1.0f, 3.4f);
+    const float Large = Random.FRandRange(1.0f, 3.4f) * LargeScale;
     Chunk.Size = bBone ? FVector(Random.FRandRange(1.6f, 3.4f), 0.5, 0.35)
         : FVector(Large, Large * Random.FRandRange(0.55f, 0.9f), Large * Random.FRandRange(0.35f, 0.65f));
     Chunk.End = GetWorld()->GetTimeSeconds() + ChunkSeconds;
+    if (bBone) Chunk.Size *= LargeScale;
+    if (Bend != 0.0f && !bBone) Chunk.Size = FVector(Random.FRandRange(6.0f, 13.0f), 0.9, 0.8) * LargeScale;
+    Chunk.Bend = Bend;
     Chunk.bBone = bBone;
 }
 
@@ -587,7 +771,9 @@ void URedFactionBloodSubsystem::DrawChunks()
                 0.14 * FMath::Sin(Corner.Z * 6.0 + Dent.Z);
             // Splinters run to a point.
             const double Point = Chunk.bBone ? 1.0 - 0.7 * FMath::Square(Corner.X) : 1.0;
-            Positions.Add(Chunk.Position + Chunk.Turn.RotateVector(Corner * Lump * FVector(1.0, Point, Point) * Chunk.Size));
+            FVector Local = Corner * Lump * FVector(1.0, Point, Point) * Chunk.Size;
+            Local.Y += Chunk.Bend * Chunk.Size.X * 0.45 * (FMath::Square(Corner.X) - 0.4 + 0.35 * FMath::Sin(Corner.X * 4.0));
+            Positions.Add(Chunk.Position + Chunk.Turn.RotateVector(Local));
             Normals.Add(Chunk.Turn.RotateVector((Corner / Chunk.Size).GetSafeNormal()));
             // The picture has bone in a ring near the middle and muscle around it.
             const FVector2D Way = FVector2D(Corner.X + 0.01, Corner.Y + 0.4 * Corner.Z).GetSafeNormal();
@@ -612,10 +798,11 @@ void URedFactionBloodSubsystem::DrawChunks()
 }
 
 void URedFactionBloodSubsystem::Bleed(
-    USceneComponent* From, const FVector& LocalPoint, const FVector& LocalDirection, const float Seconds)
+    USceneComponent* From, const FVector& LocalPoint, const FVector& LocalDirection, const float Seconds,
+    const float Rate)
 {
-    if (!IsValid(From) || Wounds.Num() >= 24 || !(Seconds > 0.0f)) return;
-    Wounds.Add({From, LocalPoint, LocalDirection.GetSafeNormal(), 0.0f, Seconds, 1.0f});
+    if (!IsValid(From) || Wounds.Num() >= 32 || !(Seconds > 0.0f)) return;
+    Wounds.Add({From, LocalPoint, LocalDirection.GetSafeNormal(), 0.0f, Seconds, 1.0f, Rate});
 }
 
 bool URedFactionBloodSubsystem::AddPool(const FVector& Above, const float Radius, const AActor* Ignore)
@@ -651,7 +838,7 @@ void URedFactionBloodSubsystem::ClearInside(const TArray<FVector>& Centers, cons
 void URedFactionBloodSubsystem::Tick(const float DeltaTime)
 {
     Super::Tick(DeltaTime);
-    if (Stains.IsEmpty() && Drops.IsEmpty() && Wounds.IsEmpty() && Chunks.IsEmpty()) return;
+    if (Stains.IsEmpty() && Drops.IsEmpty() && Wounds.IsEmpty() && Chunks.IsEmpty() && Puffs.IsEmpty()) return;
     if (!Find(GetWorld()))
     {
         Clear();
@@ -679,12 +866,13 @@ void URedFactionBloodSubsystem::Tick(const float DeltaTime)
         // The heart still beats once or twice.
         const float Left = 1.0f - Wound.Age / Wound.Seconds;
         const float Beat = 0.35f + 0.65f * FMath::Square(FMath::Max(FMath::Sin(Wound.Age * 9.0f), 0.0f));
-        Wound.Debt += Step * 78.0f * Left * Beat;
+        Wound.Debt += Step * 95.0f * Wound.Rate * Left * Beat;
+        if (From->IsSimulatingPhysics()) SmearFloor(Wound, *From);
         const FTransform Frame = From->GetComponentTransform();
         for (; Wound.Debt >= 1.0f; Wound.Debt -= 1.0f)
         {
             const FVector Aim = Random.VRandCone(Frame.TransformVectorNoScale(Wound.LocalDirection), 0.30f);
-            AddDrop(Frame.TransformPositionNoScale(Wound.LocalPoint), Aim * Random.FRandRange(90.0f, 360.0f) * (0.4f + 0.6f * Left * Beat),
+            AddDrop(Frame.TransformPositionNoScale(Wound.LocalPoint), Aim * Random.FRandRange(90.0f, 360.0f) * (0.4f + 0.6f * Left * Beat) * FMath::Min(0.25f + Wound.Rate, 1.0f),
                 Random.FRandRange(0.5f, 1.5f), Random.FRand() < 0.20f);
         }
     }
@@ -727,6 +915,56 @@ void URedFactionBloodSubsystem::Tick(const float DeltaTime)
     }
     MoveChunks(Step);
     DrawDrops();
+    for (int32 Index = Puffs.Num() - 1; Index >= 0; --Index)
+    {
+        FPuff& Puff = Puffs[Index];
+        Puff.Age += Step;
+        Puff.Velocity = Puff.Velocity * FMath::Exp(-4.0f * Step) + Gravity * (0.05 * Step);
+        Puff.Position += Puff.Velocity * Step;
+        if (Puff.Age >= Puff.Seconds) Puffs.RemoveAtSwap(Index);
+    }
+    DrawPuffs();
+}
+
+void URedFactionBloodSubsystem::DrawPuffs()
+{
+    if (Puffs.IsEmpty() && (!IsValid(PuffMesh) || PuffMesh->GetInstanceCount() == 0)) return;
+    if (!IsValid(PuffMesh))
+    {
+        UStaticMesh* Ball = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Sphere.Sphere"));
+        UMaterialInterface* Material = RedFactionBloodPrivate::LoadBloodMaterial(TEXT("M_RFUnrealBloodMist"));
+        AActor* Owner = GetHolder();
+        if (!Ball || !Material || !Owner) return;
+        PuffMesh = NewObject<UInstancedStaticMeshComponent>(Owner, NAME_None, RF_Transient);
+        PuffMesh->SetNumCustomDataFloats(1);
+        PuffMesh->SetStaticMesh(Ball);
+        PuffMesh->SetMaterial(0, Material);
+        PuffMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+        PuffMesh->SetCanEverAffectNavigation(false);
+        PuffMesh->SetCastShadow(false);
+        PuffMesh->SetVisibleInRayTracing(false);
+        PuffMesh->SetReceivesDecals(false);
+        PuffMesh->SetupAttachment(Owner->GetRootComponent());
+        PuffMesh->RegisterComponent();
+    }
+    TArray<FTransform> Places;
+    TArray<float> Fades;
+    for (const FPuff& Puff : Puffs)
+    {
+        const float T = Puff.Age / Puff.Seconds;
+        Places.Emplace(FQuat::Identity, Puff.Position, FVector(Puff.Radius * 0.02 * (0.6 + 1.3 * FMath::Sqrt(T))));
+        Fades.Add(FMath::Min(T * 8.0f, 1.0f) * FMath::Square(1.0f - T));
+    }
+    if (PuffMesh->GetInstanceCount() != Places.Num())
+    {
+        PuffMesh->ClearInstances();
+        if (!Places.IsEmpty()) PuffMesh->AddInstances(Places, false, true);
+    }
+    else
+    {
+        PuffMesh->BatchUpdateInstancesTransforms(0, Places, true, true, true);
+    }
+    for (int32 Index = 0; Index < Fades.Num(); ++Index) PuffMesh->SetCustomDataValue(Index, 0, Fades[Index], Index + 1 == Fades.Num());
 }
 
 void URedFactionBloodSubsystem::DrawDrops()

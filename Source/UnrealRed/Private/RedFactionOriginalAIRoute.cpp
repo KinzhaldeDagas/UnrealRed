@@ -607,7 +607,8 @@ ERedFactionOriginalAIRouteResult FRedFactionOriginalAIRoute::Update(
             UpdateHints();
         }
     }
-    if (!ResolveNode(FirstHint)) return ERedFactionOriginalAIRouteResult::NoRoute;
+    // No hint yet: the body stands outside the route's first node and walks there,
+    // see FRedFactionNativeDirectedRoute::Update.
     if (!HasRoute()) return ERedFactionOriginalAIRouteResult::NoRoute;
     Current = ResolveNode(Path[CurrentIndex]);
     const FNode* Previous = ResolveNode(Path[PreviousIndex]);

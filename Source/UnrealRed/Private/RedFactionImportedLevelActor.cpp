@@ -6,6 +6,8 @@
 #include "RedFactionRealLevelTestFixture.h"
 #include "RedFactionNativeMissionImportLease.h"
 #include "RedFactionLampHalo.h"
+#include "RedFactionLightingPhase1.h"
+#include "RedFactionLightingPhysical.h"
 #include "RedFactionMovingGeometryActor.h"
 #include "RedFactionProjectedShadowAdmission.h"
 
@@ -390,6 +392,9 @@ namespace
         return Clusters;
     }
 
+    constexpr float UnrealGeoHoleLightBounceShare = 1.0f;
+    constexpr float UnrealGeoHoleLightMinimumShare = 0.015f;
+
     struct FUnrealGeoHoleLightPresentation
     {
         FVector IncidentOpening = FVector::ZeroVector;
@@ -399,6 +404,45 @@ namespace
         float Reach = 0.0f;
         bool bTunnelBounce = false;
     };
+
+    // What the level's own lamps bring to a hole from its open side, by color,
+    // in the units of ULightComponent::ComputeLightBrightness over cm squared.
+    FLinearColor MeasureLightAtUnrealGeoOpening(
+        const UWorld& World,
+        const TArray<TObjectPtr<AActor>>& Lamps,
+        const FVector& Opening,
+        const FVector& InwardDirection)
+    {
+        FLinearColor Sum = FLinearColor::Transparent;
+        const FVector Eye = Opening - InwardDirection * 20.0;
+        for (const AActor* Lamp : Lamps)
+        {
+            const auto* Light = Lamp ? Lamp->FindComponentByClass<UPointLightComponent>() : nullptr;
+            if (!Light || !Light->IsVisible() || Light->Intensity <= 0.0f) continue;
+            const FVector Way = Light->GetComponentLocation() - Eye;
+            const double Distance = FMath::Max(Way.Size(), 50.0);
+            const double Reach = Light->AttenuationRadius;
+            const double Facing = -(Way.GetSafeNormal() | InwardDirection);
+            if (Distance >= Reach || Facing <= 0.0) continue;
+            double Share = Facing * FMath::Square(1.0 - FMath::Pow(Distance / Reach, 4.0));
+            Share *= Light->bUseInverseSquaredFalloff ? 1.0 / (Distance * Distance) : 0.0;
+            if (const auto* Spot = Cast<USpotLightComponent>(Light))
+            {
+                const double Along = -(Way.GetSafeNormal() | Spot->GetForwardVector());
+                const double Outer = FMath::Cos(FMath::DegreesToRadians(Spot->OuterConeAngle));
+                const double Inner = FMath::Cos(FMath::DegreesToRadians(FMath::Min(Spot->InnerConeAngle, Spot->OuterConeAngle - 1.0f)));
+                Share *= FMath::Square(FMath::Clamp((Along - Outer) / FMath::Max(Inner - Outer, 0.0001), 0.0, 1.0));
+            }
+            if (Share <= 0.0) continue;
+            // A lamp sits in its fixture, so the last bit of the way does not count.
+            FCollisionQueryParams Query(SCENE_QUERY_STAT(UnrealGeoOpeningLight), true, Lamp);
+            if (World.LineTraceTestByObjectType(Eye, Light->GetComponentLocation() - Way.GetSafeNormal() * FMath::Min(40.0, Distance * 0.5),
+                FCollisionObjectQueryParams(ECC_WorldStatic), Query)) continue;
+            Sum += Light->GetLightColor() * static_cast<float>(Light->ComputeLightBrightness() * Share);
+        }
+        Sum.A = 1.0f;
+        return Sum;
+    }
 
     TArray<FUnrealGeoHoleLightPresentation> BuildUnrealGeoHoleLightPresentations(
         const TArray<FUnrealGeoApertureLightCluster>& ViewSortedClusters,
@@ -4148,7 +4192,9 @@ namespace
     {
         ULocalLightComponent* const Local = Cast<ULocalLightComponent>(&Light);
         if (!Local) return;
-        const float Reach = ResolveRuntimeLightVisibleReach(ImportedReach, Local->Intensity, Color, PipelineProfile);
+        const float Intensity = Local->Intensity *
+            (Local->IntensityUnits == ELightUnits::Candelas ? RedFactionLightingPhysical::UnitlessPerCandela : 1.0f);
+        const float Reach = ResolveRuntimeLightVisibleReach(ImportedReach, Intensity, Color, PipelineProfile);
         // Never shrinks, so a flickering light does not refresh every frame.
         if (Reach <= Local->AttenuationRadius + 1.0f) return;
         Local->SetAttenuationRadius(Reach);
@@ -4524,7 +4570,6 @@ namespace
     // Unreal keeps its lighting but shows colour the way Original does: no film
     // curve, gamut or blue shifts, vignette or local contrast reshaping.
     constexpr float SourceGradeContrast = 1.2f;
-    constexpr float SourceGradeSaturation = 1.1f;
 
     // The grade works on ACEScg colours.
     FVector3f ToAcesCg(const FLinearColor& C)
@@ -4553,9 +4598,10 @@ namespace
     {
         const FVector3f In = ToAcesCg(Color);
         const float Grey = AcesCgLuminance(In);
-        const auto Channel = [Grey](const float V)
+        const float Saturation = RedFactionLightingPhase1::GradeSaturation();
+        const auto Channel = [Grey, Saturation](const float V)
         {
-            return FMath::Pow(FMath::Max(Grey + (V - Grey) * SourceGradeSaturation, 0.0f), SourceGradeContrast);
+            return FMath::Pow(FMath::Max(Grey + (V - Grey) * Saturation, 0.0f), SourceGradeContrast);
         };
         return FromAcesCg(FVector3f(Channel(In.X), Channel(In.Y), Channel(In.Z)));
     }
@@ -4571,7 +4617,7 @@ namespace
         const auto Uncontrast = [](const float V) { return FMath::Pow(FMath::Max(V, 0.0f), 1.0f / SourceGradeContrast); };
         FVector3f Out(Uncontrast(Target.X), Uncontrast(Target.Y), Uncontrast(Target.Z));
         const float Grey = AcesCgLuminance(Out);
-        Out = FVector3f(Grey) + (Out - FVector3f(Grey)) / SourceGradeSaturation;
+        Out = FVector3f(Grey) + (Out - FVector3f(Grey)) / RedFactionLightingPhase1::GradeSaturation();
         FLinearColor Result = FromAcesCg(Out);
         Result = FLinearColor(FMath::Max(Result.R, 0.0f), FMath::Max(Result.G, 0.0f), FMath::Max(Result.B, 0.0f));
         Result *= Luminance / FMath::Max(Result.GetLuminance(), KINDA_SMALL_NUMBER);
@@ -4610,7 +4656,7 @@ namespace
         Settings.bOverride_ColorGain = true;
         Settings.ColorGain = FVector4(1.0, 1.0, 1.0, 1.4);
         Settings.bOverride_ColorSaturation = true;
-        Settings.ColorSaturation = FVector4(1.0, 1.0, 1.0, SourceGradeSaturation);
+        Settings.ColorSaturation = FVector4(1.0, 1.0, 1.0, RedFactionLightingPhase1::GradeSaturation());
         Settings.bOverride_ColorCorrectionHighlightsMin = true;
         Settings.ColorCorrectionHighlightsMin = 0.5f;
         Settings.bOverride_ColorGainHighlights = true;
@@ -11294,35 +11340,42 @@ namespace
             BestMinimumAreaSquared[Cell(A, A + 1)] =
                 TNumericLimits<double>::Max();
         }
-        for (int32 Span = 2; Span < Count; ++Span)
+        // A face can itself be a sliver, millimetres long and a millionth wide.
+        // Then no triangle of it reaches the usual size; take any that is the
+        // right way round before giving the whole cut up.
+        for (const double Smallest : {UE_DOUBLE_SMALL_NUMBER, 0.0})
         {
-            for (int32 A = 0; A + Span < Count; ++A)
+            if (SplitCorners[Cell(0, Count - 1)] != INDEX_NONE) break;
+            for (int32 Span = 2; Span < Count; ++Span)
             {
-                const int32 C = A + Span;
-                for (int32 B = A + 1; B < C; ++B)
+                for (int32 A = 0; A + Span < Count; ++A)
                 {
-                    const double Left = BestMinimumAreaSquared[Cell(A, B)];
-                    const double Right = BestMinimumAreaSquared[Cell(B, C)];
-                    if (Left <= 0.0 || Right <= 0.0)
+                    const int32 C = A + Span;
+                    for (int32 B = A + 1; B < C; ++B)
                     {
-                        continue;
-                    }
-                    const FVector Cross = FVector::CrossProduct(
-                        Positions[B] - Positions[A],
-                        Positions[C] - Positions[A]);
-                    const double AreaSquared = Cross.SizeSquared();
-                    if (!FMath::IsFinite(AreaSquared) ||
-                        AreaSquared <= UE_DOUBLE_SMALL_NUMBER ||
-                        FVector::DotProduct(Cross, Normal) <= UE_DOUBLE_SMALL_NUMBER)
-                    {
-                        continue;
-                    }
-                    const double MinimumAreaSquared =
-                        FMath::Min3(Left, Right, AreaSquared);
-                    if (MinimumAreaSquared > BestMinimumAreaSquared[Cell(A, C)])
-                    {
-                        BestMinimumAreaSquared[Cell(A, C)] = MinimumAreaSquared;
-                        SplitCorners[Cell(A, C)] = B;
+                        const double Left = BestMinimumAreaSquared[Cell(A, B)];
+                        const double Right = BestMinimumAreaSquared[Cell(B, C)];
+                        if (Left <= 0.0 || Right <= 0.0)
+                        {
+                            continue;
+                        }
+                        const FVector Cross = FVector::CrossProduct(
+                            Positions[B] - Positions[A],
+                            Positions[C] - Positions[A]);
+                        const double AreaSquared = Cross.SizeSquared();
+                        if (!FMath::IsFinite(AreaSquared) ||
+                            AreaSquared <= Smallest ||
+                            FVector::DotProduct(Cross, Normal) <= Smallest)
+                        {
+                            continue;
+                        }
+                        const double MinimumAreaSquared =
+                            FMath::Min3(Left, Right, AreaSquared);
+                        if (MinimumAreaSquared > BestMinimumAreaSquared[Cell(A, C)])
+                        {
+                            BestMinimumAreaSquared[Cell(A, C)] = MinimumAreaSquared;
+                            SplitCorners[Cell(A, C)] = B;
+                        }
                     }
                 }
             }
@@ -11464,6 +11517,18 @@ namespace
         TestFalse(TEXT("Warped ordered loops fail before partial emission"),
             TriangulateUnrealGeoOrderedBoundary({{0,0,0},{2,0,0},{2,2,1},{0,2,0}},Thin,Error,true));
         TestTrue(TEXT("Rejected loop publishes no partial triangles"),Thin.IsEmpty());
+        // Real faces out of dm12 and dm07 that made whole blasts leave no hole.
+        const TArray<TArray<FVector>> Slivers = {
+            {{-175,-300,-200},{-175.00000013906782,-320.99853916108077,-200},{-175.00000000160713,-1486.3750287473479,-200},{-175,-1500.0000953674316,-200}},
+            {{-1006.7245643523403,-224.99983602523614,550},{-1000,-224.99983310699463,550},{-876.1848872629123,-224.99980949113603,550},{-999.99999999999966,-224.99983465836999,550}},
+            {{6599.9101566009413,12682.802718700341,2625.0899320020158},{6599.9266836923507,12694.175930118865,2625.0733886117},{6599.926710297359,12694.194238505988,2625.0733619804537},{6599.9267058455016,12694.18153584004,2625.0733664367017}},
+        };
+        for (const TArray<FVector>& Sliver : Slivers)
+        {
+            TArray<int32> Triangles;
+            TestTrue(TEXT("A sliver of a face can still be cut up"),TriangulateUnrealGeoOrderedBoundary(Sliver,Triangles,Error,true));
+            TestEqual(TEXT("A cut up sliver keeps every corner"),Triangles.Num(),(Sliver.Num()-2)*3);
+        }
         const TArray<TArray<FVector>> EarOrderCases = {
             {{0,1,0},{0,0,0},{1,0,0},{2,1.e-6,0}},
             {{0,1,0},{0,0,0},{1,0,0},{2,1.e-6,0},{3,3.e-6,0}},
@@ -15073,7 +15138,8 @@ namespace
                     !Child.WorldOrigin.ContainsNaN() &&
                     (Child.RfCutterId != INDEX_NONE || !bCurrentOperationSchema) &&
                     IsRfGeomodCutterValidForOperation(Child.RfCutterId, Operation.Kind) &&
-                    Child.SourceRoomId >= (bCurrentOperationSchema ? 0 : INDEX_NONE) &&
+                    // Room ids are 32 bits without a sign; dm02 uses the upper half.
+                    (!bCurrentOperationSchema || Child.SourceRoomId != INDEX_NONE) &&
                     !Child.CutterOrientation.ContainsNaN() &&
                     Child.CutterOrientation.IsNormalized() &&
                     FMath::IsFinite(Child.EffectiveRadius) &&
@@ -15306,7 +15372,6 @@ namespace
                 Operation.Radius < 1.0f ||
                 !FMath::IsFinite(Operation.ImpulseStrength) ||
                 !IsRfGeomodCutterValidForOperation(Operation.RfCutterId, Operation.Kind) ||
-                Operation.SourceRoomId < INDEX_NONE ||
                 !bPipelineMetadataIsValid ||
                 bDuplicatesRetailAdmissionRecord ||
                 (Operation.bClipCraterExteriorToImpactPlane &&
@@ -24514,6 +24579,25 @@ bool FUnrealGeoMixedPipelineReplayTest::RunTest(const FString& Parameters)
     const int64 BeforeCanonicalTamperHash = LevelActor->GetUnrealGeoTopologyHash();
     const int64 BeforeCanonicalTamperGeneration =
         LevelActor->GetUnrealGeoTopologyGeneration();
+    // dm02 numbers its rooms from 0x80000000 up, which is below zero here.
+    TArray<FUnrealGeoOperationRecord> HighRoomHistory = MixedHistory;
+    for (FUnrealGeoOperationRecord& Record : HighRoomHistory)
+    {
+        Record.SourceRoomId = static_cast<int32>(static_cast<uint32>(Record.SourceRoomId) | 0x80000000u);
+        for (FUnrealGeoRfChildOperationRecord& Child : Record.RfChildOperations)
+        {
+            Child.SourceRoomId = static_cast<int32>(static_cast<uint32>(Child.SourceRoomId) | 0x80000000u);
+        }
+    }
+    FString HighRoomError;
+    TestTrue(
+        TEXT("Replay accepts room ids that use all 32 bits"),
+        ValidateUnrealGeoOperationRecords(HighRoomHistory, HighRoomError));
+    HighRoomHistory[0].SourceRoomId = INDEX_NONE;
+    HighRoomHistory[0].RfChildOperations[0].SourceRoomId = INDEX_NONE;
+    TestFalse(
+        TEXT("Replay still refuses a current record without a room"),
+        ValidateUnrealGeoOperationRecords(HighRoomHistory, HighRoomError));
     TArray<FUnrealGeoOperationRecord> RoomTamperedHistory = MixedHistory;
     RoomTamperedHistory[0].SourceRoomId += 1000;
     constexpr int32 CommittedDebrisIdCursorWithGap = 73;
@@ -27688,8 +27772,12 @@ bool FRedFactionFogGradeTintTest::RunTest(const FString& Parameters)
     }
     const FLinearColor Yellow = FColor(97, 60, 8).ReinterpretAsLinear();
     const FLinearColor Uncorrected = ApplySourceGradeTint(Yellow);
-    TestTrue(TEXT("Without that, a yellow fog loses its blue"),
-        Uncorrected.B / Uncorrected.GetLuminance() < 0.7f * Yellow.B / Yellow.GetLuminance());
+    // The milder grade of RF.LightingPhase1 takes less of it.
+    if (!RedFactionLightingPhase1::IsEnabled())
+    {
+        TestTrue(TEXT("Without that, a yellow fog loses its blue"),
+            Uncorrected.B / Uncorrected.GetLuminance() < 0.7f * Yellow.B / Yellow.GetLuminance());
+    }
     TestEqual(TEXT("Black fog stays black"), ResolveGradeCompensatedFogColor(FLinearColor::Black), FLinearColor::Black);
     TestEqual(TEXT("Clear air keeps the sun"), ResolveSunTransmissionThroughFog(0.0f), 1.0f);
     TestTrue(TEXT("Thicker fog dims the sun more"),
@@ -32062,6 +32150,35 @@ bool FUnrealGeoApertureTransportRuntimeTest::RunTest(
                 TunnelBounceLight->bAllowMegaLights);
 #endif
         }
+    }
+
+    if (Fixture.LevelActor->UnrealGeoApertureLightComponents.Num() == 2)
+    {
+        USpotLightComponent* Hole = Fixture.LevelActor->UnrealGeoApertureLightComponents[0];
+        const float Dark = Hole->Intensity * Hole->GetLightColor().R;
+        APointLight* Lamp = Fixture.World->SpawnActor<APointLight>(FVector(-900.0f, 0.0f, 0.0f), FRotator::ZeroRotator);
+        Lamp->PointLightComponent->SetMobility(EComponentMobility::Movable);
+        Lamp->PointLightComponent->SetIntensityUnits(ELightUnits::Lumens);
+        Lamp->PointLightComponent->SetAttenuationRadius(3000.0f);
+        Lamp->PointLightComponent->SetLightColor(FLinearColor::Red, false);
+        Fixture.LevelActor->SpawnedLevelLights.Add(Lamp);
+        const auto With = [&](const float Lumens)
+        {
+            Lamp->PointLightComponent->SetIntensity(Lumens);
+            Fixture.LevelActor->RefreshUnrealGeoApertureLights();
+            return Hole->Intensity * Hole->GetLightColor().R;
+        };
+        const float Dim = With(4000.0f);
+        const float Bright = With(8000.0f);
+        TestTrue(TEXT("A hole in a dark room is all but dark"), Dark > 0.0f && Dark < 40.0f);
+        TestTrue(TEXT("The light in a hole follows the lamps before it"),
+            Dim > Dark && FMath::IsNearlyEqual(Bright - Dark, (Dim - Dark) * 2.0f, Dim * 0.05f));
+        TestTrue(TEXT("and takes on their color"), Hole->GetLightColor().R > 0.9f && Hole->GetLightColor().B < 0.8f);
+        TestTrue(TEXT("but it never exceeds its limit"), With(1.0e8f) <= 1350.0f);
+        Lamp->SetActorLocation(FVector(900.0f, 0.0f, 0.0f));
+        TestTrue(TEXT("A lamp behind the wall adds nothing"), FMath::IsNearlyEqual(With(8000.0f), Dark, Dark * 0.01f));
+        Fixture.LevelActor->SpawnedLevelLights.Remove(Lamp);
+        Lamp->Destroy();
     }
 
     Fixture.LevelActor->GraphicsPipeline =
@@ -43328,10 +43445,11 @@ void ARedFactionImportedLevelActor::RefreshUnrealGeoApertureLights()
         const int32 ApertureRoomIndex = ResolveRuntimeLightRoomIndex(
             ImportedLevel.Rooms,
             Presentation.IncidentOpening);
-        const FLinearColor AmbientColor = ResolveModernEnvironmentAmbientColor(
-            ImportedLevel.Rooms,
-            ApertureRoomIndex,
-            LevelAmbientLightColor).GetClamped(0.0f, 1.0f);
+        const FLinearColor AmbientColor = RedFactionLightingPhase1::AmbientTint(
+            ResolveModernEnvironmentAmbientColor(
+                ImportedLevel.Rooms,
+                ApertureRoomIndex,
+                LevelAmbientLightColor)).GetClamped(0.0f, 1.0f);
         const float MaximumAmbientChannel = FMath::Max3(
             AmbientColor.R,
             AmbientColor.G,
@@ -43359,10 +43477,11 @@ void ARedFactionImportedLevelActor::RefreshUnrealGeoApertureLights()
                 RadiusScale,
             560.0f,
             1350.0f);
-        const float LightIntensity = IncidentLightIntensity *
-            (Presentation.bTunnelBounce
-                ? PipelineProfile.UnrealGeoTunnelBounceLightIntensityScale
-                : 1.0f);
+        const FLinearColor RoomLight = MeasureLightAtUnrealGeoOpening(
+            *GetWorld(),
+            SpawnedLevelLights,
+            Presentation.IncidentOpening,
+            Presentation.InwardDirection);
 
         ApertureLightComponent->SetMobility(EComponentMobility::Movable);
         ApertureLightComponent->SetWorldLocationAndRotation(
@@ -43370,14 +43489,38 @@ void ARedFactionImportedLevelActor::RefreshUnrealGeoApertureLights()
             Presentation.InwardDirection.Rotation());
         ApertureLightComponent->SetLightingChannels(true, false, false);
         ApertureLightComponent->SetIntensityUnits(ELightUnits::Lumens);
-        ApertureLightComponent->SetIntensity(LightIntensity);
         ApertureLightComponent->SetAttenuationRadius(Presentation.Reach);
-        ApertureLightComponent->SetLightColor(ApertureLightColor, false);
         ApertureLightComponent->SetUseInverseSquaredFalloff(true);
         ApertureLightComponent->SetInnerConeAngle(
             Presentation.bTunnelBounce ? 34.0f : 22.0f);
         ApertureLightComponent->SetOuterConeAngle(
             Presentation.bTunnelBounce ? 84.0f : 76.0f);
+        // The lamp stands for light that bounces about in the hole. Rock one
+        // radius away gets as much as falls on the opening, in its color, and a
+        // little more for the glow of the walls, which no lamp accounts for;
+        // a fixed strength burned the rock out to white in a dim room.
+        ApertureLightComponent->SetLightColor(FLinearColor::White, false);
+        ApertureLightComponent->SetIntensity(IncidentLightIntensity);
+        const float RockDistance = FMath::Max(Presentation.Radius, 100.0f);
+        const float FullLight = FMath::Max(
+            ApertureLightComponent->ComputeLightBrightness() / FMath::Square(RockDistance),
+            UE_SMALL_NUMBER);
+        const FLinearColor HoleLight = ApertureLightColor * UnrealGeoHoleLightMinimumShare +
+            RoomLight * (UnrealGeoHoleLightBounceShare / FullLight);
+        const float HoleMaximum = FMath::Max(FMath::Max3(HoleLight.R, HoleLight.G, HoleLight.B), UE_SMALL_NUMBER);
+        const float Strength = FMath::Min(HoleMaximum, 1.0f);
+        ApertureLightComponent->SetLightColor(
+            FLinearColor(HoleLight.R / HoleMaximum, HoleLight.G / HoleMaximum, HoleLight.B / HoleMaximum),
+            false);
+        ApertureLightComponent->SetIntensity(
+            IncidentLightIntensity * Strength *
+            (Presentation.bTunnelBounce
+                ? PipelineProfile.UnrealGeoTunnelBounceLightIntensityScale
+                : 1.0f));
+        UE_LOG(LogRedFactionImportedLevelActor, Verbose,
+            TEXT("Hole light at %s: strength=%.3f intensity=%.1f room=%s"),
+            *Presentation.IncidentOpening.ToCompactString(), Strength,
+            ApertureLightComponent->Intensity, *RoomLight.ToString());
         const float SourceRadiusScale =
             Presentation.bTunnelBounce ? 0.24f : 0.16f;
         const float SoftSourceRadiusScale =
@@ -43396,9 +43539,8 @@ void ARedFactionImportedLevelActor::RefreshUnrealGeoApertureLights()
             Presentation.bTunnelBounce
                 ? PipelineProfile.UnrealGeoTunnelBounceLightIndirectIntensity
                 : PipelineProfile.UnrealGeoCavityLightIndirectIntensity);
-        ApertureLightComponent->SetInverseExposureBlend(
-            PipelineProfile.UnrealGeoCavityLightInverseExposureBlend *
-                (Presentation.bTunnelBounce ? 0.20f : 0.40f));
+        // It follows the lamps around it, and those do not follow the exposure.
+        ApertureLightComponent->SetInverseExposureBlend(0.0f);
         ApertureLightComponent->SetAffectTranslucentLighting(
             PipelineProfile.bAffectTranslucentRuntimeLighting);
         ApertureLightComponent->SetVolumetricScatteringIntensity(
@@ -45529,11 +45671,14 @@ void ARedFactionImportedLevelActor::RefreshImportedEnvironmentLighting()
                 EnvironmentViewLocation)
             : FRfOriginalViewFogSettings();
     bUnrealFogViewSubmerged = UnrealLiquidFog.bUsesLiquidRoom;
-    const FLinearColor AmbientLightColor =
+    const FLinearColor StoredAmbientLightColor =
         ResolveModernEnvironmentAmbientColor(
             ImportedLevel.Rooms,
             EnvironmentViewRoomIndex,
             LevelAmbientLightColor);
+    const FLinearColor AmbientLightColor = bUseUnrealGraphicsPipeline
+        ? RedFactionLightingPhase1::AmbientTint(StoredAmbientLightColor)
+        : StoredAmbientLightColor;
     const bool bUsingRoomAmbientColor =
         ImportedLevel.Rooms.IsValidIndex(EnvironmentViewRoomIndex) &&
         ImportedLevel.Rooms[EnvironmentViewRoomIndex].bAmbientLight;
@@ -49347,7 +49492,10 @@ void ARedFactionImportedLevelActor::ApplyRuntimeLightIntensityPresentation(
         if (ImportedLevel.Lights.IsValidIndex(LightIndex))
         {
             const FRedFactionLevelLight& Light = ImportedLevel.Lights[LightIndex];
-            GrowRuntimeLightReach(*LightComponent, Light.Color, Light.AttenuationRadius,
+            const FColor ShownColor = GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal
+                ? RedFactionLightingPhase1::LampColor(Light.Color).ToFColor(false)
+                : Light.Color;
+            GrowRuntimeLightReach(*LightComponent, ShownColor, Light.AttenuationRadius,
                 FRedFactionGraphicsPipelineProfile::ForPipeline(GraphicsPipeline));
         }
     }
@@ -49511,6 +49659,8 @@ void ARedFactionImportedLevelActor::RefreshRuntimeLightSelection(const float Del
 
     const bool bRuntimeLightConfigurationChanged =
         !bHasAppliedRuntimeLightConfiguration ||
+        bLastAppliedLightingPhase1 != RedFactionLightingPhase1::IsEnabled() ||
+        bLastAppliedLightingPhysical != RedFactionLightingPhysical::IsEnabled() ||
         LastAppliedMaxRuntimeLights != MaxRuntimeLights ||
         LastAppliedMaxShadowedRuntimeLights != MaxShadowedRuntimeLights ||
         !FMath::IsNearlyEqual(LastAppliedRuntimeLightMaxDrawDistance, RuntimeLightMaxDrawDistance) ||
@@ -49680,6 +49830,9 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
     ActiveRuntimeLightCount = 0;
     ViewRelevantRuntimeLightCount = 0;
     LastAppliedMaxRuntimeLights = MaxRuntimeLights;
+    bLastAppliedLightingPhase1 = RedFactionLightingPhase1::IsEnabled();
+    const bool bLampUnitsChanged = bLastAppliedLightingPhysical != RedFactionLightingPhysical::IsEnabled();
+    bLastAppliedLightingPhysical = RedFactionLightingPhysical::IsEnabled();
     LastAppliedMaxShadowedRuntimeLights = MaxShadowedRuntimeLights;
     LastAppliedRuntimeLightMaxDrawDistance = RuntimeLightMaxDrawDistance;
     bHasAppliedRuntimeLightConfiguration = true;
@@ -49690,7 +49843,7 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
     // Remember what each light currently shows so the new selection can ease
     // from it. Empty on the first build, which therefore applies immediately.
     TMap<int32, float> PreviousLightIntensities;
-    if (bUseUnrealGraphicsPipeline)
+    if (bUseUnrealGraphicsPipeline && !bLampUnitsChanged)
     {
         for (const auto& Pair : RuntimeLightPresentationByIndex)
         {
@@ -49884,9 +50037,24 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
         LevelRadius = FMath::Max(ProceduralMeshComponent->Bounds.SphereRadius, LevelRadius);
     }
 
+    TSet<int32> DuplicateLightIndices;
+    if (bUseUnrealGraphicsPipeline)
+    {
+        const auto StateOf = [this](const int32 Index)
+        {
+            return ResolveRuntimeLightState(RuntimeLightStates, Index, ImportedLevel.Lights[Index]);
+        };
+        DuplicateLightIndices = RedFactionLightingPhase1::FindDuplicates(ImportedLevel.Lights,
+            [&](const int32 Index) { return IsRuntimeEligibleImportedLight(ImportedLevel.Lights[Index], StateOf(Index)); },
+            [&](const int32 Index)
+            {
+                const FRedFactionRuntimeLightState* State = StateOf(Index);
+                return State ? State->CurrentIntensityMultiplier : ImportedLevel.Lights[Index].Brightness;
+            });
+    }
     const int32 EligibleImportedLightCount = CountRuntimeEligibleImportedLights(
         ImportedLevel.Lights,
-        RuntimeLightStates);
+        RuntimeLightStates) - DuplicateLightIndices.Num();
     const int32 EligibleOriginalTransientLightCount =
         bUseUnrealGraphicsPipeline
         ? 0
@@ -49945,7 +50113,8 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
             RuntimeLightStates,
             LightIndex,
             Light);
-        if (!IsRuntimeEligibleImportedLight(Light, RuntimeState))
+        if (!IsRuntimeEligibleImportedLight(Light, RuntimeState) ||
+            DuplicateLightIndices.Contains(LightIndex))
         {
             continue;
         }
@@ -50532,22 +50701,41 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
             CoverageIntensityScale *
             WallLightIntensityScale *
             TubeSourceIntensityScale;
-        const float IntensityPerMultiplier =
-            (Light.bSpotLight ? 4200.0f : 3600.0f) *
-            EffectivePerLightIntensityScale;
-        const float MaximumIntensity = (Light.bSpotLight ? 50000.0f : 45000.0f) *
-            (bUseUnrealGraphicsPipeline ? 10.0f : 1.0f);
+        const bool bPhysicalLamp = bUseUnrealGraphicsPipeline && RedFactionLightingPhysical::IsEnabled();
+        const RedFactionLightingPhysical::FLamp PhysicalLamp = bPhysicalLamp
+            ? RedFactionLightingPhysical::DescribeLamp(Light, TubePresentationLength)
+            : RedFactionLightingPhysical::FLamp();
+        const ELightUnits LampUnits = bPhysicalLamp ? ELightUnits::Candelas : ELightUnits::Unitless;
+        const float LampUnitSize = bPhysicalLamp ? RedFactionLightingPhysical::UnitlessPerCandela : 1.0f;
+        // A physical lamp moved off its wall is still dimmed: the lightmap
+        // shows its bright patch already.
+        const float IntensityPerMultiplier = bPhysicalLamp
+            ? PhysicalLamp.CandelaPerBrightness * WallLightIntensityScale
+            : (Light.bSpotLight ? 4200.0f : 3600.0f) *
+                EffectivePerLightIntensityScale;
+        const float MaximumIntensity = bPhysicalLamp
+            ? PhysicalLamp.MaximumCandela * WallLightIntensityScale
+            : (Light.bSpotLight ? 50000.0f : 45000.0f) *
+                (bUseUnrealGraphicsPipeline ? 10.0f : 1.0f);
+        const FLinearColor LampColor = bUseUnrealGraphicsPipeline
+            ? RedFactionLightingPhase1::LampColor(Light.Color)
+            : Light.Color.ReinterpretAsLinear();
         const float VisibleReach = ResolveRuntimeLightVisibleReach(
             Light.AttenuationRadius,
-            FMath::Clamp(Candidate.Brightness * IntensityPerMultiplier, 0.0f, MaximumIntensity),
-            Light.Color,
+            LampUnitSize * FMath::Clamp(Candidate.Brightness * IntensityPerMultiplier, 0.0f, MaximumIntensity),
+            LampColor.ToFColor(false),
             PipelineProfile);
         // Zero disables UE's draw-distance cull for modern lights.
         const float PerLightMaxDrawDistance = bUseUnrealGraphicsPipeline
             ? 0.0f
             : EffectiveRuntimeLightMaxDrawDistance;
-        const FRuntimeLightSourceShape SourceShape =
+        FRuntimeLightSourceShape SourceShape =
             ResolveRuntimeLightSourceShape(Light, PipelineProfile);
+        if (PhysicalLamp.SourceRadiusCentimeters > 0.0f)
+        {
+            SourceShape.SourceRadiusCentimeters = PhysicalLamp.SourceRadiusCentimeters;
+            SourceShape.SoftSourceRadiusCentimeters = 0.0f;
+        }
         const float RuntimeLightDistanceFadeRange =
             ResolveRuntimeLightDistanceFadeRange(
                 PerLightMaxDrawDistance,
@@ -50564,7 +50752,7 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
                 ? (bCastShadowsForThisLight
                     ? PipelineProfile.RuntimeLightVolumetricScatteringIntensity
                     : PipelineProfile.RuntimeFillLightVolumetricScatteringIntensity)
-                : (bCastShadowsForThisLight ? 0.85f : 0.35f))
+                : (bCastShadowsForThisLight ? 0.85f : 0.35f)) * PhysicalLamp.VolumetricScale
             : 0.0f;
         if (Light.bSpotLight)
         {
@@ -50590,12 +50778,13 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
                     SpotLightComponent->bAllowMegaLights = false;
                     SpotLightComponent->MarkRenderStateDirty();
 #endif
+                    SpotLightComponent->SetIntensityUnits(LampUnits);
                     SpotLightComponent->SetIntensity(FMath::Clamp(
                         Candidate.Brightness * IntensityPerMultiplier,
                         0.0f,
                         MaximumIntensity));
                     SpotLightComponent->SetAttenuationRadius(VisibleReach);
-                    SpotLightComponent->SetLightColor(Light.Color.ReinterpretAsLinear(), true);
+                    SpotLightComponent->SetLightColor(LampColor, true);
                     SpotLightComponent->SetSpecularScale(
                         PipelineProfile.RuntimeLightSpecularScale);
                     SpotLightComponent->SetSourceRadius(
@@ -50656,12 +50845,13 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
                     PointLightComponent->bAllowMegaLights = false;
                     PointLightComponent->MarkRenderStateDirty();
 #endif
+                    PointLightComponent->SetIntensityUnits(LampUnits);
                     PointLightComponent->SetIntensity(FMath::Clamp(
                         Candidate.Brightness * IntensityPerMultiplier,
                         0.0f,
                         MaximumIntensity));
                     PointLightComponent->SetAttenuationRadius(VisibleReach);
-                    PointLightComponent->SetLightColor(Light.Color.ReinterpretAsLinear(), true);
+                    PointLightComponent->SetLightColor(LampColor, true);
                     PointLightComponent->SetSpecularScale(
                         PipelineProfile.RuntimeLightSpecularScale);
                     PointLightComponent->SetSourceRadius(
@@ -50758,7 +50948,7 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
             }
             const float StartIntensity = PreviousLightIntensities.FindRef(Pair.Key);
             const float TargetIntensity = LightComponent->Intensity;
-            if (!FMath::IsNearlyEqual(StartIntensity, TargetIntensity, 1.0f))
+            if (!FMath::IsNearlyEqual(StartIntensity, TargetIntensity, bLastAppliedLightingPhysical ? 0.01f : 1.0f))
             {
                 RuntimeLightFadesByIndex.Add(Pair.Key, {StartIntensity, TargetIntensity, 0.0f});
                 LightComponent->SetIntensity(StartIntensity);
@@ -50797,6 +50987,8 @@ void ARedFactionImportedLevelActor::RebuildSpawnedLevelLights()
             InteriorFillPressure);
     }
 
+    // The lights in holes are measured from these lamps.
+    if (SpawnedLightCount > 0) RefreshUnrealGeoApertureLights();
     ApplyImportedWorldPausedState();
 }
 

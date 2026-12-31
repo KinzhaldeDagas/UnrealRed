@@ -79,6 +79,7 @@ public:
 
 private:
     friend class FRedFactionMenuAudioOwnershipTest;
+    friend class FRedFactionMenuArtworkTest;
     // The option pages (SRedFactionMainMenuPages.cpp).
     bool LoadPageArt(FString& OutError);
     void ShowPage(const FString& TextureName);
@@ -147,7 +148,10 @@ private:
     void LeavePanelSubpage();
     void ShowModal(const FString& Title, const FString& Message, const TArray<FString>& Labels, TArray<TFunction<void()>>&& Actions);
     void CloseModal();
+    TSharedRef<SWidget> BuildModalChoice(int32 ChoiceIndex);
+    TSharedPtr<FRedFactionVfFont> GetModalMessageFont() const;
     FReply HandleModalChoiceClicked(int32 ChoiceIndex);
+    void HandleModalChoiceHovered(int32 ChoiceIndex);
     EVisibility GetEntryVisibility(int32 EntryIndex) const;
     EVisibility GetSelectedOverlayVisibility(int32 EntryIndex) const;
     FSlateColor GetEntryTextColor(int32 EntryIndex) const;
@@ -169,6 +173,8 @@ private:
     FText GetModalChoiceText(int32 ChoiceIndex) const;
     FSlateColor GetModalChoiceTextColor(int32 ChoiceIndex) const;
     TOptional<FSlateRenderTransform> GetLogicalScreenRenderTransform() const;
+    // Same scale in both directions, in the middle of the window.
+    TOptional<FSlateRenderTransform> GetUniformScreenRenderTransform() const;
 
     TWeakObjectPtr<ARedFactionBrowserPlayerController> OwnerController;
     ERedFactionStartupScreen StartupScreen = ERedFactionStartupScreen::MoviePlayback;
@@ -200,6 +206,9 @@ private:
     FSlateBrush BarLeftBrush;
     FSlateBrush BarRightBrush;
     FSlateBrush TitleBrush;
+    FSlateBrush PopupTopBrush;
+    FSlateBrush PopupButtonsBrush;
+    FSlateBrush PopupSelectedBrush;
     FSlateBrush ButtonBrush;
     FSlateBrush ButtonMoreBrush;
     FSlateBrush LitButtonSelectedBrush;

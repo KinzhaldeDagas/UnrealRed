@@ -2611,6 +2611,8 @@ private:
     float LastRuntimeLightFillPressure = 0.0f;
     bool bAllRuntimeLightsActive = false;
     int32 LastAppliedMaxRuntimeLights = INDEX_NONE;
+    bool bLastAppliedLightingPhase1 = false;
+    bool bLastAppliedLightingPhysical = false;
     int32 LastAppliedMaxShadowedRuntimeLights = INDEX_NONE;
     // Previous selection, used as hysteresis so lights near the cutoff do not flip each refresh.
     TSet<int32> PreviousSelectedRuntimeLightIndices;

@@ -47,7 +47,10 @@ struct FRedFactionMovingSolidRuntime
     float NativePickupCommonRadiusRF = 0.0f;
     FVector3f NativePickupBoundsMinRF = FVector3f::ZeroVector;
     FVector3f NativePickupBoundsMaxRF = FVector3f::ZeroVector;
+    // The pose as the mesh reports it, which is not bit for bit the composed
+    // one: Unreal keeps the rotation as angles and rounds on the way back.
     FTransform NativePickupPose = FTransform::Identity;
+    FTransform NativeComposedPose = FTransform::Identity;
     bool bNativePickupBoundsReady = false;
     TArray<float> NativeAuthoredBasisRF;
     FVector3f NativeAuthoredPositionRF = FVector3f::ZeroVector;

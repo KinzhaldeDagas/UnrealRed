@@ -669,7 +669,10 @@ ERedFactionOriginalAIRouteResult FRedFactionNativeDirectedRoute::Update(FRedFact
         }
         case EStep::Target:
         {
-            if(!R.HasRoute() || !Node(R,R.FirstHint))return Finish(ERedFactionOriginalAIRouteResult::NoRoute);
+            //40F320 hands out no point before the body has once stood inside a
+            //node. An accepted route starts at a node with a clear way to the
+            //body, so one that starts a few metres off walks there first.
+            if(!R.HasRoute())return Finish(ERedFactionOriginalAIRouteResult::NoRoute);
             const auto* CurrentNode=Node(R,R.Path[R.CurrentIndex]);const auto* Previous=Node(R,R.Path[R.PreviousIndex]);
             if(!CurrentNode || !Previous)return Yield(ERedFactionOriginalAIRouteResult::Unsupported,TEXT("The directed segment endpoints are unavailable."));
             const FVector3f Segment=Sub(CurrentNode->Original,Previous->Original);

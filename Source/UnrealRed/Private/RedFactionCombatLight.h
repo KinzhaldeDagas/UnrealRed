@@ -4,6 +4,7 @@
 #include "RedFactionGlowQuads.h"
 #include "RedFactionImportTypes.h"
 #include "RedFactionLampHalo.h"
+#include "RedFactionMuzzleBlast.h"
 #include "Subsystems/WorldSubsystem.h"
 #include "RedFactionCombatLight.generated.h"
 
@@ -83,9 +84,11 @@ public:
 
     int32 NumFlashes() const { return Flashes.Num(); }
     int32 NumLit() const { return LitCount; }
+    const FRedFactionMuzzleBlast& GetBlast() const { return Blast; }
 
     virtual void Tick(float DeltaTime) override;
     virtual TStatId GetStatId() const override;
+    virtual void OnWorldBeginPlay(UWorld& InWorld) override;
     virtual void Deinitialize() override;
 
 protected:
@@ -98,11 +101,24 @@ private:
         double StartSeconds = 0.0;
         bool bAltFire = false;
         bool bDrawn = false;
+        uint32 Seed = 0;
+    };
+    // A barrel that was fired a lot goes on smoking for a moment.
+    struct FBarrel
+    {
+        TWeakObjectPtr<ARedFactionBrowserCharacter> Shooter;
+        FString WeaponName;
+        double LastShotSeconds = 0.0;
+        double NextWispSeconds = 0.0;
+        float Heat = 0.0f;
     };
 
     bool LoadTables();
     void DrawFlash(FFlash& Flash, double Age, const FVector& Eye, const FRotator& View, float HalfView,
         FRedFactionGlowQuads::FBatches& Hidden, FRedFactionGlowQuads::FBatches& OnTop);
+    void DrawBlast(FFlash& Flash, double Age, const FVector& Eye, const FRedFactionMuzzlePose& Pose,
+        const FRedFactionMuzzleFlashDefinition& Definition, const FRedFactionBlastStyle& Style);
+    void SmokeBarrels(double Now, float DeltaTime, const FVector& Eye);
     void UpdateLights(const FVector& Eye);
     void TurnOff();
 
@@ -115,6 +131,9 @@ private:
     TArray<TWeakObjectPtr<UPointLightComponent>> Lights;
     TWeakObjectPtr<AActor> Holder;
     FRedFactionGlowQuads Quads;
+    FRedFactionMuzzleBlast Blast;
+    TArray<FBarrel> Barrels;
+    uint32 ShotCount = 0;
     int32 LitCount = 0;
     bool bTablesLoaded = false;
 };

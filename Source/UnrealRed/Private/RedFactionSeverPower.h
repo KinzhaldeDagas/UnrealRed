@@ -18,6 +18,8 @@ struct FRedFactionSeverPower
     float EndReach = 100000.0f;
     // Also takes what lies next to the wound when it struck the trunk.
     bool bTears = false;
+    // What it strikes flies to pieces instead of coming off whole.
+    bool bBursts = false;
 };
 
 FRedFactionSeverPower GetRedFactionSeverPower(const FString& WeaponName, const FString& DamageTypeName, float Damage, bool bBlast);

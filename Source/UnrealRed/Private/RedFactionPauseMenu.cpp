@@ -8,6 +8,7 @@
 #include "RedFactionBrowserCharacter.h"
 #include "RedFactionCampaign.h"
 #include "RedFactionGlassPhysics.h"
+#include "RedFactionMuzzleBlast.h"
 #include "RedFactionGraphicsPipeline.h"
 #include "RedFactionSky.h"
 #include "RedFactionUnrealAudio.h"
@@ -67,6 +68,7 @@ float ARedFactionBrowserPlayerController::GetMenuSetting(const ERedFactionSettin
     case ERedFactionSetting::DayCycle: return FRedFactionSky::IsCycleEnabled();
     case ERedFactionSetting::UnrealAudio: return FRedFactionUnrealAudio::IsEnabled();
     case ERedFactionSetting::GlassPhysics: return URedFactionGlassPhysicsSubsystem::IsSettingOn();
+    case ERedFactionSetting::MuzzleBlast: return FRedFactionMuzzleBlast::IsEnabled();
     case ERedFactionSetting::GeoRegionDamage: return bDamageKeptToGeoRegions;
     case ERedFactionSetting::AI: return AIPipeline == ERedFactionAIPipeline::Unreal;
     case ERedFactionSetting::FrameRate: return Console(TEXT("RF.UnrealFrameRate"), 60.0f);
@@ -104,6 +106,7 @@ void ARedFactionBrowserPlayerController::SetMenuSetting(const ERedFactionSetting
     case ERedFactionSetting::DayCycle: FRedFactionSky::SetCycleEnabled(bOn); break;
     case ERedFactionSetting::UnrealAudio: FRedFactionUnrealAudio::SetEnabled(bOn); break;
     case ERedFactionSetting::GlassPhysics: URedFactionGlassPhysicsSubsystem::SetSetting(bOn); break;
+    case ERedFactionSetting::MuzzleBlast: FRedFactionMuzzleBlast::SetEnabled(bOn); break;
     case ERedFactionSetting::GeoRegionDamage: SetDamageKeptToGeoRegions(bOn); break;
     case ERedFactionSetting::Difficulty:
         Value = FMath::RoundToFloat(Value);

@@ -1,0 +1,297 @@
+{
+ "schema": 1,
+ "about": "Photometric properties for the Unreal look's level lamps (RF.LightingPhysical). Read by RedFactionLightingPhysical.cpp and checked by docs/lighting/validate_photometry.py.",
+ "calibration": {
+  "authored_unit_illuminance_lux": 50.0,
+  "status": "fitted",
+  "meaning": "Illuminance an authored brightness of 1 stands for at the lamp, falling linearly to zero at the authored range. Candela = lux * range_m^2 / 12, which puts the same light into the lamp's reach as the authored linear falloff.",
+  "basis": "The only free constant. Chosen so a 2.5 m lamp keeps the 26 cd (about 330 lm) it already had. It is a fit to this game, not a measurement."
+ },
+ "white_light": {
+  "max_duv": 0.006,
+  "applies_below_duv": 0.03,
+  "status": "unverified",
+  "basis": "Real white lamps lie close to the Planckian locus. The 0.006 limit is the commonly quoted ANSI C78.377 tolerance; the standard itself was not read. Colours further off than applies_below_duv are treated as filtered lamps and left alone."
+ },
+ "lamps": {
+  "incandescent_40w": {
+   "flux_lm": 450,
+   "cct_k": 2700,
+   "cri": null,
+   "watts": 40,
+   "source_radius_cm": 3.0,
+   "emission": "isotropic",
+   "spd": {
+    "model": "planckian",
+    "kelvin": 2700
+   },
+   "status": "secondary",
+   "source": "energy_star_brightness"
+  },
+  "incandescent_150w": {
+   "flux_lm": 2600,
+   "cct_k": 2700,
+   "cri": null,
+   "watts": 150,
+   "source_radius_cm": 3.3,
+   "emission": "isotropic",
+   "spd": {
+    "model": "planckian",
+    "kelvin": 2700
+   },
+   "status": "secondary",
+   "source": "energy_star_brightness"
+  },
+  "incandescent_25w": {
+   "flux_lm": 210,
+   "cct_k": 2700,
+   "cri": null,
+   "watts": 25,
+   "source_radius_cm": 3.0,
+   "emission": "isotropic",
+   "spd": {
+    "model": "planckian",
+    "kelvin": 2700
+   },
+   "status": "secondary",
+   "source": "mcmaster_25w"
+  },
+  "fluorescent_f32t8_841": {
+   "flux_lm": 2950,
+   "cct_k": 4100,
+   "cri": 85,
+   "watts": 32,
+   "source_radius_cm": 1.27,
+   "source_length_cm": 120.65,
+   "emission": "lambertian_tube",
+   "spd": {
+    "model": "none",
+    "reason": "no measured spectrum with clear redistribution terms was found"
+   },
+   "status": "datasheet",
+   "source": "tcp_31032841"
+  },
+  "hps_400w": {
+   "flux_lm": 51000,
+   "cct_k": 2100,
+   "cri": 22,
+   "watts": 400,
+   "source_radius_cm": 2.9,
+   "emission": "isotropic",
+   "spd": {
+    "model": "none",
+    "reason": "as above; a line spectrum must not be replaced by a Planckian one"
+   },
+   "status": "datasheet_listing",
+   "source": "howard_lu400"
+  },
+  "metal_halide_400w": {
+   "flux_lm": 36000,
+   "cct_k": 4000,
+   "cri": 65,
+   "watts": 400,
+   "source_radius_cm": 4.4,
+   "emission": "isotropic",
+   "spd": {
+    "model": "none",
+    "reason": "as above"
+   },
+   "status": "datasheet_listing",
+   "source": "philips_mh400"
+  },
+  "chemical_light_stick": {
+   "flux_lm": 51,
+   "cct_k": null,
+   "cri": null,
+   "watts": 0,
+   "source_radius_cm": 0.75,
+   "emission": "lambertian_tube",
+   "spd": {
+    "model": "none",
+    "reason": "no data found"
+   },
+   "status": "upper_bound",
+   "source": "campsaver_stick"
+  }
+ },
+ "classes": {
+  "tube_fixture": {
+   "lamp": "fluorescent_f32t8_841",
+   "max_lamps": 4,
+   "per_length": true,
+   "volumetric": 1.0
+  },
+  "office_panel": {
+   "lamp": "fluorescent_f32t8_841",
+   "max_lamps": 4,
+   "volumetric": 1.0
+  },
+  "mine_lamp": {
+   "lamp": "incandescent_150w",
+   "max_lamps": 1,
+   "volumetric": 1.0
+  },
+  "practical": {
+   "lamp": "incandescent_150w",
+   "max_lamps": 2,
+   "volumetric": 1.0
+  },
+  "accent": {
+   "lamp": "incandescent_40w",
+   "max_lamps": 1,
+   "volumetric": 1.0
+  },
+  "signal": {
+   "lamp": "incandescent_25w",
+   "max_lamps": 1,
+   "volumetric": 1.0
+  },
+  "spot_fixture": {
+   "lamp": "metal_halide_400w",
+   "max_lamps": 1,
+   "volumetric": 1.0
+  },
+  "flood": {
+   "lamp": "hps_400w",
+   "max_lamps": 1,
+   "volumetric": 1.0
+  },
+  "glowstick": {
+   "lamp": "chemical_light_stick",
+   "max_lamps": 1,
+   "volumetric": 1.0
+  },
+  "fill": {
+   "lamp": null,
+   "max_lamps": 0,
+   "volumetric": 0.0,
+   "note": "Stands for bounced light, not a fixture: no flux limit, no volumetric glow."
+  }
+ },
+ "atmosphere_reference": {
+  "used_by_game": false,
+  "mars_dust": {
+   "single_scattering_albedo": 0.914,
+   "asymmetry": 0.724,
+   "status": "secondary",
+   "source": "mars_reflectors"
+  },
+  "note": "Recorded for later work. The Mars sky and level fog are unchanged."
+ },
+ "sources": {
+  "tcp_31032841": {
+   "title": "TCP 31032841 F32T8/841 lamp datasheet",
+   "url": "https://elliottelectric.com/Media/31032841-TCP",
+   "use": "Figures read from the document. Its fields give CRI as both 85 and 82."
+  },
+  "energy_star_brightness": {
+   "title": "ENERGY STAR, Learn About Brightness",
+   "url": "https://www.energystar.gov/products/learn-about-brightness",
+   "use": "Search summary; minimum lumens for a replacement of each incandescent wattage."
+  },
+  "mcmaster_25w": {
+   "title": "McMaster-Carr 25 W light bulbs",
+   "url": "https://www.mcmaster.com/light-bulbs/wattage~25w",
+   "use": "Search summary."
+  },
+  "howard_lu400": {
+   "title": "Howard LU400 specifications",
+   "url": "https://manualmachine.com/howardindustries/lu400/16809649-specifications",
+   "use": "Search summary. Other makers state 50,000 lm."
+  },
+  "philips_mh400": {
+   "title": "Philips MH400/U",
+   "url": "https://www.assets.signify.com/is/content/Signify/928601172301_NA.en_US.PROF.FP",
+   "use": "Search summary; vertical burning position."
+  },
+  "campsaver_stick": {
+   "title": "Cyalume light sticks, retailer category",
+   "url": "https://www.campsaver.com/cyalume-lightsticks.html",
+   "use": "Search summary; 'less than 51 lumens' is a shop category, not a measurement."
+  },
+  "mars_reflectors": {
+   "title": "Doubling Sunlight for a Human Mars Base (arXiv 2609.00538)",
+   "url": "https://arxiv.org/pdf/2609.00538",
+   "use": "Search summary."
+  }
+ },
+ "reference_datasets": [
+  {
+   "name": "Poly Haven HDRIs",
+   "url": "https://polyhaven.com/license",
+   "licence": "CC0",
+   "bundled": false,
+   "note": "Free to use and ship."
+  },
+  {
+   "name": "MIT Multi-Illumination",
+   "url": "https://projects.csail.mit.edu/illumination/",
+   "licence": "CC BY 4.0",
+   "bundled": false,
+   "note": "The page states no absolute photometric calibration, so it can judge colour but not brightness."
+  },
+  {
+   "name": "pbrt-v4",
+   "url": "https://github.com/mmp/pbrt-v4",
+   "licence": "Apache-2.0",
+   "bundled": false,
+   "note": "Not installed here."
+  },
+  {
+   "name": "Laval Photometric Indoor HDR",
+   "url": "http://www.hdrdb.com/indoor-hdr-photometric/",
+   "licence": "signed agreement for non-profit or educational bodies, per the ICCV 2023 supplement",
+   "bundled": false,
+   "note": "Site refused connections on 2026-12-31."
+  },
+  {
+   "name": "Laval Outdoor HDR",
+   "url": "http://www.hdrdb.com/",
+   "licence": "not verified",
+   "bundled": false,
+   "note": "Same site."
+  },
+  {
+   "name": "CIE standard illuminant D65",
+   "url": "https://cie.co.at/datatable/cie-standard-illuminant-d65",
+   "licence": "not stated on the page",
+   "bundled": false,
+   "note": "DOI 10.25039/CIE.DS.hjfjmt59"
+  },
+  {
+   "name": "LSPDD",
+   "url": "https://lspdd.org/",
+   "licence": "not verified",
+   "bundled": false,
+   "note": "Page needs JavaScript; terms not read."
+  },
+  {
+   "name": "IES-Library",
+   "url": "https://ieslibrary.com/miscellaneous/terms-conditions",
+   "licence": "private or internal business use; no redistribution",
+   "bundled": false,
+   "note": "Must not ship with the game."
+  },
+  {
+   "name": "Bruneton atmospheric scattering",
+   "url": "https://ebruneton.github.io/precomputed_atmospheric_scattering/",
+   "licence": "not stated on the page",
+   "bundled": false,
+   "note": ""
+  },
+  {
+   "name": "Hosek-Wilkie sky model",
+   "url": "https://cgg.mff.cuni.cz/projects/SkylightModelling/",
+   "licence": "not stated on the page",
+   "bundled": false,
+   "note": ""
+  },
+  {
+   "name": "Radiance",
+   "url": "https://www.radiance-online.org/",
+   "licence": "not stated on the home page",
+   "bundled": false,
+   "note": "Not installed here."
+  }
+ ]
+}

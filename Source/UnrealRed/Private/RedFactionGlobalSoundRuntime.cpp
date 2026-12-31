@@ -1138,6 +1138,9 @@ namespace RedFactionSourceBoundSoundPrivate
         }
         if (!Voice.IsValid())
         {
+            // The engine makes no voice for a short sound nobody is near enough to hear.
+            // The source-bound calls still say that no voice was made, but it is no error.
+            if (HeldWorld.IsValid() && HeldWorld->GetAudioDeviceRaw()) { Error.Reset(); return !Expected; }
             Error = FString::Printf(TEXT("Unable to spawn sounds.tbl event %d (%s)."), EventIndex, *Definition.FileName);
             return false;
         }

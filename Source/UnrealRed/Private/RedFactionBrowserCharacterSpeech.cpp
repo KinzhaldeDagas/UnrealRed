@@ -1754,10 +1754,11 @@ bool ARedFactionBrowserCharacter::RefreshDecodedEntitySpeechReferencePoint(
     {
         if (!PrepareDecodedEntitySpeechEyeOffsets(OutError)) return false;
         int32 Current=INDEX_NONE,Pending=INDEX_NONE;
-        if (bConstructorInitialization && ActiveStateAnimationKey.IsEmpty() && PreviousStateAnimationKey.IsEmpty())
+        if (ActiveStateAnimationKey.IsEmpty() && PreviousStateAnimationKey.IsEmpty())
         {
             // Native constructor initializes current0/pending-1 before its
-            // body planner. No host state has been published at this boundary.
+            // body planner. No host state has been published at this boundary,
+            // which for a freshly spawned bot can also be the first refresh.
             Current=0;
         }
         else if (PreviousStateAnimationKey.IsEmpty())
@@ -1781,7 +1782,8 @@ bool ARedFactionBrowserCharacter::RefreshDecodedEntitySpeechReferencePoint(
         }
         if (Current==INDEX_NONE)
         {
-            OutError=TEXT("The host speech current state is outside the native canonical state registry.");
+            OutError=FString::Printf(TEXT("The host speech current state '%s' (before it '%s') is outside the native canonical state registry."),
+                *ActiveStateAnimationKey,*PreviousStateAnimationKey);
             return false;
         }
         FRedFactionEntitySpeechReferenceFrame CommonFrame;

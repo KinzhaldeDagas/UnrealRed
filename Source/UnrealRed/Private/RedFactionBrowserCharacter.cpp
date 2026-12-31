@@ -1,4 +1,5 @@
 #include "RedFactionBrowserCharacter.h"
+#include "RedFactionBlood.h"
 #include "RedFactionCampaign.h"
 #include "RedFactionVehicleActor.h"
 #include "RedFactionGameSettings.h"
@@ -24177,6 +24178,15 @@ bool FRedFactionUnrealRagdollRuntimeTest::RunTest(
         TEXT("The hidden source leaves no invisible post where it died"),
         Fixture.SourceCharacter->GetActorEnableCollision());
     TestTrue(
+        TEXT("The corpse collides with its limbs and not with a standing capsule"),
+        Fixture.Corpse->GetActorEnableCollision() &&
+            Fixture.Corpse->GetCapsuleComponent()->GetCollisionEnabled() == ECollisionEnabled::NoCollision &&
+            !Fixture.Corpse->UnrealRagdollBodies.ContainsByPredicate([](const UCapsuleComponent* Body)
+            {
+                return !Body || Body->GetCollisionEnabled() == ECollisionEnabled::NoCollision ||
+                    Body->GetCollisionResponseToChannel(ECC_Visibility) != ECR_Block;
+            }));
+    TestTrue(
         TEXT("Unreal Experience activates the retained articulated ragdoll"),
         Fixture.Corpse->bUnrealRagdollActive);
     TestTrue(
@@ -26619,6 +26629,15 @@ bool FRedFactionPreviewEnemyWeaponReadinessTest::RunTest(const FString& Paramete
     TestTrue(
         TEXT("A missing ready_to_idle slot leaves ready state unchanged"),
         Character->bPreviewEnemyWeaponReady);
+
+    Character->bPreviewEnemyOriginalHumanoidDefinition = true;
+    Character->bPreviewEnemyWeaponReady = false;
+    Character->bPreviewEnemyHasCombatTarget = true;
+    Character->UpdatePreviewEnemyWeaponReadiness();
+    TestTrue(
+        TEXT("A humanoid without an idle_to_ready slot is ready immediately too"),
+        Character->bPreviewEnemyWeaponReady);
+    Character->bPreviewEnemyOriginalHumanoidDefinition = false;
 
     Character->bPreviewEnemyWeaponReadinessTransitionsSuppressed = true;
     Character->ReleaseRuntimeMemory();
@@ -33147,6 +33166,20 @@ bool ARedFactionBrowserCharacter::PlayWeaponAltLockSound(
     return true;
 }
 
+// The original's entity table asks for a few death sounds under a name its sound
+// table spells differently ("Tech1 Death Spin L" for "Tech Death Spin L", "Human
+// Death Head Forward" for "... 1"), so those deaths are silent there. They stay
+// so in the Original look; the Unreal look plays the sound that was meant.
+static const TArray<FRedFactionFoleySoundVariant>* FindFoleySoundSet(const UObject* Context, const FString& Name)
+{
+    const auto& Sets = GRedFactionCharacterDefinitionCache.FoleySoundSets;
+    const TArray<FRedFactionFoleySoundVariant>* Found = Sets.Find(NormalizeLookupKey(Name));
+    if ((Found && !Found->IsEmpty()) || !Name.Contains(TEXT("Death")) ||
+        URedFactionGraphicsPipelineSubsystem::ResolveGraphicsPipeline(Context) != ERedFactionGraphicsPipeline::Unreal) return Found;
+    if (const auto* Numbered = Sets.Find(NormalizeLookupKey(Name + TEXT(" 1")))) return Numbered;
+    return Sets.Find(NormalizeLookupKey(Name.Replace(TEXT("Tech1 "), TEXT("Tech "))));
+}
+
 bool ARedFactionBrowserCharacter::PlayStreamedFoleySoundSet(
     const FString& SoundSetName,
     UAudioComponent* AudioComponent,
@@ -33162,7 +33195,7 @@ bool ARedFactionBrowserCharacter::PlayStreamedFoleySoundSet(
     }
 
     const TArray<FRedFactionFoleySoundVariant>* SoundVariants =
-        GRedFactionCharacterDefinitionCache.FoleySoundSets.Find(NormalizeLookupKey(SoundSetName));
+        FindFoleySoundSet(this, SoundSetName);
     if (!SoundVariants || SoundVariants->Num() == 0)
     {
         OutError = FString::Printf(TEXT("The Red Faction foley sound set %s has no decoded variants."), *SoundSetName);
@@ -33292,8 +33325,7 @@ bool ARedFactionBrowserCharacter::PlayStreamedFoleySoundSetAtLocation(
     }
 
     const TArray<FRedFactionFoleySoundVariant>* SoundVariants =
-        GRedFactionCharacterDefinitionCache.FoleySoundSets.Find(
-            NormalizeLookupKey(SoundSetName));
+        FindFoleySoundSet(this, SoundSetName);
     if (!SoundVariants || SoundVariants->Num() == 0)
     {
         OutError = FString::Printf(
@@ -33357,7 +33389,9 @@ bool ARedFactionBrowserCharacter::PlayStreamedFoleySoundSetAtLocation(
             0.0f,
             Attenuation,
             nullptr,
-            true))
+            true) &&
+        // The engine makes no voice for a short sound nobody is near enough to hear.
+        !(GetWorld() && GetWorld()->GetAudioDeviceRaw()))
     {
         OutError = FString::Printf(
             TEXT("Unable to spawn decoded impact Foley variant %s."),
@@ -34151,6 +34185,12 @@ void ARedFactionBrowserCharacter::UpdatePendingWeaponSwitch()
 
 void ARedFactionBrowserCharacter::DispatchRetailFootstepTrigger(const int32 TriggerIndex)
 {
+    if (URedFactionBloodSubsystem* Blood = URedFactionBloodSubsystem::Find(this))
+    {
+        const FVector Side = GetActorRightVector() * (TriggerIndex == 0 ? -11.0 : 11.0);
+        Blood->Step(this, GetActorLocation() + Side - FVector(0.0, 0.0, GetCapsuleComponent()->GetScaledCapsuleHalfHeight()),
+            GetVelocity().Size2D() > 20.0 ? GetVelocity().GetSafeNormal2D() : GetActorForwardVector(), TriggerIndex == 0);
+    }
     if ((TriggerIndex != 0 && TriggerIndex != 1) || FootstepSoundSetNames.Num() == 0)
     {
         return;
@@ -35468,6 +35508,7 @@ void ARedFactionBrowserCharacter::UpdateDecodedDeathFinalization()
     if (!Scope.ClassCurrent()) return;
     bDeathPresentationFinalized = true; Scope.bFinalized = true;
     DeathFinalizationTimeSeconds = FinalizationTime;
+    RefreshDeathCollision();
     const TWeakObjectPtr<URedFactionBurnWorldSubsystem> Burn = URedFactionBurnWorldSubsystem::Find(this);
     if (!Scope.ClassCurrent()) return;
     if (Burn.IsValid() && Burn->IsBurning(this))
@@ -35565,6 +35606,7 @@ bool ARedFactionBrowserCharacter::ResetForMultiplayerRespawn(FString& OutError)
     NativeAttachedUseCommonIdentity = 0;
     DecodedDeathSourceIdentity.Reset();
     DeactivateUnrealRagdoll(false);
+    ClearUnrealWounds();
     ResetEquippedWeaponZoom();
     ResetEquippedWeaponScanner();
     StopActiveContinuousWeaponFire(false);
@@ -36320,6 +36362,9 @@ bool ARedFactionBrowserCharacter::ActivateUnrealRagdoll()
         return false;
     }
 
+    // The actor comes first: while its collision is off, every component counts
+    // as off already and the engine ignores the request to turn one off.
+    SetCharacterCollisionEnabled(true);
     if (UCapsuleComponent* CharacterCapsule = GetCapsuleComponent())
     {
         // Only the articulated bodies collide in Unreal corpse mode. Reusing
@@ -36327,7 +36372,6 @@ bool ARedFactionBrowserCharacter::ActivateUnrealRagdoll()
         // inside a body whose rendered bones are moving under Chaos.
         CharacterCapsule->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     }
-    SetCharacterCollisionEnabled(true);
 
     UPhysicalMaterial* Flesh = NewObject<UPhysicalMaterial>(this, NAME_None, RF_Transient);
     Flesh->Friction = 0.9f;
@@ -36347,6 +36391,8 @@ bool ARedFactionBrowserCharacter::ActivateUnrealRagdoll()
         Body->SetCollisionResponseToChannel(ECC_WorldDynamic, ECR_Block);
         // Limbs rest on the torso, and bodies on each other.
         Body->SetCollisionResponseToChannel(ECC_PhysicsBody, ECR_Block);
+        // Shots hit the limbs where they lie.
+        Body->SetCollisionResponseToChannel(ECC_Visibility, ECR_Block);
         Body->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
         Body->SetGenerateOverlapEvents(false);
         Body->SetCanEverAffectNavigation(false);
@@ -36467,7 +36513,9 @@ bool ARedFactionBrowserCharacter::ActivateUnrealRagdoll()
     UnrealRagdollSeveredBodies.Reset();
     UnrealRagdollCaps.Reset();
     TArray<FUnrealSeveredLimb> Limbs;
-    for (const int32 Body : Severed) Limbs.Add({Body, FVector::ZeroVector, 0.0f});
+    for (const int32 Body : Severed) Limbs.Add({Body, FVector::ZeroVector, 0.0f, UnrealRagdollBurstBodies.Contains(Body)});
+    if (const ARedFactionBrowserCharacter* Source = DeathRagdollSourceActor.Get(); bJustDied && Source && Source != this)
+        TakeOverUnrealWounds(*Source);
     SeverUnrealRagdollBodies(Limbs);
     return true;
 }
@@ -36730,6 +36778,7 @@ void ARedFactionBrowserCharacter::ApplyUnrealRagdollPoseToVisualMesh()
     if (bUpdatedAnySection)
     {
         UpdateUnrealRagdollCaps();
+        UpdateUnrealWounds();
         ++UnrealRagdollPoseRevision;
     }
 }
@@ -37111,6 +37160,9 @@ void ARedFactionBrowserCharacter::ApplyDecodedCorpseRetirementVisualAlpha(
     }
 
     const float ClampedAlpha = FMath::Clamp(Alpha, 0.0f, 1.0f);
+    // Wounds cannot fade; they go halfway through.
+    if (UnrealWoundComponent) UnrealWoundComponent->SetVisibility(ClampedAlpha > 0.5f);
+    if (UnrealRagdollCapComponent) UnrealRagdollCapComponent->SetVisibility(ClampedAlpha > 0.5f);
     TArray<FVector> CurrentPositions;
     TArray<FVector> EmptyNormals;
     TArray<FVector2D> EmptyUVs;
@@ -45508,9 +45560,14 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyWeaponReadiness()
 
     if (AIPipeline == ERedFactionAIPipeline::Original)
     {
+        // 409260 makes an owner without an idle_to_ready action ready at once,
+        // before it asks whether the owner is a humanoid. Humanoids are only
+        // kept from playing the action.
+        const bool bReadyAtOnce = bShouldBeReady &&
+            !HasUsableAnimation(FindActionAnimation(TEXT("idle_to_ready")));
         const bool bTransitionBlocked =
             PreviewEnemyOriginalNumericAIMode == 1 ||
-            bPreviewEnemyOriginalHumanoidDefinition;
+            (bPreviewEnemyOriginalHumanoidDefinition && !bReadyAtOnce);
         const bool bTargetAbsentTransitionBlocked =
             !bPreviewEnemyHasCombatTarget &&
             (bPreviewEnemyOriginalFireOutsideRange ||
@@ -45937,7 +45994,18 @@ bool ARedFactionBrowserCharacter::IsOriginalAIWeaponActionObstructed(
             Common->ResolveCommonBodyIdentity(TargetIdentity, Resolved, Type) && Resolved == TargetBody && LocalCurrent();
     };
     FTransform MuzzleTransform = FTransform::Identity;
-    if (!OwnerCurrent() || !TryGetOriginalAISelectedWeaponMuzzleTransform(MuzzleTransform) || !OwnerCurrent())
+    // A riot stick has no muzzle. The original does not look at whether the
+    // muzzle was found (401670), so for a melee weapon its place will do.
+    const auto ResolveSegmentStart = [&]()
+    {
+        if (TryGetOriginalAISelectedWeaponMuzzleTransform(MuzzleTransform)) return true;
+        FRedFactionWeaponRuntimeProfile Profile;
+        GetEquippedWeaponRuntimeProfile(false, Profile);
+        if (Profile.ImpactMode != ERedFactionWeaponImpactMode::MeleeStrike || !EquippedWeaponMeshComponent) return false;
+        MuzzleTransform = EquippedWeaponMeshComponent->GetComponentTransform();
+        return !MuzzleTransform.ContainsNaN();
+    };
+    if (!OwnerCurrent() || !ResolveSegmentStart() || !OwnerCurrent())
     {
         OutError = TEXT("Original weapon-action muzzle/model provider is unavailable.");
         return false;
@@ -47554,7 +47622,9 @@ void ARedFactionBrowserCharacter::UpdatePreviewEnemyMovement(const float DeltaSe
                         break;
                 }
             }
-            else if (DistanceToTarget2D > DesiredHoldRange + ApproachSlack)
+            // A blow lands only within reach, so walk up to inside of it.
+            else if (DistanceToTarget2D > DesiredHoldRange +
+                (bMeleeWeapon ? -FMath::Min(ApproachSlack, DesiredHoldRange * 0.25f) : ApproachSlack))
             {
                 CharacterMovement->MaxWalkSpeed = PreviewEnemyDesiredMoveSpeed;
                 if (PipelineProfile.bUseUnrealPathFollowing)
@@ -56360,6 +56430,7 @@ void ARedFactionBrowserCharacter::UpdateCharacterAnimation(
             SourceSection.VertexColors,
             CharacterSkinningScratch.UpdatedTangents);
     }
+    UpdateUnrealWounds();
 
     RefreshFirstPersonCameraAnchor();
 }

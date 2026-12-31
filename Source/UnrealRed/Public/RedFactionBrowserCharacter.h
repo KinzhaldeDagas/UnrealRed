@@ -579,6 +579,8 @@ struct FRedFactionCorpsePresentationSnapshot
     // With SeverTears set, a hit on the trunk takes them too. Decided by
     // authority, so that every peer cuts alike.
     static constexpr uint8 SeverTears = 0x80;
+    // Heads, and with luck limbs, fly to pieces.
+    static constexpr uint8 SeverBursts = 0x40;
     UPROPERTY()
     uint8 RagdollImpulseSeverCount = 0;
 
@@ -1364,6 +1366,7 @@ public:
     bool IsMissionInactive() const { return bMissionInactive; }
     virtual void SetActorHiddenInGame(bool bNewHidden) override;
     void SetCharacterCollisionEnabled(bool bEnabled);
+    void RefreshDeathCollision();
     virtual void PossessedBy(AController* NewController) override;
     virtual void OnRep_Controller() override;
     virtual void OnRep_PlayerState() override;
@@ -1436,6 +1439,8 @@ public:
     RedFactionOriginalFacing::FResult CompleteDecodedOriginalAIFacingConstructorPosition(FString& OutError);
     RedFactionOriginalFacing::FResult PrepareDecodedOriginalAIFacingBody(FString& OutError);
     RedFactionOriginalFacing::FResult RequestDecodedOriginalAIFacingRF(const FVector3f& DestinationRF);
+    // The same, and turns the visible body too.
+    RedFactionOriginalFacing::FResult TurnOriginalAIBodyToward(const FVector3f& DestinationRF);
     RedFactionOriginalFacing::FResult CaptureDecodedOriginalAIFacingView(RedFactionOriginalFacing::FViewSnapshot& OutView) const;
     RedFactionOriginalFacing::EStatus CheckDecodedOriginalAIFacingCell(const RedFactionOriginalFacing::FState& Cell, FString& OutError) const;
     RedFactionOriginalFacing::EStatus CaptureDecodedOriginalAIFacingCell(TSharedPtr<RedFactionOriginalFacing::FState>& OutCell, FString& OutError) const;
@@ -1664,6 +1669,7 @@ private:
         int32 Body = INDEX_NONE;
         FVector Push = FVector::ZeroVector;
         float Speed = 0.0f;
+        bool bBurst = false;
     };
     void SeverUnrealRagdollBodies(TConstArrayView<FUnrealSeveredLimb> Limbs);
     void DetachUnrealRagdollBody(int32 BodyIndex, const FVector& PushDirection, float Speed);
@@ -1673,6 +1679,24 @@ private:
     void UpdateUnrealRagdollCaps();
     void ClearUnrealRagdollCuts(bool bRestoreMesh);
     void PresentUnrealBodyPools();
+    // Bloody holes in skin and cloth, on the living and the dead.
+    struct FUnrealWound
+    {
+        FRedFactionLimbCap Patch;
+        double Birth = 0.0;
+        float Hole = 0.1f;
+        int32 Variant = 0;
+    };
+    static constexpr int32 MaximumUnrealWounds = 12;
+    TArray<FUnrealWound> UnrealWounds;
+    int32 NextUnrealWound = 0;
+    uint64 UnrealWoundFrame = 0;
+    int32 UnrealWoundsThisFrame = 0;
+    void AddUnrealWounds(const FVector& Point, const FVector& Direction, float Damage, bool bBlast);
+    void TakeOverUnrealWounds(const ARedFactionBrowserCharacter& Source);
+    void UpdateUnrealWounds();
+    void ClearUnrealWounds();
+    void PresentSkinnedPatch(UProceduralMeshComponent& Component, int32 Index, const FRedFactionLimbCap& Patch, UMaterialInterface* Material) const;
     static bool ReadSkinInfluences(const FRedFactionMeshSection& Section, int32 VertexIndex,
         FVector& OutPosition, FVector& OutNormal, TArray<TPair<int32, double>, TInlineAllocator<4>>& OutInfluences);
     bool UpdateDecodedCorpseRetirement();
@@ -2440,6 +2464,10 @@ private:
     UPROPERTY(Transient)
     TObjectPtr<UProceduralMeshComponent> UnrealRagdollCapComponent;
     TArray<FRedFactionLimbCap> UnrealRagdollCaps;
+    // Severed parts that no longer exist.
+    TArray<int32> UnrealRagdollBurstBodies;
+    UPROPERTY(Transient)
+    TObjectPtr<UProceduralMeshComponent> UnrealWoundComponent;
     bool bUnrealBodyPoolsPresented = false;
     // How far each joint may still pass its limit: Swing1, Swing2, twist.
     TArray<FVector> UnrealRagdollJointSlack;

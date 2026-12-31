@@ -12,12 +12,20 @@
   ],
   "Plugins": [
     {
+      "Name": "LegacyPBR",
+      "Enabled": true
+    },
+    {
       "Name": "UnrealRedDK2",
       "Enabled": true,
       "PlatformAllowList": ["Mac"]
     },
     {
       "Name": "ProceduralMeshComponent",
+      "Enabled": true
+    },
+    {
+      "Name": "AutonomousAI",
       "Enabled": true
     }
   ]

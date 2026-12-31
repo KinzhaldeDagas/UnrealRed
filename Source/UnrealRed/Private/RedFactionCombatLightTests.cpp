@@ -51,6 +51,12 @@ bool FRedFactionCombatLightTablesTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("The picture runs along the beam"), bUpright);
     TestFalse(TEXT("A beam pointing into the eye is not drawn"), Batch.AddBeam(Start, End, 40.0f, FVector(400, 0, 0), 1.0f));
 
+    TestTrue(TEXT("A club burns no gas"), FRedFactionBlastStyle::Find(TEXT("Riot Stick")).Kind == ERedFactionBlastKind::None);
+    TestTrue(TEXT("Nor does a flamethrower"), FRedFactionBlastStyle::Find(TEXT("Flamethrower")).Kind == ERedFactionBlastKind::None);
+    TestTrue(TEXT("The scoped rifle is a slow, strong one"), FRedFactionBlastStyle::Find(TEXT("scope_assault_rifle")).Heat >
+        FRedFactionBlastStyle::Find(TEXT("Assault Rifle")).Heat);
+    TestTrue(TEXT("The rail gun is no fire weapon"), FRedFactionBlastStyle::Find(TEXT("rail_gun")).Kind == ERedFactionBlastKind::Energy);
+
     FVector Center(1000, 0, 0);
     const double Scale = FRedFactionGlowQuads::PullToEye(Center, FVector::ZeroVector, 200.0);
     TestEqual(TEXT("A sprite comes nearer by half its width"), Center.X, 800.0, 0.01);
@@ -127,6 +133,39 @@ bool FRedFactionCombatLightRuntimeTest::RunTest(const FString& Parameters)
     for (int32 Frame = 0; Frame < 12; ++Frame) Tick(0.01f);
     TestEqual(TEXT("The flash is over after a tenth of a second"), Lights->NumFlashes(), 0);
     TestEqual(TEXT("So is its light"), Lights->NumLit(), 0);
+
+    // Burning gas, sparks and smoke instead of the flat picture.
+    const bool bBlastBefore = FRedFactionMuzzleBlast::IsEnabled();
+    ON_SCOPE_EXIT { FRedFactionMuzzleBlast::SetEnabled(bBlastBefore); };
+    if (TestTrue(TEXT("The materials of the muzzle fire exist"), Lights->GetBlast().IsReady()))
+    {
+        for (int32 Frame = 0; Frame < 60; ++Frame) Tick(0.05f);
+        TestTrue(TEXT("Sparks and smoke are gone after a while"), Lights->GetBlast().NumSparks() == 0 && Lights->GetBlast().NumPuffs() == 0);
+        FRedFactionMuzzleBlast::SetEnabled(true);
+        // Sparks and smoke are only made near the eye.
+        FVector Eye;
+        FRotator View;
+        Fixture.Controller->GetPlayerViewPoint(Eye, View);
+        const FVector Stand = Shooter->GetActorLocation();
+        Shooter->SetActorLocation(Eye + FVector(400.0, 0.0, 0.0), false, nullptr, ETeleportType::TeleportPhysics);
+        ON_SCOPE_EXIT { Shooter->SetActorLocation(Stand, false, nullptr, ETeleportType::TeleportPhysics); };
+        Lights->AddMuzzleFlash(*Shooter, false);
+        Tick(0.01f);
+        TestTrue(TEXT("A shot burns in several flames"), Lights->GetBlast().NumFlameQuads() >= 2);
+        TestTrue(TEXT("It throws sparks and smoke"), Lights->GetBlast().NumSparks() > 0 && Lights->GetBlast().NumPuffs() > 0);
+        for (int32 Shot = 0; Shot < 60; ++Shot) { Lights->AddMuzzleFlash(*Shooter, false); Tick(0.06f); }
+        TestTrue(TEXT("Rapid fire stays within its limits"), Lights->GetBlast().NumSparks() <= FRedFactionMuzzleBlast::MaximumSparks &&
+            Lights->GetBlast().NumPuffs() <= FRedFactionMuzzleBlast::MaximumPuffs);
+        for (int32 Frame = 0; Frame < 80; ++Frame) Tick(0.1f);
+        TestEqual(TEXT("A barrel stops smoking"), Lights->GetBlast().NumPuffs(), 0);
+        FRedFactionMuzzleBlast::SetEnabled(false);
+        Lights->AddMuzzleFlash(*Shooter, false);
+        Tick(0.01f);
+        TestTrue(TEXT("Switched off, only the picture is left"), Lights->GetBlast().NumFlameQuads() == 0 &&
+            Lights->GetBlast().NumSparks() == 0 && Lights->GetBlast().NumPuffs() == 0);
+        for (int32 Frame = 0; Frame < 12; ++Frame) Tick(0.01f);
+        FRedFactionMuzzleBlast::SetEnabled(true);
+    }
 
     // A burst of fire glows; a puff of sparks from a wall does not.
     const FVector Place = Shooter->GetActorLocation() + FVector(0, 0, 60);

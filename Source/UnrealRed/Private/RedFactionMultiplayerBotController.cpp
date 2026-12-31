@@ -438,7 +438,12 @@ bool ARedFactionMultiplayerBotController::SpawnFreshBotBody(FString& OutError)
         };
         if (QueriedOwnWorld && MayRetire())
         {
-            if (GetPawn() == Body) UnPossess();
+            if (GetPawn() == Body)
+            {
+                UnPossess();
+                // UnPossess clears the owner; without it the body would stay behind.
+                if (FreshBody.IsValid() && !Body->GetOwner() && !Body->GetController()) Body->SetOwner(this);
+            }
             const bool StillOwnWorld = FreshBody.IsValid() && Body->GetWorld() == World;
             if (StillOwnWorld && MayRetire() && !Body->GetController()) Body->Destroy();
         }
@@ -974,6 +979,8 @@ void ARedFactionMultiplayerBotController::EndPlay(const EEndPlayReason::Type End
         if (Owner.PawnRaw && Owner.Pawn.IsValid() && GetPawn() == Body && Body->GetController() == this)
         {
             UnPossess();
+            // UnPossess clears the owner; without it the body would stay behind.
+            if (Current() && Owner.bAuthority && Owner.Pawn.IsValid() && !Body->GetOwner() && !Body->GetController()) Body->SetOwner(this);
             if (Current() && Owner.Pawn.IsValid() && Owner.PawnCharacter.IsValid() &&
                 Owner.PawnCharacter->GetCorpsePresentationOperationSerial() == Owner.PawnOperation &&
                 !Body->IsActorBeingDestroyed() &&

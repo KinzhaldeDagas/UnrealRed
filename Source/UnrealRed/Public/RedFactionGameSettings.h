@@ -16,7 +16,7 @@ enum class ERedFactionSetting : uint8
     Dismemberment, GlassPhysics, AI, GeoRegionDamage,
     // 0 easy to 3 insane, as in the original.
     Difficulty, ShowWeapon, AutoswitchWeapons, AutoswitchExplosives,
-    UnrealAnimation, Count
+    UnrealAnimation, MuzzleBlast, Count
 };
 
 enum class ERedFactionSoundGroup : uint8 { Effects, Music, Messages };

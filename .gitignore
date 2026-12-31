@@ -45,3 +45,7 @@ __pycache__/
 
 # Mesh data extracted from RF.exe; regenerate with tools/GenerateUnrealGeoRfCutters.py
 /Source/UnrealRed/Private/Generated/RedFactionGeomodCutterFixtures.h
+
+# Versioned local reconstructions contain source artwork.
+/Content/LegacyPBR/
+/.venv/

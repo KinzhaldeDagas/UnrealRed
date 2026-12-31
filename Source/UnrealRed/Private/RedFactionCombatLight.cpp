@@ -111,8 +111,16 @@ TStatId URedFactionCombatLightSubsystem::GetStatId() const
     RETURN_QUICK_DECLARE_CYCLE_STAT(URedFactionCombatLightSubsystem, STATGROUP_Tickables);
 }
 
+void URedFactionCombatLightSubsystem::OnWorldBeginPlay(UWorld& InWorld)
+{
+    Super::OnWorldBeginPlay(InWorld);
+    if (InWorld.GetNetMode() != NM_DedicatedServer) Blast.Prepare();
+}
+
 void URedFactionCombatLightSubsystem::Deinitialize()
 {
+    Barrels.Reset();
+    Blast.Clear();
     Flashes.Reset();
     Requests.Reset();
     Lights.Reset();
@@ -155,6 +163,7 @@ void URedFactionCombatLightSubsystem::AddMuzzleFlash(ARedFactionBrowserCharacter
     Flash->StartSeconds = Now;
     Flash->bAltFire = bAltFire;
     Flash->bDrawn = false;
+    Flash->Seed = ++ShotCount * 2654435761u;
 }
 
 void URedFactionCombatLightSubsystem::Request(const FRedFactionCombatLightRequest& Light)
@@ -213,6 +222,17 @@ void URedFactionCombatLightSubsystem::DrawFlash(FFlash& Flash, const double Age,
 
     // A slow frame still shows each flash once.
     if (Pose.bGunHidden || (Flash.bDrawn && Age >= FlashSeconds)) return;
+    if (FRedFactionMuzzleBlast::IsEnabled() && Blast.IsReady())
+    {
+        // Machines are named after their own gun, which decides how it burns.
+        const FRedFactionBlastStyle Style = FRedFactionBlastStyle::Find(Pose.WeaponName);
+        if (Style.Kind != ERedFactionBlastKind::None)
+        {
+            DrawBlast(Flash, Age, Eye, Pose, *Definition, Style);
+            Flash.bDrawn = true;
+            return;
+        }
+    }
     Flash.bDrawn = true;
     const FVector Right = FRotationMatrix(View).GetUnitAxis(EAxis::Y);
     const FVector Up = FRotationMatrix(View).GetUnitAxis(EAxis::Z);
@@ -250,6 +270,64 @@ void URedFactionCombatLightSubsystem::DrawFlash(FFlash& Flash, const double Age,
         const double Scale = Radius * FRedFactionGlowQuads::PullToEye(Center, Eye, Radius);
         Hidden.FindOrAdd(Halo->CoronaTexture).Add(Center, Across * Scale, Above * Scale, Opacity);
     }
+}
+
+void URedFactionCombatLightSubsystem::DrawBlast(FFlash& Flash, const double Age, const FVector& Eye, const FRedFactionMuzzlePose& Pose,
+    const FRedFactionMuzzleFlashDefinition& Definition, const FRedFactionBlastStyle& Style)
+{
+    using namespace RedFactionCombatLightPrivate;
+    FRedFactionBlastShot Shot;
+    Shot.Style = Style;
+    Shot.Muzzle = Pose.Location;
+    Shot.Direction = Pose.Direction;
+    Shot.Age = static_cast<float>(Age / FlashSeconds);
+    Shot.Seed = Flash.Seed;
+    Shot.bFixedRoll = Definition.bFixedRoll;
+    Shot.bHeldGun = Pose.bFirstPerson;
+    // As wide as the picture of the original.
+    Shot.Width = Definition.Radius > 0.0f ? Definition.Radius * 100.0f : 45.0f;
+    const FString* EntityHalo = EntityHalos.Find(Pose.EntityClassName.ToLower());
+    const FRedFactionLampHaloDefinition* Halo = Halos.Find((EntityHalo ? *EntityHalo : Definition.Halo).ToLower());
+    if (!Pose.bFirstPerson && Halo) Shot.Width = Halo->FlashRadiusMetres(0.0f, 1.0f) * 200.0f;
+    Shot.Width = FMath::Clamp(Shot.Width, 18.0f, 140.0f);
+    // Powder burns in the orange of the original's pictures, whose mean colour
+    // is too pale to use. A discharge takes the colour of its light.
+    Shot.Tint = FLinearColor(1.0f, 0.72f, 0.42f);
+    if (Style.Kind == ERedFactionBlastKind::Energy && Definition.LightColor.GetMax() > 0.02f)
+        Shot.Tint = Definition.LightColor / Definition.LightColor.GetMax();
+    Shot.Tint.A = 1.0f;
+    Blast.DrawFlame(Shot, Eye);
+
+    if (Flash.bDrawn || FVector::DistSquared(Eye, Pose.Location) > FMath::Square(double(FRedFactionMuzzleBlast::DetailDistance))) return;
+    Blast.Throw(Shot, Flash.Shooter->GetVelocity());
+    if (Style.Heat <= 0.0f) return;
+    FBarrel* Barrel = Barrels.FindByPredicate([&Flash](const FBarrel& Entry) { return Entry.Shooter == Flash.Shooter; });
+    if (!Barrel)
+    {
+        Barrel = &Barrels.AddDefaulted_GetRef();
+        Barrel->Shooter = Flash.Shooter;
+    }
+    if (Barrel->WeaponName != Pose.WeaponName) Barrel->Heat = 0.0f;
+    Barrel->WeaponName = Pose.WeaponName;
+    Barrel->Heat = FMath::Min(Barrel->Heat + Style.Heat, 1.0f);
+    Barrel->LastShotSeconds = Flash.StartSeconds;
+}
+
+void URedFactionCombatLightSubsystem::SmokeBarrels(const double Now, const float DeltaTime, const FVector& Eye)
+{
+    constexpr float SmokingHeat = 0.2f;
+    for (FBarrel& Barrel : Barrels)
+    {
+        Barrel.Heat -= DeltaTime * 0.3f;
+        const ARedFactionBrowserCharacter* Shooter = Barrel.Shooter.Get();
+        if (!Shooter || Barrel.Heat < SmokingHeat || Now - Barrel.LastShotSeconds < 0.18 || Now < Barrel.NextWispSeconds) continue;
+        Barrel.NextWispSeconds = Now + 0.05;
+        FRedFactionMuzzlePose Pose;
+        if (Shooter->CaptureMuzzlePose(false, Pose) && !Pose.bGunHidden && Pose.WeaponName == Barrel.WeaponName &&
+            FVector::DistSquared(Eye, Pose.Location) < FMath::Square(double(FRedFactionMuzzleBlast::DetailDistance)))
+            Blast.AddWisp(Pose.Location, Pose.bFirstPerson, (Barrel.Heat - SmokingHeat) / 0.4f);
+    }
+    Barrels.RemoveAllSwap([](const FBarrel& Barrel) { return !Barrel.Shooter.IsValid() || Barrel.Heat <= 0.0f; });
 }
 
 void URedFactionCombatLightSubsystem::Select(TArray<FRedFactionCombatLightRequest>& InOutLights, const FVector& View)
@@ -346,6 +424,8 @@ void URedFactionCombatLightSubsystem::TurnOff()
 {
     Flashes.Reset();
     Requests.Reset();
+    Barrels.Reset();
+    Blast.Clear();
     Quads.HideAll();
     for (const TWeakObjectPtr<UPointLightComponent>& Light : Lights) if (Light.IsValid()) Light->SetVisibility(false);
     LitCount = 0;
@@ -358,7 +438,7 @@ void URedFactionCombatLightSubsystem::Tick(const float DeltaTime)
     const APlayerController* Player = GetWorld()->GetFirstPlayerController();
     if (!Player || !Player->PlayerCameraManager || Find(this) != this)
     {
-        if (LitCount > 0 || !Flashes.IsEmpty() || !Requests.IsEmpty()) TurnOff();
+        if (LitCount > 0 || !Flashes.IsEmpty() || !Requests.IsEmpty() || Blast.NumPuffs() > 0 || Blast.NumSparks() > 0) TurnOff();
         return;
     }
     FVector Eye;
@@ -373,5 +453,7 @@ void URedFactionCombatLightSubsystem::Tick(const float DeltaTime)
         { return !Flash.Shooter.IsValid() || Now - Flash.StartSeconds > FlashSeconds + LightFadeSeconds; });
     // rf_player_render_fpgun draws flash and gun with $1st Person FOV, the flash first.
     Quads.Present(this, Hidden, OnTop, true);
+    if (FRedFactionMuzzleBlast::IsEnabled()) SmokeBarrels(Now, DeltaTime, Eye);
+    Blast.Present(this, Eye, View, DeltaTime);
     if (LitCount > 0 || !Requests.IsEmpty()) UpdateLights(Eye);
 }

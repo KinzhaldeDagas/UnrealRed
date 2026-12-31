@@ -3751,7 +3751,9 @@ void ARedFactionWeaponProjectileActor::Explode(
     if (ARedFactionImportedLevelActor* ImportedLevelActor = LevelActor.Get())
     {
         FString Error;
-        const FVector GeomodImpactOrigin = bContactPresentationPublished
+        // Of a contact long past (a charge that stuck, a grenade that bounced)
+        // the snapshot no longer carries the place.
+        const FVector GeomodImpactOrigin = ImpactPresentationSnapshot.bPresentContact
             ? ImpactPresentationSnapshot.ContactLocation
             : GetActorLocation();
         if (!bHasWorldImpact || !bHasAuthoritativeGeomodImpactIdentity)

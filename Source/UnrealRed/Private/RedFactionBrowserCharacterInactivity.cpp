@@ -41,8 +41,15 @@ void ARedFactionBrowserCharacter::SetActorHiddenInGame(const bool bNewHidden)
 {
     bRequestedActorHidden = bNewHidden;
     Super::SetActorHiddenInGame(bNewHidden || bMissionInactive);
-    // A body replaced by its corpse must not leave an invisible post behind.
-    const bool bReplacedByCorpse = bCombatDead && bDeathPresentationHidden && !bMultiplayerCorpsePresentation;
+    RefreshDeathCollision();
+}
+
+void ARedFactionBrowserCharacter::RefreshDeathCollision()
+{
+    // A body that is replaced by its corpse, or that has finished falling, must
+    // not leave its standing capsule behind as an invisible post.
+    const bool bReplacedByCorpse = bCombatDead && (bDeathPresentationHidden || bDeathPresentationFinalized) &&
+        !bMultiplayerCorpsePresentation;
     if (bReplacedByCorpse != bDeathCollisionRemoved && (bReplacedByCorpse || !bMultiplayerCorpsePresentation))
     {
         if (bReplacedByCorpse && !bRequestedActorCollision) return;

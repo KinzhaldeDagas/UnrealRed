@@ -9,6 +9,7 @@
 #include "RedFactionRagdollRig.h"
 #include "RedFactionRealLevelTestFixture.h"
 #include "RedFactionSurfaceDetail.h"
+#include "Components/BoxComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/DecalComponent.h"
 #include "Engine/StaticMeshActor.h"
@@ -298,6 +299,23 @@ bool FRedFactionDismembermentTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("A pistol shot takes nothing off"), Corpse->UnrealRagdollSeveredBodies.Num(), 0);
     TestTrue(TEXT("But it bleeds"), Blood->GetDropCount() > 0);
     const int32 WholeJoints = BrokenJoints(Corpse);
+    TestTrue(TEXT("The body shows the hole"), Corpse->UnrealWounds.Num() >= 1 && Corpse->UnrealWoundComponent &&
+        Corpse->UnrealWoundComponent->GetNumSections() == Corpse->UnrealWounds.Num());
+    for (int32 Shot = 0; Shot < 30; ++Shot)
+    {
+        ++GFrameCounter;
+        Corpse->AddUnrealWounds(Corpse->UnrealRagdollBodies[0]->GetComponentLocation(), FVector::ForwardVector, 40.0f, false);
+    }
+    TestEqual(TEXT("Holes have a limit"), Corpse->UnrealWounds.Num(), ARedFactionBrowserCharacter::MaximumUnrealWounds);
+    const double WoundStart = FPlatformTime::Seconds();
+    for (int32 Shot = 0; Shot < 20; ++Shot)
+    {
+        ++GFrameCounter;
+        Corpse->AddUnrealWounds(Corpse->UnrealRagdollBodies[0]->GetComponentLocation(), FVector::ForwardVector, 20.0f, false);
+    }
+    AddInfo(FString::Printf(TEXT("A wound takes %.2f ms."), (FPlatformTime::Seconds() - WoundStart) * 50.0));
+    Corpse->RefreshUnrealRagdollPresentation(ERedFactionGraphicsPipeline::Original);
+    TestEqual(TEXT("The Original look has no wounds"), Corpse->UnrealWounds.Num(), 0);
 
     Corpse = Kill(ERedFactionGraphicsPipeline::Unreal, 250.0f, false);
     if (!Corpse) return false;
@@ -306,9 +324,11 @@ bool FRedFactionDismembermentTest::RunTest(const FString& Parameters)
         TestTrue(TEXT("It is the head that was struck"),
             Corpse->UnrealRagdollRig->Bodies[Corpse->UnrealRagdollSeveredBodies[0]].Part == ERedFactionRagdollPart::Head);
         TestEqual(TEXT("Its joint is gone"), BrokenJoints(Corpse), WholeJoints + 1);
-        TestEqual(TEXT("Both ends are closed"), Corpse->UnrealRagdollCaps.Num(), 2);
+        // A skull that flies to pieces leaves only the neck.
+        const int32 Ends = 2 - Corpse->UnrealRagdollBurstBodies.Num();
+        TestEqual(TEXT("Every end that is left is closed"), Corpse->UnrealRagdollCaps.Num(), Ends);
         TestTrue(TEXT("The closed ends are drawn"), Corpse->UnrealRagdollCapComponent &&
-            Corpse->UnrealRagdollCapComponent->GetNumSections() == 2);
+            Corpse->UnrealRagdollCapComponent->GetNumSections() == Ends);
     }
     // Fall for a while: physics must stay sound without the joint.
     for (int32 Frame = 0; Frame < 60; ++Frame)
@@ -323,7 +343,29 @@ bool FRedFactionDismembermentTest::RunTest(const FString& Parameters)
     if (!Corpse) return false;
     TestTrue(TEXT("A rocket takes several parts off"), Corpse->UnrealRagdollSeveredBodies.Num() >= 2);
     const int32 CutVertices = Corpse->UnrealRagdollCaps.Num();
-    TestTrue(TEXT("Every cut has two ends"), CutVertices == Corpse->UnrealRagdollSeveredBodies.Num() * 2);
+    TestTrue(TEXT("Every cut has two ends, unless the limb flew to pieces"),
+        CutVertices == Corpse->UnrealRagdollSeveredBodies.Num() * 2 - Corpse->UnrealRagdollBurstBodies.Num());
+    for (const int32 Lost : Corpse->UnrealRagdollBurstBodies)
+        TestTrue(TEXT("What flew to pieces is no longer there to touch"), !Corpse->UnrealRagdollBodies[Lost]->IsSimulatingPhysics() &&
+            Corpse->UnrealRagdollBodies[Lost]->GetCollisionEnabled() == ECollisionEnabled::NoCollision);
+    for (const FRedFactionLimbCap& Cap : Corpse->UnrealRagdollCaps)
+        for (const FRedFactionSkinWeights& Weights : Cap.Weights)
+        {
+            // No end of a cut may stretch across another cut.
+            bool bOneSide = true;
+            for (const int32 Severed : Corpse->UnrealRagdollSeveredBodies)
+            {
+                int32 Below = 0;
+                for (const TPair<int32, double>& Weight : Weights)
+                {
+                    int32 Body = Corpse->UnrealRagdollRig->BodyOfBone[Weight.Key];
+                    while (Body != INDEX_NONE && Body != Severed) Body = Corpse->UnrealRagdollRig->Bodies[Body].ParentBody;
+                    Below += Body == Severed;
+                }
+                bOneSide &= Below == 0 || Below == Weights.Num();
+            }
+            if (!bOneSide) { AddError(TEXT("The end of a cut follows two parts that came apart.")); break; }
+        }
     Graphics->SetGraphicsPipeline(ERedFactionGraphicsPipeline::Original);
     Corpse->RefreshUnrealRagdollPresentation(ERedFactionGraphicsPipeline::Original);
     TestEqual(TEXT("The Original look shows the body whole"), Corpse->UnrealRagdollSeveredBodies.Num() + Corpse->UnrealRagdollCaps.Num(), 0);
@@ -458,6 +500,34 @@ bool FRedFactionBloodStainTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("Some leave stains"), Blood->GetStainCount() > 2);
     TestTrue(TEXT("A puddle needs a floor"), Blood->AddPool(FVector(0, 0, 30), 40.0f, nullptr) &&
         !Blood->AddPool(FVector(0, 0, 900), 40.0f, nullptr));
+    // Boots carry blood out of a puddle, less with every step.
+    AActor* Walker = World->SpawnActor<AActor>();
+    Blood->Step(Walker, FVector(-300, 0, 0), FVector::ForwardVector, true);
+    TestEqual(TEXT("Clean soles leave nothing"), Blood->GetPrintCount(), 0);
+    Blood->Step(Walker, FVector(0, 0, 0), FVector::ForwardVector, true);
+    for (int32 Foot = 1; Foot <= 20; ++Foot) Blood->Step(Walker, FVector(-120.0 - Foot * 30.0, 0, 0), FVector::ForwardVector, Foot % 2 == 0);
+    TestTrue(TEXT("Bloody soles print a few steps and are clean again"), Blood->GetPrintCount() >= 6 && Blood->GetPrintCount() <= 12);
+    // Trigger zones are invisible, and nothing sticks to them.
+    AActor* Zone = World->SpawnActor<AActor>();
+    UBoxComponent* Box = NewObject<UBoxComponent>(Zone);
+    Zone->SetRootComponent(Box);
+    Box->SetBoxExtent(FVector(200, 200, 30));
+    Box->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+    Box->SetCollisionObjectType(ECC_WorldDynamic);
+    Box->SetCollisionResponseToAllChannels(ECR_Overlap);
+    Box->RegisterComponent();
+    Zone->SetActorLocation(FVector(-600, 600, 60));
+    FHitResult Landed;
+    TestTrue(TEXT("Blood falls through a trigger zone to the floor"),
+        Blood->Trace(FVector(-600, 600, 130), FVector(-600, 600, -40), nullptr, Landed) && FMath::Abs(Landed.ImpactPoint.Z) < 1.0);
+    // The picture's down points down a wall, or runs would run sideways.
+    Blood->Clear();
+    FHitResult Wall;
+    if (TestTrue(TEXT("There is a wall"), Blood->Trace(FVector(0, 0, 120), FVector(300, 0, 120), nullptr, Wall)))
+    {
+        Blood->AddStain(ERedFactionBloodShape::Drip, Wall, FVector::CrossProduct(Wall.ImpactNormal, FVector::UpVector), FVector2D(60, 60));
+        TestTrue(TEXT("Blood runs down a wall"), Blood->Stains.Num() == 1 && Blood->Stains[0]->GetRightVector().Z < -0.99);
+    }
     for (int32 Shot = 0; Shot < 150; ++Shot) Blood->Hit(FVector(0, 0, 120), FVector(1, 0, 0), 80.0f, false, nullptr);
     TestTrue(TEXT("Stains and drops stay within their limits"),
         Blood->GetStainCount() <= URedFactionBloodSubsystem::MaximumStains && Blood->GetDropCount() <= URedFactionBloodSubsystem::MaximumDrops);

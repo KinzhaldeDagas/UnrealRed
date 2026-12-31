@@ -1,6 +1,7 @@
 #include "RedFactionGameSettings.h"
 
 #include "AudioDevice.h"
+#include "AudioDeviceManager.h"
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
@@ -11,6 +12,7 @@
 #include "Misc/Paths.h"
 #include "RedFactionBrowserPlayerController.h"
 #include "RedFactionGlassPhysics.h"
+#include "RedFactionMuzzleBlast.h"
 #include "RedFactionGraphicsPipeline.h"
 #include "RedFactionSky.h"
 #include "RedFactionUnrealAudio.h"
@@ -66,6 +68,7 @@ namespace
         {TEXT("AutoswitchWeapons"), 1.0f, 0.0f, 1.0f, nullptr},
         {TEXT("AutoswitchExplosives"), 1.0f, 0.0f, 1.0f, nullptr},
         {TEXT("UnrealAnimation"), 1.0f, 0.0f, 1.0f, TEXT("RFUnrealAnimation=")},
+        {TEXT("MuzzleFlash"), 1.0f, 0.0f, 1.0f, TEXT("RFMuzzleFlash=")},
     };
     static_assert(UE_ARRAY_COUNT(Infos) == static_cast<int32>(ERedFactionSetting::Count));
 
@@ -206,6 +209,7 @@ void FRedFactionGameSettings::ApplySaved(ARedFactionBrowserPlayerController& Con
         if (const auto Cycle = Saved(ERedFactionSetting::DayCycle)) FRedFactionSky::SetCycleEnabled(*Cycle > 0.5f);
         if (const auto Audio = Saved(ERedFactionSetting::UnrealAudio)) FRedFactionUnrealAudio::SetEnabled(*Audio > 0.5f);
         if (const auto Glass = Saved(ERedFactionSetting::GlassPhysics)) URedFactionGlassPhysicsSubsystem::SetSetting(*Glass > 0.5f);
+        if (const auto Flash = Saved(ERedFactionSetting::MuzzleBlast)) FRedFactionMuzzleBlast::SetEnabled(*Flash > 0.5f);
         if (const auto Kept = Saved(ERedFactionSetting::GeoRegionDamage)) Controller.SetDamageKeptToGeoRegions(*Kept > 0.5f);
         if (const auto Rate = Saved(ERedFactionSetting::FrameRate)) SetConsole(TEXT("RF.UnrealFrameRate"), *Rate);
         if (const auto Lines = Saved(ERedFactionSetting::PictureLines)) SetConsole(TEXT("RF.UnrealPictureLines"), *Lines);
@@ -237,8 +241,14 @@ USoundClass* FRedFactionGameSettings::GetSoundClass(const ERedFactionSoundGroup 
 {
     if (Group == ERedFactionSoundGroup::Effects) return GetMutableDefault<USoundWaveProcedural>()->GetSoundClass();
     TStrongObjectPtr<USoundClass>& Class = Group == ERedFactionSoundGroup::Music ? MusicClass : MessagesClass;
-    if (!Class) Class.Reset(NewObject<USoundClass>(GetTransientPackage(),
-        Group == ERedFactionSoundGroup::Music ? TEXT("RedFactionMusic") : TEXT("RedFactionMessages")));
+    if (!Class)
+    {
+        Class.Reset(NewObject<USoundClass>(GetTransientPackage(),
+            Group == ERedFactionSoundGroup::Music ? TEXT("RedFactionMusic") : TEXT("RedFactionMessages")));
+        // A class made in code is unknown to the mixer until it is registered,
+        // and the mixer complains about it on every frame it is heard.
+        if (FAudioDeviceManager* Manager = FAudioDeviceManager::Get()) Manager->RegisterSoundClass(Class.Get());
+    }
     return Class.Get();
 }
 

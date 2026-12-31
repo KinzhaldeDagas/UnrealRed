@@ -2206,7 +2206,8 @@ void ARedFactionWeaponPickupActor::PresentPickupSound(UObject* SoundOwner)
     }
     else if (FRedFactionGlobalSoundRuntime::PlayPositionedEvent(
         SoundOwner, ResolveDefaultPickupSoundEvent(), GetActorLocation(), Error)) return;
-    UE_LOG(LogRedFactionWeaponPickup, Warning, TEXT("RF pickup sound for %s is unavailable: %s"), *GetNameSafe(this), *Error);
+    if (!Error.IsEmpty())
+        UE_LOG(LogRedFactionWeaponPickup, Warning, TEXT("RF pickup sound for %s is unavailable: %s"), *GetNameSafe(this), *Error);
 }
 
 void ARedFactionWeaponPickupActor::PresentPickupRespawnSound()

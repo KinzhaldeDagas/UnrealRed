@@ -31,6 +31,11 @@ public class UnrealRed : ModuleRules
                 "AnimationCore",
                 "AudioExtensions",
                 "AudioMixer",
+                "LegacyPBR",
+                "Json",
+                "AutonomousAI",
+                "AutonomousAICore",
+                "GameplayTags",
                 "CoreOnline",
                 "RHI",
                 "RenderCore",
@@ -47,6 +52,7 @@ public class UnrealRed : ModuleRules
                     "DesktopPlatform",
                     "ImageCore",
                     "TextureCompressor",
+                    "UMG",
                     "UnrealEd"
                 });
         }

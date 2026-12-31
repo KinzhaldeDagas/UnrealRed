@@ -242,6 +242,15 @@ bool FRedFactionCharacterPauseOwnershipTest::RunTest(const FString& Parameters)
     Hidden->SetMissionInactive(false);
     TestTrue(TEXT("Repeated reactivation refreshes RF idle deadline"),
         Hidden->IdleVariantCooldownSeconds >= 30 && Hidden->IdleVariantCooldownSeconds <= 60);
+    Hidden->bCombatDead = true;
+    Hidden->RefreshDeathCollision();
+    TestTrue(TEXT("A falling body can still be hit"), Hidden->GetActorEnableCollision());
+    Hidden->bDeathPresentationFinalized = true;
+    Hidden->RefreshDeathCollision();
+    TestFalse(TEXT("A body that lies leaves no standing capsule"), Hidden->GetActorEnableCollision());
+    Hidden->bCombatDead = Hidden->bDeathPresentationFinalized = false;
+    Hidden->SetActorHiddenInGame(false);
+    TestTrue(TEXT("The next life collides again"), Hidden->GetActorEnableCollision());
     Hidden->SetMissionInactive(true);
     Hidden->bCombatDead = true; Hidden->CurrentLife = 0;
     Hidden->GetCharacterMovement()->DisableMovement();

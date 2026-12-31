@@ -67,6 +67,12 @@ FRedFactionSeverPower GetRedFactionSeverPower(
             Power.Limbs *= Share;
             Power.Wear *= Share;
             Power.bTears = true;
+            Power.bBursts = Share >= 0.5f;
+        }
+        else
+        {
+            // A blade cuts; only a heavy slug bursts a skull.
+            Power.bBursts = Power.Limbs >= 1.0f && !Name.Contains(TEXT("cane"));
         }
         return Power;
     }
@@ -76,11 +82,11 @@ FRedFactionSeverPower GetRedFactionSeverPower(
     if (bBlast || Type.Contains(TEXT("explosive")))
     {
         const float Limbs = Hit < 60.0f ? 0.0f : FMath::Min(Hit / 65.0f, 6.0f);
-        return {Limbs, Limbs * 0.5f, 100000.0f, 100000.0f, true};
+        return {Limbs, Limbs * 0.5f, 100000.0f, 100000.0f, true, Limbs >= 2.0f};
     }
     if (Type.Contains(TEXT("bullet"))) return {Hit >= 120.0f ? 1.0f : 0.0f, FMath::Min(Hit / 150.0f, 1.0f)};
     // Only something enormous.
-    if (Type.Contains(TEXT("bash")) && Hit >= 800.0f) return {4.0f, 2.0f, 100000.0f, 100000.0f, true};
+    if (Type.Contains(TEXT("bash")) && Hit >= 800.0f) return {4.0f, 2.0f, 100000.0f, 100000.0f, true, true};
     return {};
 }
 

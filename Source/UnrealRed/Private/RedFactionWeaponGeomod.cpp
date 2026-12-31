@@ -56,6 +56,38 @@ bool RedFactionWeaponGeomod::ShouldRouteAuthoritativeImpact(
         (FMath::IsFinite(Damage) && Damage > 0.0f);
 }
 
+namespace
+{
+    // Each try costs a frame or more, so not many.
+    constexpr int32 MaximumNudgedCuts = 2;
+
+    // Only a cut that failed on its geometry; not one that was not allowed.
+    bool IsCutWorthNudging(const EUnrealGeoCutFailureStage Stage)
+    {
+        switch (Stage)
+        {
+        case EUnrealGeoCutFailureStage::CutterConstruction:
+        case EUnrealGeoCutFailureStage::SectionSubtraction:
+        case EUnrealGeoCutFailureStage::Mode3Classification:
+        case EUnrealGeoCutFailureStage::InteriorConstruction:
+        case EUnrealGeoCutFailureStage::TopologyBuild:
+        case EUnrealGeoCutFailureStage::GeneratedSeamValidation:
+        case EUnrealGeoCutFailureStage::RetainedBoundaryValidation:
+        case EUnrealGeoCutFailureStage::TopologyDeltaValidation:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    // Uneven steps, so that no attempt lines up with the level's grid.
+    FVector NudgeForCut(const int32 Attempt)
+    {
+        const double Side = Attempt % 2 ? 1.0 : -1.0;
+        return FVector(3.137, -2.713, 1.931) * Side * ((Attempt + 1) / 2);
+    }
+}
+
 ERedFactionWeaponGeomodApplyResult RedFactionWeaponGeomod::ApplyImpact(
     ARedFactionImportedLevelActor* LevelActor,
     const ERedFactionWeaponGeomodMode Mode,
@@ -104,6 +136,16 @@ ERedFactionWeaponGeomodApplyResult RedFactionWeaponGeomod::ApplyImpact(
             ImpulseStrength,
             ImpactIdentity->SourceRoomId,
             OutError);
+        // Now and then the cutter meets a wall edge so exactly that no clean cut
+        // exists, and the blast would leave no hole at all. A few centimetres
+        // to the side the same cut works. The original's own rules stay as is.
+        for (int32 Attempt = 1; Attempt <= MaximumNudgedCuts && !ApplyOutcome.bRetailAdmissionSucceeded &&
+             LevelActor->GetUnrealGeoDestructionPipeline() == EUnrealGeoDestructionPipeline::Unreal &&
+             IsCutWorthNudging(LevelActor->GetLastUnrealGeoCutDiagnostic().FailureStage); ++Attempt)
+        {
+            ApplyOutcome = LevelActor->ApplyGeomodSphereDamageDetailed(
+                WorldOrigin + NudgeForCut(Attempt), GeomodRadius, ImpulseStrength, ImpactIdentity->SourceRoomId, OutError);
+        }
         break;
 
     case ERedFactionWeaponGeomodMode::DrillerTunnel:

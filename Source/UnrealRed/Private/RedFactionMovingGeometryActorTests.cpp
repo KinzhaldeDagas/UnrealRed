@@ -26,6 +26,7 @@
 #include "RedFactionImportedMeshActor.h"
 #include "RedFactionInstallSubsystem.h"
 #include "PhysicsEngine/BodySetup.h"
+#include "RedFactionRealLevelTestFixture.h"
 
 namespace
 {
@@ -1371,6 +1372,39 @@ bool FRedFactionMissionUnHideTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("Generation retirement releases old actor inactivity"), Replacement->IsMissionInactive());
     TestTrue(TEXT("Generation retirement drops old pending requests"), Level->UnHideRuntimeByUid.IsEmpty());
     TestTrue(TEXT("Generation retirement drops common overrides"), Level->MissionCommonInactiveOverrides.IsEmpty());
+    return !HasAnyErrors();
+}
+
+
+// A solid's recorded pose has to be the one its mesh reports. When the two
+// differed by a rounding, every sight query failed and Original AI was blind.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRedFactionMovingSolidSightTest,
+    "UnrealRed.Mission.MovingSolidSight", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRedFactionMovingSolidSightTest::RunTest(const FString& Parameters)
+{
+    for (const TCHAR* Name : {TEXT("l1s1.rfl"), TEXT("l17s1.rfl")})
+    {
+        FRedFactionRealLevelFixture Fixture;
+        FString Error;
+        if (!TestTrue(FString::Printf(TEXT("%s loads"), Name), Fixture.Initialize(Name, Error, false))) { AddError(Error); return false; }
+        auto* Host = Fixture.Level->MovingGeometryActor.Get();
+        if (!TestTrue(FString::Printf(TEXT("%s has moving solids"), Name), Host && Host->GetSolidCount() > 0)) return false;
+        const int64 Generation = Fixture.Level->GetImportedLevelGeneration();
+        const auto CanLook = [&]()
+        {
+            bool bBlocked = false;
+            if (Host->QueryNativeAISightSegmentObstructionRF(FVector3f(0, 0, 0), FVector3f(1, 0, 0), Generation, bBlocked, Error)) return true;
+            AddError(Error);
+            return false;
+        };
+        TestTrue(FString::Printf(TEXT("%s: sight works past resting solids"), Name), CanLook());
+        int32 Started = 0;
+        for (const auto& Group : Fixture.Level->ImportedLevel.MovingGroups)
+            if (!Group.Keys.IsEmpty() && Host->ActivateMover(Group.Keys[0].Transform.ObjectUid, -1, Generation)) ++Started;
+        TestTrue(FString::Printf(TEXT("%s: a mover starts"), Name), Started > 0);
+        for (int32 Step = 0; Step < 5; ++Step) Host->AdvanceMotion(0.1f);
+        TestTrue(FString::Printf(TEXT("%s: sight works past moving solids"), Name), CanLook());
+    }
     return !HasAnyErrors();
 }
 

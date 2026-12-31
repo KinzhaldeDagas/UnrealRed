@@ -438,6 +438,27 @@ bool FRedFactionMainMenuModelTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("Decoded display transform scales X from 640 independently"), WidescreenScale.X, 2.0);
     TestEqual(TEXT("Decoded display transform scales Y from 480 independently"), WidescreenScale.Y, 1.5);
 
+    const FVector2D TitleSize(512.0, 366.0);
+    const FMargin NativeTitle = FRedFactionMainMenuModel::GetTitleOffset(FVector2D(640.0, 480.0), TitleSize);
+    TestTrue(TEXT("The title has its own size and decoded place at 640x480"), NativeTitle == FMargin(125.0f, 58.0f, 512.0f, 366.0f));
+    for (const FVector2D& Display : {FVector2D(640.0, 480.0), FVector2D(1280.0, 720.0), FVector2D(3440.0, 1440.0), FVector2D(1000.0, 1000.0)})
+    {
+        const FMargin Title = FRedFactionMainMenuModel::GetTitleOffset(Display, TitleSize);
+        const FVector2D Scale = FRedFactionMainMenuModel::GetDisplayScale(Display);
+        TestEqual(TEXT("The title keeps its shape on every display"),
+            Title.Right * Scale.X / (Title.Bottom * Scale.Y), TitleSize.X / TitleSize.Y, 0.001);
+        TestEqual(TEXT("The title stays behind the right bar"), Title.Left + Title.Right, 637.0f, 0.01f);
+    }
+    TestEqual(TEXT("A question with two answers uses the decoded popup place"), FRedFactionMainMenuModel::GetPopupButtonsY(2), 148.0f);
+    for (int32 Choices = 1; Choices <= 4; ++Choices)
+    {
+        // popup_top is 119 high.
+        TestTrue(TEXT("Every answer is below the popup top"), FRedFactionMainMenuModel::GetPopupButtonsY(Choices) +
+            FRedFactionMainMenuModel::GetPopupChoiceY(Choices - 1) >= FRedFactionMainMenuModel::PopupY + 119.0f);
+    }
+    TestEqual(TEXT("The first answer has the lowest place"), FRedFactionMainMenuModel::GetPopupChoiceY(0), 134.0f);
+    TestEqual(TEXT("The second answer is above it"), FRedFactionMainMenuModel::GetPopupChoiceY(1), 96.0f);
+
     Model.Configure(true, false);
     TestEqual(TEXT("Active-session initial selection is LOAD"), Model.GetSelectedIndex(), 1);
     TestTrue(TEXT("SAVE is enabled in single-player session"), Model.GetEntries()[2].bEnabled);

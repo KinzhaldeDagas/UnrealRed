@@ -2,6 +2,7 @@
 #if WITH_DEV_AUTOMATION_TESTS
 #include "HAL/IConsoleManager.h"
 #include "RedFactionGlassPhysics.h"
+#include "RedFactionMuzzleBlast.h"
 #include "RedFactionRealLevelTestFixture.h"
 #endif
 #include "Misc/ScopeExit.h"
@@ -2560,6 +2561,15 @@ bool FRedFactionDeveloperAllWeaponsControllerRuntimeTest::RunTest(
         TEXT("Possession reapplies All Weapons to a fresh respawn pawn"),
         Fixture.RespawnCharacter->OwnedWeapons.Num(),
         17);
+
+    // A new round: the living body of the old one may not stay in the level.
+    const TWeakObjectPtr<ARedFactionBrowserCharacter> RoundBody = Fixture.RespawnCharacter;
+    TestTrue(TEXT("The living body belongs to its player"),
+        RoundBody->GetOwner() == Fixture.Controller && !RoundBody->IsCombatDead());
+    Fixture.Controller->RetireLocalMultiplayerRoundBodies();
+    TestNull(TEXT("A round restart lets go of the old body"), Fixture.Controller->GetPawn());
+    TestFalse(TEXT("A round restart leaves no living body standing"),
+        RoundBody.IsValid() && !RoundBody->IsActorBeingDestroyed());
     return !HasAnyErrors();
 }
 
@@ -9544,10 +9554,12 @@ void ARedFactionBrowserPlayerController::RetireLocalMultiplayerRoundBodies()
         if (Body->GetCorpsePresentationOperationSerial() != BodySerial || Body->GetOwner() != BodyOwner) return;
         UnPossess();
         Context.PawnRaw = nullptr; Context.Pawn.Reset();
+        // UnPossess clears the body's owner. Expecting the old one here left the
+        // living body of the last round standing in the level for good.
         const auto BodyCurrent = [&]()
         {
             return PureCurrent() && Body.IsValid() && !Body->IsActorBeingDestroyed() &&
-                !Body->GetController() && Body->GetOwner() == BodyOwner && (!BodyOwner || BodyOwner == this) &&
+                !Body->GetController() && !Body->GetOwner() &&
                 Body->GetCorpsePresentationOperationSerial() == BodySerial;
         };
         if (!BodyCurrent() || Body->GetWorld() != Context.World.Get() ||
@@ -11192,6 +11204,28 @@ void ARedFactionBrowserPlayerController::EnsureBrowser()
                     [
                         SNew(STextBlock)
                         .Text(FText::FromString(TEXT("Glass physics: cracks, pieces and shards (Unreal graphics only)")))
+                    ]
+                ]
+                + SVerticalBox::Slot()
+                .AutoHeight()
+                .Padding(0.0f, 6.0f, 0.0f, 0.0f)
+                [
+                    SNew(SCheckBox)
+                    .IsEnabled_Lambda([this]()
+                    {
+                        return GraphicsPipeline == ERedFactionGraphicsPipeline::Unreal;
+                    })
+                    .IsChecked_Lambda([]()
+                    {
+                        return FRedFactionMuzzleBlast::IsEnabled() ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+                    })
+                    .OnCheckStateChanged_Lambda([](const ECheckBoxState NewState)
+                    {
+                        FRedFactionMuzzleBlast::SetEnabled(NewState == ECheckBoxState::Checked);
+                    })
+                    [
+                        SNew(STextBlock)
+                        .Text(FText::FromString(TEXT("Advanced muzzle flash: fire, sparks and smoke (Unreal graphics only)")))
                     ]
                 ]
                 + SVerticalBox::Slot()

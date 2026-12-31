@@ -21,7 +21,11 @@
 #include "Navigation/PathFollowingComponent.h"
 #include "NavMesh/NavMeshBoundsVolume.h"
 #include "Perception/AISense_Sight.h"
+#include "AutonTags.h"
+#include "AutonWorldSubsystem.h"
+#include "HAL/IConsoleManager.h"
 #include "RedFactionAdvancedCombatAI.h"
+#include "RedFactionAutonomy.h"
 #include "RedFactionInstallSubsystem.h"
 #include "RedFactionPathGrid.h"
 
@@ -296,7 +300,74 @@ bool FRedFactionPathGridRuntimeTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("There is room to step aside"), Controller->GetUnrealSidestep(Threat, Target, Side) &&
         FMath::Abs(FVector::DotProduct(Side, (Threat - Body->GetActorLocation()).GetSafeNormal2D())) < 0.01);
 
+    // What the character remembers decides where it walks once things are quiet.
+    auto* Autonomy = URedFactionAutonomySubsystem::Find(World);
+    if (!TestNotNull(TEXT("Characters have a memory"), Autonomy)) return false;
+    FAutonWorld& Simulation = World->GetSubsystem<UAutonWorldSubsystem>()->GetSimulation();
+    const FVector Corner(-1500, -1500, 0), Noise(1500, 1500, 0);
+    FVector Walk;
+    Body->SetActorLocation(Corner + FVector(0, 0, 96));
+    Autonomy->ForgetThreat(*Controller, *Target);
+    Controller->RecordThreatStimulus(Target, Noise, false, 0.0f, 0.0f);
+    Simulation.Advance(1.0);
+    TestTrue(TEXT("It goes to see what the noise was"),
+        Controller->ChooseUnrealPatrolPoint(FVector::ZeroVector, 0.0f, Walk) && FVector::Dist(Walk, Noise) <= 600.0);
+    const FVector Looked = Walk;
+    Body->SetActorLocation(Looked + FVector(0, 0, 96));
+    TestTrue(TEXT("It moves on"), Controller->ChooseUnrealPatrolPoint(FVector::ZeroVector, 0.0f, Walk));
+    Simulation.Advance(1.0);
+    Body->SetActorLocation(Corner + FVector(0, 0, 96));
+    const int32 Mind = Simulation.FindAgent(Autonomy->FindMind(*Controller));
+    if (!TestTrue(TEXT("It has a mind"), Mind != INDEX_NONE)) return false;
+    const auto RemembersNoise = [&]
+    {
+        return Simulation.Data.Minds[Mind].Knowledge.Beliefs.ContainsByPredicate(
+            [](const FAutonBelief& Belief) { return Belief.Predicate == AutonTags::Belief_Disturbance; });
+    };
+    TestFalse(TEXT("One look is enough"), RemembersNoise());
+
+    // A guard hears it too, but does not leave its post for it.
+    Controller->RecordThreatStimulus(Target, Noise, false, 0.0f, 0.0f);
+    Simulation.Advance(1.0);
+    TestTrue(TEXT("A guard with a noise far away stays around its post"),
+        Controller->ChooseUnrealPatrolPoint(Post, 900.0f, Walk) && FVector::Dist(Walk, Post) <= 900.0);
+    Controller->RecordThreatStimulus(Target, Noise, false, 0.0f, 0.0f);
+    Autonomy->ForgetThreat(*Controller, *Target);
+    TestFalse(TEXT("A dead enemy is not looked for"), RemembersNoise());
+
+    // Being hurt somewhere makes that place less attractive.
+    Controller->RecordThreatStimulus(Target, Noise, false, 25.0f, 0.0f);
+    TestTrue(TEXT("It remembers where it was hurt"),
+        Simulation.Data.Minds[Mind].Memory.DangerAt(Corner, Simulation.Data.Now) > 0.1f);
+    Autonomy->ForgetThreat(*Controller, *Target);
+    TArray<FRedFactionAltAIPatrolCandidate> Places;
+    int32 Hurt = INDEX_NONE, Calm = INDEX_NONE;
+    for (int32 Node = 0; Node < Grid->Nodes.Num(); ++Node)
+    {
+        const FVector Place = Grid->Nodes[Node].Location;
+        if (Hurt == INDEX_NONE && FVector::Dist(Place, Corner) < 300.0) Hurt = Node;
+        if (Calm == INDEX_NONE && FVector::Dist(Place, Noise) < 600.0) Calm = Node;
+    }
+    if (TestTrue(TEXT("Both places are on the grid"), Hurt != INDEX_NONE && Calm != INDEX_NONE))
+    {
+        Places.AddDefaulted_GetRef().StableIdentifier = Hurt;
+        Places.AddDefaulted_GetRef().StableIdentifier = Calm;
+        TestEqual(TEXT("Nothing to look at"), Autonomy->Choose(*Controller, *Grid, Corner, Places), INDEX_NONE);
+        TestTrue(TEXT("It would rather go elsewhere"), Places[0].Bias > Places[1].Bias);
+    }
+
+    // Switched off, walks come from the path grid alone.
+    IConsoleVariable* Enabled = IConsoleManager::Get().FindConsoleVariable(TEXT("RF.AutonomousAI"));
+    Enabled->Set(0, ECVF_SetByCode);
+    TestNull(TEXT("RF.AutonomousAI 0 switches it off"), URedFactionAutonomySubsystem::Find(World));
+    TestTrue(TEXT("Walks go on without it"), Controller->ChooseUnrealPatrolPoint(FVector::ZeroVector, 0.0f, Walk));
+    Enabled->Set(1, ECVF_SetByCode);
+
     Controller->SetAIPipeline(ERedFactionAIPipeline::Original);
+    const int32 Minds = Autonomy->NumMinds();
+    Controller->RecordThreatStimulus(Target, Noise, false, 0.0f, 0.0f);
+    TestFalse(TEXT("Original AI does not use the memory"), RemembersNoise());
+    TestEqual(TEXT("Original AI gets no mind"), Autonomy->NumMinds(), Minds);
     FVector Unused;
     TestFalse(TEXT("Original does not use the grid to walk"), Controller->ChooseUnrealPatrolPoint(FVector::ZeroVector, 0.0f, Unused));
     Controller->NextFlankTime = 0.0;

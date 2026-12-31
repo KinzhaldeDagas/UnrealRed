@@ -21,6 +21,7 @@
 #include "Perception/AISense_Hearing.h"
 #include "Perception/AISense_Sight.h"
 #include "RedFactionAIRouteObstacle.h"
+#include "RedFactionAutonomy.h"
 #include "RedFactionBrowserCharacter.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -663,6 +664,12 @@ void ARedFactionAIController::RecordThreatStimulus(
                 DamageAmount);
         Memory.LastDamageTimeSeconds = ObservationTimeSeconds;
     }
+    // For later, when combat memory has faded and the character walks about again.
+    if (auto* Autonomy = URedFactionAutonomySubsystem::Find(this))
+    {
+        Autonomy->NoticeThreat(*this, *SourcePawn, Memory.LastKnownLocation);
+        if (DamageAmount > 0.0f) Autonomy->NoticeInjury(*this, GetPawn() ? GetPawn()->GetNavAgentLocation() : Location);
+    }
 }
 
 void ARedFactionAIController::PruneThreatMemory(
@@ -675,6 +682,11 @@ void ARedFactionAIController::PruneThreatMemory(
     for (auto Iterator = ThreatMemoryByPawn.CreateIterator(); Iterator; ++Iterator)
     {
         const FThreatMemory& Memory = Iterator.Value();
+        if (const APawn* Gone = Iterator.Key().Get(true); Gone && !IsEligibleUnrealCombatTarget(Gone))
+        {
+            // Dead or no longer an enemy: nothing left to go and look for.
+            if (auto* Autonomy = URedFactionAutonomySubsystem::Find(this)) Autonomy->ForgetThreat(*this, *Gone);
+        }
         if (!IsEligibleUnrealCombatTarget(Iterator.Key().Get()) ||
             Memory.LastSensedTimeSeconds < 0.0 ||
             NowSeconds - Memory.LastSensedTimeSeconds > MaximumAgeSeconds)

@@ -184,8 +184,43 @@ public:
         return FVector2D(DisplaySize.X / LogicalWidth, DisplaySize.Y / LogicalHeight);
     }
 
+    // One scale for both directions, for pictures that must keep their shape.
+    static float GetUniformDisplayScale(const FVector2D& DisplaySize)
+    {
+        const FVector2D Scale = GetDisplayScale(DisplaySize);
+        return static_cast<float>(FMath::Min(Scale.X, Scale.Y));
+    }
+    // Where main_title goes on the 640x480 canvas: (125, 58) in RF.exe, at the
+    // size of the picture. The canvas is pulled to the shape of the window, so
+    // the picture is drawn smaller in the direction that is pulled further. Its
+    // right edge stays behind the right bar.
+    static FMargin GetTitleOffset(const FVector2D& DisplaySize, const FVector2D& ImageSize)
+    {
+        const FVector2D Scale = GetDisplayScale(DisplaySize);
+        const float Uniform = GetUniformDisplayScale(DisplaySize);
+        const float Width = Uniform > 0.0f ? ImageSize.X * Uniform / Scale.X : ImageSize.X;
+        const float Height = Uniform > 0.0f ? ImageSize.Y * Uniform / Scale.Y : ImageSize.Y;
+        return FMargin(TitleX + ImageSize.X - Width, FirstRowY, Width, Height);
+    }
+    // popup_buttons has four button places. RF.exe slides it up behind popup_top
+    // until only the places in use can be seen (table at
+    // 0x662438, which starts with a popup without buttons).
+    static float GetPopupButtonsY(const int32 ChoiceCount)
+    {
+        return 72.0f + 38.0f * FMath::Clamp(ChoiceCount, 0, 4);
+    }
+    // The first choice has the lowest place.
+    static float GetPopupChoiceY(const int32 ChoiceIndex)
+    {
+        return 134.0f - 38.0f * ChoiceIndex;
+    }
+
     static constexpr float LogicalWidth = 640.0f;
     static constexpr float LogicalHeight = 480.0f;
+    static constexpr float TitleX = 125.0f;
+    static constexpr float PopupX = 120.0f;
+    static constexpr float PopupY = 120.0f;
+    static constexpr float PopupChoiceX = 121.0f;
     static constexpr float OpenX = 11.0f;
     static constexpr float FirstRowY = 58.0f;
     static constexpr float RowStepY = 61.0f;

@@ -324,8 +324,9 @@ namespace
 #if WITH_EDITOR
         // Automation fixtures must not overwrite the checked-in retail reverse
         // corpus. Developers can still opt in when intentionally capturing it.
-        return !GIsAutomationTesting ||
-            FParse::Param(FCommandLine::Get(), TEXT("RFReverseCaptureDuringAutomation"));
+        if (GIsAutomationTesting)
+            return FParse::Param(FCommandLine::Get(), TEXT("RFReverseCaptureDuringAutomation"));
+        return GIsEditor || IsRunningCommandlet() || FParse::Param(FCommandLine::Get(), TEXT("RFReverseCapture"));
 #else
         return FParse::Param(FCommandLine::Get(), TEXT("RFReverseCapture"));
 #endif
