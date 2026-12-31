@@ -1,0 +1,9 @@
+{
+  "FileVersion": 3, "Version": 1, "VersionName": "0.1.0",
+  "FriendlyName": "Legacy PBR Reconstruction", "Category": "Rendering",
+  "CanContainContent": true,
+  "Modules": [
+    {"Name":"LegacyPBR","Type":"Runtime","LoadingPhase":"PostConfigInit"},
+    {"Name":"LegacyPBREditor","Type":"Editor","LoadingPhase":"Default"}
+  ]
+}

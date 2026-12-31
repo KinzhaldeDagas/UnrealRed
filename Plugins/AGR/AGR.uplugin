@@ -1,0 +1,16 @@
+{
+  "FileVersion": 3, "Version": 1, "VersionName": "0.1.0",
+  "FriendlyName": "Adaptive Geometric Reconstruction",
+  "Description": "Rebuilds measured surface relief for old low polygon, diffuse textured assets as Nanite displacement or real geometry.",
+  "Category": "Geometry", "EngineVersion": "5.7.0",
+  "EnabledByDefault": false, "CanContainContent": true,
+  "Modules": [
+    {"Name": "AGRCore", "Type": "Runtime", "LoadingPhase": "PostConfigInit"},
+    {"Name": "AGR", "Type": "Runtime", "LoadingPhase": "PostConfigInit"},
+    {"Name": "AGREditor", "Type": "Editor", "LoadingPhase": "Default"}
+  ],
+  "Plugins": [
+    {"Name": "GeometryProcessing", "Enabled": true},
+    {"Name": "GeometryScripting", "Enabled": true}
+  ]
+}

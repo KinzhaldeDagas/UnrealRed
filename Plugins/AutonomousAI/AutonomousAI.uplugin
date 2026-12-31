@@ -1,0 +1,22 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "0.1",
+  "FriendlyName": "Autonomous AI Framework",
+  "Description": "Knowledge-based autonomous NPCs: utility, HTN and GOAP planning, memory, social simulation, abstract population simulation.",
+  "Category": "AI",
+  "EnabledByDefault": false,
+  "CanContainContent": true,
+  "IsBetaVersion": true,
+  "Modules": [
+    { "Name": "AutonomousAICore", "Type": "Runtime", "LoadingPhase": "Default" },
+    { "Name": "AutonomousAI", "Type": "Runtime", "LoadingPhase": "Default" },
+    { "Name": "AutonomousAIEditor", "Type": "Editor", "LoadingPhase": "Default" },
+    { "Name": "AutonomousAITests", "Type": "Editor", "LoadingPhase": "Default" }
+  ],
+  "Plugins": [
+    { "Name": "StateTree", "Enabled": true },
+    { "Name": "GameplayStateTree", "Enabled": true },
+    { "Name": "SmartObjects", "Enabled": true }
+  ]
+}

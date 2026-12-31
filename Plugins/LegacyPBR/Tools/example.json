@@ -1,0 +1,11 @@
+{
+  "defaults": {
+    "profile": "enhanced", "intensity": 0.7, "tile": true,
+    "properties": {"brick":{"roughness":0.78,"height":0.72}}
+  },
+  "textures": {
+    "town/wall.dds": {"class":"brick","profile":"maximum","scale":4,"relief":"pom"},
+    "trees/leaves.tga": {"class":"vegetation","tile":false,"profile":"legacy"},
+    "market/banner.png": {"class":"fabric","tile":false,"scale":2}
+  }
+}

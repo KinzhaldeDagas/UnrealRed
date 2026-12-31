@@ -1,0 +1,133 @@
+#ifndef LEGACY_SURFACE_USH
+#define LEGACY_SURFACE_USH
+
+// Centred relief, explicit gradients for samples inside a divergent loop.
+float2 LegacyParallax(Texture2D Packed, SamplerState Samp, float2 UV, float3 Eye, float DistanceCm, float Depth)
+{
+    float2 gx = ddx(UV), gy = ddy(UV);
+    float fade = saturate(2-DistanceCm*.002) * smoothstep(.12,.4,Eye.z);
+    if (fade <= .001 || Depth<=0) return UV;
+    float2 ray = Eye.xy/max(.25,Eye.z) * min(Depth,.018)*fade;
+    float prev = 1;
+    float z = 1;
+    [loop] for (int i=0; i<=10; i++)
+    {
+        float d = z-Texture2DSampleGrad(Packed,Samp,UV+ray*(z-.5),gx,gy).a;
+        if (d<=0) { z += .1*saturate(-d/max(prev-d,.0001)); break; }
+        prev=d;
+        z-=.1;
+    }
+    return UV+ray*(saturate(z)-.5);
+}
+
+// One repeat of a grain plate covers 512 mm. Red and green hold -slope, +-.5.
+#define LEGACY_PLATE_PER_CM (1/51.2)
+
+float LegacyHash(float2 p)
+{
+    float3 v = frac(p.xyx * float3(.1031,.103,.0973));
+    v += dot(v,v.yzx+33.33);
+    return frac((v.x+v.y)*v.z);
+}
+
+float LegacyNoise(float2 p)
+{
+    float2 i=floor(p), f=frac(p);
+    f=f*f*(3-2*f);
+    return lerp(lerp(LegacyHash(i),LegacyHash(i+float2(1,0)),f.x),
+                lerp(LegacyHash(i+float2(0,1)),LegacyHash(i+1),f.x),f.y);
+}
+
+// Stochastically offset samples of a shared, periodic, packed detail plate.
+// Smooth two-way selection avoids discontinuities between adjacent cells.
+float4 LegacySample(Texture2D Plate, SamplerState S, float2 p)
+{
+    float2 x=ddx(p), y=ddy(p);
+    float id=floor(p.x);
+    float t=smoothstep(0,1,frac(p.x));
+    return lerp(Texture2DSampleGrad(Plate,S,p+LegacyHash(id.xx),x,y),
+                Texture2DSampleGrad(Plate,S,p+LegacyHash((id+1).xx),x,y),t);
+}
+
+float4 LegacyDetail(Texture2D Plate, SamplerState S, float3 Pos, float3 Axis, float Dist, float Quality)
+{
+    float fade=1-smoothstep(100,850,Dist);
+    if (fade<.001) return 0;
+    float3 p=Pos*LEGACY_PLATE_PER_CM;
+    float3 w=pow(abs(Axis),4);
+    w/=max(.001,dot(w,float3(1,1,1)));
+    float4 d;
+    if (Quality>1.5)
+    {
+        d=LegacySample(Plate,S,p.xy)*w.z+LegacySample(Plate,S,p.yz)*w.x+LegacySample(Plate,S,p.zx)*w.y;
+    }
+    else
+    {
+        d=Texture2DSample(Plate,S,p.xy+p.z*float2(.41,.75));
+    }
+    float f=LegacyNoise(Pos.xy*1.6+Pos.z*.62)-.5;
+    return float4((d.xy-.5)+float2(f,-f)*.06,d.z-.5,d.w)*fade;
+}
+
+// In-game surfaces: one plate sample close up, none beyond, no procedural noise.
+float3 LegacyNearDetail(Texture2D Plate, SamplerState S, float3 Pos, float Dist)
+{
+    float2 uv=(Pos.xy+Pos.z*float2(.41,.75))*LEGACY_PLATE_PER_CM;
+    float2 gx=ddx(uv), gy=ddy(uv);
+    [branch] if (Dist>=850) return 0;
+    float3 d=Texture2DSampleGrad(Plate,S,uv,gx,gy).xyz-.5;
+    return d*(1-smoothstep(100,850,Dist));
+}
+
+// Same tangent-space light as the game's own baked relief: a flat texel is 1.
+float LegacyBakedRelief(float3 N, float Strength)
+{
+    N=normalize(float3(N.xy*Strength,N.z));
+    float3 L=normalize(float3(-.45,-.55,.70));
+    return saturate(dot(N,L))/L.z;
+}
+
+// Water RGBA = wet / pools / snow / ice. Local RGBA = extra water,
+// deposited solids, scratches, impact. Material IDs never come from noise.
+float3 LegacyShade(float3 C,float3 N,float4 O,float4 Fx,float4 Dir,float4 Detail,
+                   float4 Water,float4 Dirt,float4 Wood,float4 Local,float3 Up,
+                   float Strength,float Damage,float Absorb,float Woodness,float CoatAmount,
+                   out float3 Reflectance,out float3 NormalTS,out float3 TangentTS,
+                   out float Rough,out float Aniso,out float Coat,out float3 Emission,
+                   out float3 MFP,out float FuzzMask)
+{
+    float up=saturate(Up.z);
+    float valley=saturate(Dir.b*2+.5-O.a);
+    float scuff=saturate(Local.b+Local.a+Damage*Dir.a);
+    float wet=saturate(Water.r*(.25+.75*up)+Local.r+Wood.r*Absorb*Woodness);
+    float pool=saturate(Water.g*valley*up*up);
+    float snow=saturate(Water.b*up+Wood.b*.4);
+    float ice=Water.a*up;
+    float soil=saturate(Dirt.r*up+Local.g);
+    float rust=saturate(Dirt.a*O.b*(.2+valley+scuff));
+    float moss=Dirt.b*valley*Absorb;
+    float mud=Dirt.g*valley;
+    float crack=Detail.w*Strength;
+    float covering=saturate(soil+snow+rust+moss+mud);
+    float metal=O.b*(1-covering);
+    C*=1-.19*wet*Absorb-.22*Wood.g*Woodness;
+    C=lerp(C,float3(.27,.10,.036),rust);
+    C=lerp(C,float3(.31,.25,.18),soil);
+    C=lerp(C,float3(.11,.063,.032),mud);
+    C=lerp(C,float3(.058,.12,.027),moss);
+    C=lerp(C,float3(.78,.84,.91),snow);
+    C=lerp(C,C*.69+.08,scuff);
+    float2 xy=N.xy+Detail.xy*Strength*(1+scuff+crack);
+    NormalTS=normalize(float3(xy*(1-pool*.94),max(.05,N.z)));
+    TangentTS=normalize(float3(Dir.rg*2-1,.0001));
+    Rough=clamp(O.g+Strength*Detail.z*.16+crack*.08+scuff*.11+covering*.14
+                -.22*wet-.32*pool-.19*ice+.022*(.56-Wood.a),.055,.98);
+    Aniso=Fx.g*(1-covering);
+    Coat=saturate(CoatAmount+wet*.5+pool+ice)*(1-snow);
+    Reflectance=lerp((Fx.r*.08).xxx,saturate(C),metal);
+    Emission=C*Fx.a;
+    MFP=max(.001,C*Fx.b*.36);
+    FuzzMask=1-saturate(wet+covering);
+    return saturate(C)*(1-metal);
+}
+#endif

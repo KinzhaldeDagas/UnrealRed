@@ -1,0 +1,32 @@
+#pragma once
+// Shading that goes with the geometry. All of it is ours, none is part of Nanite.
+
+// Real size of a pixel at this distance, in millimetres.
+float AGRPixelMm(float DistanceCm)
+{
+	return 20 * DistanceCm / max(abs(View.ViewToClip[1][1]) * View.ViewSizeAndInvSize.y, 1e-3);
+}
+
+// 0..1 height texture to Nanite's normalized displacement. Weight fades to the
+// original surface where split normals or open edges would tear.
+float AGRDisplacement(float Height, float MinCm, float RangeCm, float Weight, float Scale, float BucketCm)
+{
+	return saturate(.5 + (MinCm + Height * RangeCm) * Weight * Scale / max(BucketCm, 1e-3));
+}
+
+// Adds plate relief as slopes. It leaves as soon as its waves get smaller than two
+// pixels and lives on as roughness.
+float3 AGRNormal(float3 Surface, float3 Plate, float DistanceCm, float Strength, out float Shown)
+{
+	Shown = 1 - smoothstep(1, 6, AGRPixelMm(DistanceCm));
+	const float2 Slope = Surface.xy / max(Surface.z, .05) + Plate.xy / max(Plate.z, .05) * Strength * Shown;
+	return normalize(float3(Slope, 1));
+}
+
+float AGRRoughness(float Rough, float PlateRough, float3 Plate, float Shown, float Strength)
+{
+	const float2 Slope = Plate.xy / max(Plate.z, .05) * Strength;
+	const float A = Rough * Rough;
+	const float Hidden = dot(Slope, Slope) * (1 - Shown);
+	return clamp(sqrt(sqrt(A * A + Hidden)) + (PlateRough - .5) * .2 * Shown, .055, 1);
+}
